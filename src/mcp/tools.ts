@@ -509,7 +509,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         challengeSpec: {
           type: "object",
-          description: "Optional frozen ChallengeSpec to register and open atomically for the recommended or replacement intent.",
+          description: "Optional frozen ChallengeSpec to register and open atomically for the recommended or replacement intent. Every required rubric criterion must be directly asked for by promptText — never include hidden unasked requirements.",
         },
         promptText: { type: "string", description: "First learner-facing prompt when opening challengeSpec." },
         contextText: { type: "string", description: "Optional context override when opening challengeSpec (defaults to challengeSpec.publicPrompt)." },
