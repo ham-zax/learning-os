@@ -2,7 +2,7 @@
 
 This document tracks architectural bets and simplifications that remain **deliberately deferred** after the `v24` schema and MCP handoff redesign (which shipped unified `claims`/`claim_observations`, `goals` + bookmark/park separation from `topics`, dedicated `question_bank_items`, explicit `teach_first`, phase-specific continuation + MCP assessment/revision/park/abandon transitions, independent goal/content `stats`, and fresh `v24` profile resets). Live hosted ChatGPT client testing of the MCP connector remains an operational verification step during N=1 dogfooding.
 
-Do not implement a deferred item until its **Unlock Condition** is met.
+Do not implement a deferred item until its **Unlock Condition** is met. The current [Core improvement roadmap](core-improvement-roadmap.md) records the newer integration status and supersedes historical implementation assumptions in this document. The separate [Dynamic exploration graph and codemaps design](dynamic-exploration-and-codemaps.md) preserves the post-pilot product track from the MCP Lab Phase 4 plan.
 
 ---
 

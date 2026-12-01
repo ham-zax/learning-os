@@ -19,6 +19,12 @@ Learning OS is easiest to use through an AI agent that can access the repository
 - [Archived design docs](archive/) — rationale for implemented waves; history, not current instructions.
 - [Future architectural plans](future-architectural-plans.md) — deferred system-level bets, simplification triggers, and gating conditions.
 
+## Product and engineering roadmap
+
+- [Core improvement roadmap](core-improvement-roadmap.md) — current integration status, prioritized shared-kernel improvements, teaching/evaluation follow-ups, and release boundaries.
+- [Dynamic exploration graph and just-in-time codemaps](dynamic-exploration-and-codemaps.md) — deferred adaptive, DB-free exploration, source-anchored code maps, and explicit capture into tracked learning.
+- [Future improvements](future-improvements.md) — historical teaching and evaluation proposals.
+
 ## Understand the learning model
 
 - [Architecture](architecture.md) — product boundaries and runtime flow.

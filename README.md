@@ -425,6 +425,8 @@ Transient SQLite sidecars are ignored. Canonical profile databases are not encry
 Start here:
 
 - [Documentation index](docs/README.md)
+- [Core improvement roadmap](docs/core-improvement-roadmap.md)
+- [Dynamic exploration graph and just-in-time codemaps](docs/dynamic-exploration-and-codemaps.md) (deferred product design)
 - [Getting started](docs/getting-started.md)
 - [Customizing Learning OS](docs/customization.md)
 
