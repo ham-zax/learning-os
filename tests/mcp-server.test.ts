@@ -472,4 +472,144 @@ describe("Learning OS 5-tool MCP server", () => {
       },
     });
   });
+
+  it("rejects a defective active challenge via study_submit(action='reject_challenge'), preserves state on invalid guards, and returns replacementIntent", () => {
+    const rec = callLearningOsTool("study_next", { dbPath, oneEpisode: true });
+    const intent = (rec.continuation as { item: { intent: Record<string, unknown> } }).item.intent;
+    const opened = callLearningOsTool("study_next", {
+      dbPath,
+      oneEpisode: true,
+      promptText: "What does mysteryFn() print and why?",
+      challengeSpec: {
+        id: "mcp-defective-1",
+        version: 1,
+        publicPrompt: "What does mysteryFn() print and why?",
+        taskForm: intent.taskForm,
+        deliveryContext: intent.deliveryContext,
+        targets: [{ objectiveId: OBJECTIVE_ID, novelty: "same", criterionIds: ["mechanism"] }],
+        rubric: {
+          id: "mcp-defective-1-rubric",
+          version: 1,
+          criteria: [{ id: "mechanism", objectiveId: OBJECTIVE_ID, required: true, description: "Explains mechanism." }],
+        },
+        verification: { required: false, basis: "frozen_rubric" },
+        gradingBasis: "frozen_rubric",
+      },
+    });
+    const sessionId = (opened.session as { id: number }).id;
+    const attemptId = (opened.attempt as { id: number }).id;
+    const seq = (opened.presentation as { seq: number }).seq;
+
+    // 1. Stale seq / mismatched attempt must fail closed and leave DB unchanged
+    expect(() =>
+      callLearningOsTool("study_submit", {
+        dbPath,
+        action: "reject_challenge",
+        sessionId,
+        attemptId: attemptId + 99,
+        reason: "unanswerable",
+        defectScope: "challenge_intrinsic",
+        detail: "Missing mysteryFn definition.",
+      }),
+    ).toThrow(/active attempt changed/i);
+    expect(() =>
+      callLearningOsTool("study_submit", {
+        dbPath,
+        action: "reject_challenge",
+        attemptId,
+        expectedQuestionSeq: seq + 5,
+        reason: "unanswerable",
+        defectScope: "challenge_intrinsic",
+        detail: "Missing mysteryFn definition.",
+      }),
+    ).toThrow(/question changed/i);
+
+    const dbCheck = createDatabase(dbPath);
+    try {
+      expect(dbCheck.prepare("SELECT COUNT(*) AS n FROM challenge_attempt_dispositions").get()).toEqual({ n: 0 });
+      expect((dbCheck.prepare("SELECT phase FROM sessions WHERE id = ?").get(sessionId) as { phase: string }).phase).toBe("awaiting_response");
+    } finally {
+      dbCheck.close();
+    }
+
+    // 2. Valid rejection via attemptId + expectedQuestionSeq records disposition and returns same-intent replacementIntent
+    const rejected = callLearningOsTool("study_submit", {
+      dbPath,
+      action: "reject_challenge",
+      attemptId,
+      expectedQuestionSeq: seq,
+      reason: "unanswerable",
+      defectScope: "challenge_intrinsic",
+      detail: "The prompt references mysteryFn() without providing its code.",
+    });
+    expect(rejected).toMatchObject({
+      action: "reject_challenge",
+      disposition: {
+        attempt_id: attemptId,
+        disposition: "rejected_before_submission",
+        reason_code: "unanswerable",
+        defect_scope: "challenge_intrinsic",
+      },
+      replacementIntent: {
+        objectiveId: OBJECTIVE_ID,
+        taskForm: intent.taskForm,
+      },
+      invalidatedEvidenceIds: [],
+    });
+
+    // 3. Same-intent replacement opens cleanly and preserves submitted response if later voided
+    const replacement = callLearningOsTool("study_next", {
+      dbPath,
+      oneEpisode: true,
+      promptText: "Explain how the mechanism transitions state.",
+      challengeSpec: {
+        id: "mcp-replacement-2",
+        version: 1,
+        publicPrompt: "Explain how the mechanism transitions state.",
+        taskForm: intent.taskForm,
+        deliveryContext: intent.deliveryContext,
+        targets: [{ objectiveId: OBJECTIVE_ID, novelty: "same", criterionIds: ["mechanism"] }],
+        rubric: {
+          id: "mcp-replacement-2-rubric",
+          version: 1,
+          criteria: [{ id: "mechanism", objectiveId: OBJECTIVE_ID, required: true, description: "Explains mechanism." }],
+        },
+        verification: { required: false, basis: "frozen_rubric" },
+        gradingBasis: "frozen_rubric",
+      },
+    });
+    const repAttemptId = (replacement.attempt as { id: number }).id;
+    const repSeq = (replacement.presentation as { seq: number }).seq;
+    const verbatim = "My original submitted explanation that must stay immutable.";
+    callLearningOsTool("study_submit", {
+      dbPath,
+      action: "commit",
+      attemptId: repAttemptId,
+      questionSeq: repSeq,
+      responseText: verbatim,
+    });
+    const voided = callLearningOsTool("study_submit", {
+      dbPath,
+      action: "reject_challenge",
+      attemptId: repAttemptId,
+      reason: "ambiguous",
+      defectScope: "challenge_intrinsic",
+      detail: "Ambiguous wording discovered after submission.",
+    });
+    expect(voided).toMatchObject({
+      action: "reject_challenge",
+      disposition: {
+        attempt_id: repAttemptId,
+        disposition: "voided_after_submission",
+        reason_code: "ambiguous",
+      },
+    });
+    const dbFinal = createDatabase(dbPath);
+    try {
+      const saved = dbFinal.prepare("SELECT response_text FROM attempts WHERE id = ?").get(repAttemptId) as { response_text: string };
+      expect(saved.response_text).toBe(verbatim);
+    } finally {
+      dbFinal.close();
+    }
+  });
 });

@@ -6,6 +6,8 @@ import { z } from "zod";
 import { createDatabase, getGoal, getGoalBookmark } from "../db/database.js";
 import {
   AssessmentResultSchema,
+  ChallengeDefectScope,
+  ChallengeRejectionReason,
   ChallengeSpecSchema,
   DeliveryContext,
   EvidenceRevisionAction,
@@ -178,6 +180,7 @@ const STUDY_SUBMIT_ACTIONS = [
   "park",
   "unpark",
   "abandon",
+  "reject_challenge",
 ] as const;
 
 const STUDY_HELP_KINDS = ["exposure", "scaffold", "hint"] as const;
@@ -358,6 +361,18 @@ const StudySubmitInputSchema = z.union([
       ...DbSelectorFields,
       action: z.literal("abandon"),
       sessionId: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      ...DbSelectorFields,
+      action: z.literal("reject_challenge"),
+      sessionId: z.number().int().positive().optional(),
+      attemptId: z.number().int().positive().optional(),
+      expectedQuestionSeq: z.number().int().positive().optional(),
+      reason: ChallengeRejectionReason,
+      defectScope: ChallengeDefectScope,
+      detail: z.string().min(1),
     })
     .strict(),
 ]);
@@ -560,6 +575,10 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           if: { properties: { action: { const: "abandon" } }, required: ["action"] },
           then: { required: ["sessionId"] },
         },
+        {
+          if: { properties: { action: { const: "reject_challenge" } }, required: ["action"] },
+          then: { required: ["reason", "defectScope", "detail"] },
+        },
       ],
       properties: {
         profile: { type: "string" },
@@ -569,29 +588,23 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         attemptId: { type: "integer", minimum: 1 },
         sessionId: { type: "integer", minimum: 1 },
         seq: { type: "integer", minimum: 1 },
-        questionSeq: { type: "integer", minimum: 1, description: "Exact pending question sequence when committing a presented question." },
-        expectedQuestionSeq: { type: "integer", minimum: 1, description: "Required optimistic sequence for advance_step." },
-        interactionKind: { type: "string", enum: ["design_probe"], description: "Neutral design interview probes only; never mock or coaching." },
-        nextQuestion: { ...SUBQUESTION_JSON_SCHEMA, description: "Distinct missing requirement, or neutral design probe with unchanged context and default chunking." },
-        splitCompletion: { type: "string", enum: ["combined_answer_complete", "learner_ended_partial"], description: "Only when accumulated answers cover the full task or the learner explicitly ends with a partial answer. Not a mastery judgment." },
-        responseText: { type: "string", minLength: 1, description: "Verbatim learner text with zero edits." },
-        learnerRequestText: { type: "string", minLength: 1, description: "Verbatim learner teaching request for action='teach_first'." },
+        questionSeq: { type: "integer", minimum: 1 },
+        expectedQuestionSeq: { type: "integer", minimum: 1 },
+        interactionKind: { type: "string", enum: ["design_probe"] },
+        nextQuestion: { ...SUBQUESTION_JSON_SCHEMA },
+        splitCompletion: { type: "string", enum: ["combined_answer_complete", "learner_ended_partial"] },
+        responseText: { type: "string", minLength: 1 },
+        learnerRequestText: { type: "string", minLength: 1 },
         activeTimeSeconds: { type: "integer", minimum: 0 },
         artifactRef: { type: "object" },
-        assessment: {
-          ...ASSESSMENT_JSON_SCHEMA,
-          description:
-            "Assessment object for action='assess': { evaluatorType:'agent', assessmentBasis:<commitment.gradingBasis>, verificationOutput?, objectiveResults:[{ objectiveId, result, criteriaMet, criteriaUnmet, claimObservations?, rationale }] }.",
-        },
+        assessment: { ...ASSESSMENT_JSON_SCHEMA },
         closeIfComplete: { type: "boolean", default: true },
-        learnerConfidence: {
-          type: "string",
-          enum: ["low", "medium", "high"],
-          description: "Optional non-evidence self-reported confidence for Butler affirmation or hypercorrection repair.",
-        },
+        learnerConfidence: { type: "string", enum: ["low", "medium", "high"] },
         evidenceEventId: { type: "string", minLength: 1 },
         revisionAction: { type: "string", enum: ["invalidate", "restore"] },
         reason: { type: "string", minLength: 1 },
+        defectScope: { type: "string", enum: ["attempt_context", "challenge_intrinsic"] },
+        detail: { type: "string", minLength: 1 },
         correctedObjectiveResult: { type: "object" },
         objectiveIds: { type: "array", items: { type: "string", minLength: 1 } },
         exposureType: {
@@ -1269,6 +1282,31 @@ function handleStudySubmit(
           profile: resolvedProfileId,
           action: "abandon",
           session,
+        };
+      }
+      case "reject_challenge": {
+        let sessionId = input.sessionId;
+        if (sessionId === undefined) {
+          if (input.attemptId === undefined) {
+            throw new OperationError("INVALID_ARGUMENT", "reject_challenge requires sessionId or attemptId.");
+          }
+          const attempt = getAttempt(db, input.attemptId);
+          if (!attempt || attempt.session_id === null) {
+            throw new OperationError("ATTEMPT_MISMATCH", "The specified attempt is not attached to an active session.");
+          }
+          sessionId = attempt.session_id;
+        }
+        const rejected = kernel.rejectActiveChallengeAttempt(sessionId, {
+          reason: input.reason,
+          defectScope: input.defectScope,
+          detail: input.detail,
+          expectedAttemptId: input.attemptId,
+          expectedQuestionSeq: input.expectedQuestionSeq,
+        });
+        return {
+          profile: resolvedProfileId,
+          action: "reject_challenge",
+          ...rejected,
         };
       }
     }
