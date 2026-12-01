@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
 import { answerAttemptSubquestion, getAttemptSubquestions, getIncompleteSplitCriterionIds, openAttemptSubquestion } from "./questions.js";
 import type { OpenAttemptSubquestionInput } from "./questions.js";
@@ -876,6 +877,46 @@ export function submitAttempt(
   })();
 }
 
+/** Commit once, with a bounded schema-v24 replay check. A replay is not a new assessment. */
+export function commitAttemptResponse(db: Database.Database, attemptId: number, input: SubmitAttemptInput) {
+  return db.transaction(() => {
+    const existing = getAttempt(db, attemptId);
+    if (!existing) throw new OperationError("INVALID_ARGUMENT", "Attempt not found.");
+    if (getChallengeAttemptDisposition(db, attemptId)) {
+      throw new OperationError("INVALID_PHASE", "Attempt has a terminal disposition.");
+    }
+    const final = getAttemptSubquestions(db, attemptId)
+      .filter(q => q.purpose === "response" && q.superseded_at === null).at(-1);
+    if (existing.submitted_at !== null) {
+      if ((input.responseText ?? null) !== existing.response_text ||
+          !isDeepStrictEqual(input.artifactRef ?? null, existing.artifact_ref_json)) {
+        throw new OperationError("COMMIT_CONFLICT", "Attempt is already submitted with a different response.");
+      }
+      if (final && input.questionSeq !== final.seq) {
+        throw new OperationError("STALE_QUESTION_SEQ", "Commit replay requires the exact final response sequence.");
+      }
+      if (!final && input.questionSeq !== undefined) {
+        throw new OperationError("STALE_QUESTION_SEQ", "Commit replay refers to a nonexistent response question.");
+      }
+      return { attempt: existing, alreadySubmitted: true };
+    }
+    if (final && final.response_text === null && input.questionSeq !== final.seq) {
+      throw new OperationError("STALE_QUESTION_SEQ", "Commit requires the exact pending response sequence.", true);
+    }
+    return { attempt: submitAttempt(db, attemptId, input), alreadySubmitted: false };
+  }).immediate();
+}
+
+/** Coaching is allowed outside an unfinished interview/mock performance. */
+function requirePreDebriefCoachingAllowed(db: Database.Database, sessionId: number | null) {
+  if (sessionId === null) return;
+  const session = SessionSchema.parse(db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId));
+  if ((session.mode === "interview" || session.mode === "mock") &&
+      session.phase !== "feedback" && session.phase !== "complete") {
+    throw new OperationError("COACHING_DEFERRED", "Defer coaching until the debrief; offer neutral restatement or practice instead.");
+  }
+}
+
 function validateHintScope(challenge: ChallengeSpec, scope: HintScope): void {
   const targetByObjective = new Map<string, ChallengeTarget>(
     challenge.targets.map(
@@ -932,6 +973,7 @@ export function recordHintUse(
     if (attempt.submitted_at !== null) {
       throw new Error(`Cannot record a hint after attempt submission: ${attemptId}`);
     }
+    requirePreDebriefCoachingAllowed(db, attempt.session_id);
 
     const challenge = getFrozenChallengeOrThrow(
       db,
@@ -1018,6 +1060,8 @@ export function recordExposure(
   }
 
   return db.transaction(() => {
+    requirePreDebriefCoachingAllowed(db, sessionId);
+    if (input.attemptId !== undefined) requirePreDebriefCoachingAllowed(db, getAttemptOrThrow(db, input.attemptId).session_id);
     const objectiveExists = db.prepare(`SELECT 1 FROM learning_objectives WHERE id = ?`);
     for (const objectiveId of input.objectiveIds) {
       if (!objectiveExists.get(objectiveId)) {

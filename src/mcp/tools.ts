@@ -16,7 +16,8 @@ import {
   TeachingArtifactFormat,
 } from "../db/types.js";
 import { OperationError, parseRequestInput } from "../errors.js";
-import { getAttempt } from "../kernel/foundation.js";
+import { getResponseGuidance, getTeachingGuidance } from "../teacher-guidance.js";
+import { commitAttemptResponse, getAttempt } from "../kernel/foundation.js";
 import {
   buildCalibratedPredictionChallenge,
   findCalibratedPredictionCase,
@@ -861,9 +862,15 @@ function handleStudyNext(
     });
 
     if (continuation.kind !== "recommend") {
+      const guidance = continuation.kind === "resume"
+        ? (continuation.commitment.nextFeedbackAction === "collect_response"
+            ? getResponseGuidance(continuation.commitment.mode)
+            : getTeachingGuidance("causal_repair", "answer_coverage"))
+        : undefined;
       return {
         profile: resolvedProfileId,
         continuation,
+        ...(guidance ? { teachingGuidance: guidance } : {}),
       };
     }
 
@@ -923,6 +930,7 @@ function handleStudyNext(
         availableScaffolds,
         intent,
         ...opened,
+        teachingGuidance: getResponseGuidance(intent.deliveryContext),
         teacherOnlyCalibration: built.calibration,
       };
     }
@@ -958,12 +966,14 @@ function handleStudyNext(
         availableScaffolds,
         intent,
         ...opened,
+        teachingGuidance: getResponseGuidance(intent.deliveryContext),
       };
     }
 
     return {
       profile: resolvedProfileId,
       continuation,
+      teachingGuidance: getResponseGuidance(intent.deliveryContext),
       calibratedMatch,
       availableScaffolds,
     };
@@ -998,29 +1008,13 @@ function handleStudySubmit(
         };
       }
       case "commit": {
-        return db.transaction(() => {
-          const existing = getAttempt(db, input.attemptId);
-          if (!existing) throw new OperationError("INVALID_ARGUMENT", "Attempt not found.");
-          if (existing.submitted_at !== null) {
-            if ((input.responseText ?? null) !== existing.response_text ||
-                !isDeepStrictEqual(input.artifactRef ?? null, existing.artifact_ref_json)) {
-              throw new OperationError("COMMIT_CONFLICT", "Attempt is already submitted with a different response.");
-            }
-            if (input.questionSeq !== undefined) {
-              const final = db.prepare("SELECT seq FROM attempt_subquestions WHERE attempt_id = ? AND purpose = 'response' AND superseded_at IS NULL AND response_text IS NOT NULL ORDER BY seq DESC LIMIT 1").get(input.attemptId) as { seq: number } | undefined;
-              if (final?.seq !== input.questionSeq) throw new OperationError("STALE_QUESTION_SEQ", "Commit replay refers to a different response question.");
-            }
-            return { profile: resolvedProfileId, action: "commit", attempt: existing, alreadySubmitted: true };
-          }
-          const attempt = kernel.submitAttempt(input.attemptId, {
-            responseText: input.responseText,
-            questionSeq: input.questionSeq,
-            splitCompletion: input.splitCompletion,
-            activeTimeSeconds: input.activeTimeSeconds,
-            artifactRef: input.artifactRef,
-          });
-          return { profile: resolvedProfileId, action: "commit", attempt, alreadySubmitted: false };
-        }).immediate();
+        return { profile: resolvedProfileId, action: "commit", ...commitAttemptResponse(db, input.attemptId, {
+          responseText: input.responseText,
+          questionSeq: input.questionSeq,
+          splitCompletion: input.splitCompletion,
+          activeTimeSeconds: input.activeTimeSeconds,
+          artifactRef: input.artifactRef,
+        }) };
       }
       case "verify": {
         let attempt = getAttempt(db, input.attemptId);

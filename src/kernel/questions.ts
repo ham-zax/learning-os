@@ -225,6 +225,14 @@ export function openAttemptSubquestion(
   })();
 }
 
+function requireResponseDecompositionAllowed(db: Database.Database, attemptId: number, purpose: QuestionPurpose) {
+  if (purpose !== "response") return;
+  const row = db.prepare("SELECT s.mode FROM attempts a JOIN sessions s ON s.id = a.session_id WHERE a.id = ?").get(attemptId) as { mode: string } | undefined;
+  if (row?.mode === "interview" || row?.mode === "mock") {
+    throw new OperationError("COACHING_DEFERRED", "Teacher-led response decomposition is not allowed during interview or mock performance.");
+  }
+}
+
 export function replaceAttemptSubquestion(
   db: Database.Database,
   attemptId: number,
@@ -232,6 +240,7 @@ export function replaceAttemptSubquestion(
 ): AttemptSubquestion {
   return db.transaction(() => {
     const old = expectedPending(db, attemptId, input.seq);
+    requireResponseDecompositionAllowed(db, attemptId, old.purpose);
     const prepared = prepareSubquestion(db, attemptId, input);
     db.prepare("UPDATE attempt_subquestions SET superseded_at = ? WHERE seq = ?")
       .run(new Date().toISOString(), old.seq);
@@ -247,6 +256,7 @@ export function answerAttemptSubquestion(
   const response = nonempty(input.responseText, "Subquestion response");
   return db.transaction(() => {
     const question = expectedPending(db, attemptId, input.seq);
+    if (input.followUpQuestion) requireResponseDecompositionAllowed(db, attemptId, question.purpose);
     db.prepare("UPDATE attempt_subquestions SET response_text = ?, answered_at = ? WHERE seq = ?")
       .run(response, new Date().toISOString(), question.seq);
     if (input.followUpQuestion) {

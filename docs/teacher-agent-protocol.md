@@ -1,6 +1,6 @@
 # Teacher Agent Protocol (Onboarding & Challenge Authoring)
 
-Optional specialist reference for confirmed onboarding, challenge authoring, and narrowly reviewing an inherited frozen challenge. Everyday teaching and tracked turns follow `skills/learning-os-teacher/SKILL.md` and the shared 5-tool interface (`study_next`, `study_submit`, `study_help`, `study_status`, `study_notes`).
+Optional specialist reference for confirmed onboarding, challenge authoring, and narrowly reviewing an inherited frozen challenge. Everyday teaching and tracked turns follow the authoritative `../skills/learning-os-teacher/references/shared-teaching-contract.md`, the interface mapping in `skills/learning-os-teacher/SKILL.md`, and the shared 5-tool interface (`study_next`, `study_submit`, `study_help`, `study_status`, `study_notes`).
 
 ## Onboarding workflow
 

@@ -1,4 +1,6 @@
 import type Database from "better-sqlite3";
+import { OperationError } from "../errors.js";
+import { getSessionQuestionPresentation } from "./questions.js";
 import {
   ChallengeDefectScope,
   ChallengeRejectionReason,
@@ -31,6 +33,9 @@ export interface RejectActiveChallengeAttemptInput {
   reason: ChallengeRejectionReason;
   defectScope: ChallengeDefectScope;
   detail: string;
+  /** Optional for legacy callers; interactive callers bind the exact attempt and question. */
+  expectedAttemptId?: number;
+  expectedQuestionSeq?: number;
 }
 
 export interface ChallengeAttemptRejectionResult {
@@ -86,6 +91,15 @@ export function rejectActiveChallengeAttempt(
       throw new Error(`Session ${sessionId} has no active challenge attempt to reject`);
     }
 
+    if (input.expectedAttemptId !== undefined && session.active_attempt_id !== input.expectedAttemptId) {
+      throw new OperationError("ATTEMPT_MISMATCH", "The active attempt changed before rejection.", true);
+    }
+    if (input.expectedQuestionSeq !== undefined) {
+      const presentation = getSessionQuestionPresentation(db, sessionId);
+      if (presentation.kind !== "question" || presentation.purpose !== "response" || presentation.seq !== input.expectedQuestionSeq) {
+        throw new OperationError("STALE_ATTEMPT", "The response question changed before rejection.", true);
+      }
+    }
     const attempt = getAttempt(db, session.active_attempt_id);
     if (!attempt) {
       throw new Error(`Active attempt not found: ${session.active_attempt_id}`);
@@ -106,10 +120,8 @@ export function rejectActiveChallengeAttempt(
     }
     const contract = getChallengeAuthoringContract(db, challenge.id, challenge.version);
     if (!contract) {
-      throw new Error(
-        `Challenge ${challenge.id}@${challenge.version} has no persisted authoring contract; ` +
-        "same-intent replacement cannot be reconstructed safely",
-      );
+      throw new OperationError("MISSING_AUTHORING_CONTRACT",
+        `Challenge ${challenge.id}@${challenge.version} has no persisted authoring contract; same-intent replacement cannot be reconstructed safely`);
     }
 
     const rejectedChallenge: RecentChallengeRef = {
@@ -185,5 +197,5 @@ export function rejectActiveChallengeAttempt(
       rejectedChallenge,
       invalidatedEvidenceIds,
     };
-  })();
+  }).immediate();
 }

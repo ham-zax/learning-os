@@ -109,7 +109,13 @@ describe("durable attempt subquestions", () => {
     const replay = callLearningOsTool("study_submit", advanceArgs);
     expect(replay).toMatchObject({ operationReceipt: { answeredSeq: first.seq, openedSeq: secondSeq, alreadyAdvanced: true }, presentation: { seq: secondSeq } });
     expect(db.prepare("SELECT COUNT(*) AS n FROM evidence_events WHERE attempt_id = ?").get(id)).toEqual({ n: 0 });
-    callLearningOsTool("study_submit", { dbPath, action: "commit", attemptId: id, questionSeq: secondSeq, responseText: "1" });
+    const commitArgs = { dbPath, action: "commit", attemptId: id, questionSeq: secondSeq, responseText: "1" };
+    expect(() => callLearningOsTool("study_submit", { ...commitArgs, questionSeq: first.seq })).toThrow(/exact pending/);
+    expect(() => callLearningOsTool("study_submit", { ...commitArgs, questionSeq: undefined })).toThrow(/exact pending/);
+    expect(callLearningOsTool("study_submit", commitArgs)).toMatchObject({ alreadySubmitted: false });
+    expect(callLearningOsTool("study_submit", commitArgs)).toMatchObject({ alreadySubmitted: true });
+    expect(() => callLearningOsTool("study_submit", { ...commitArgs, responseText: "2" })).toThrow(/different response/);
+    expect(() => callLearningOsTool("study_submit", { ...commitArgs, questionSeq: undefined })).toThrow(/exact final/);
     expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(first.seq)).toEqual({ response_text: partial });
     expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(secondSeq)).toEqual({ response_text: "1" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM evidence_events WHERE attempt_id = ?").get(id)).toEqual({ n: 0 });
@@ -125,6 +131,39 @@ describe("durable attempt subquestions", () => {
     expect(receipt.attempt?.answeredSubquestions).toHaveLength(2);
     expect(receipt.attempt?.hintObservations).toEqual([]);
     expect(receipt.attempt?.exposureHistory).toEqual([]);
+  });
+
+  it.each(["mock", "interview"] as const)("blocks pre-debrief coaching at shared write boundaries (%s)", (mode) => {
+    // Keep the existing practice challenge fixture but open a compatible performance challenge.
+    kernel.registerChallenge({
+      id: "performance", version: 1, publicPrompt: "Explain the mechanism.",
+      taskForm: "explanation", deliveryContext: mode,
+      targets: [{ objectiveId: OBJECTIVE_ID, novelty: "same", criterionIds: ["mechanism"] }],
+      rubric: { id: "performance-rubric", version: 1, criteria: [{ id: "mechanism", objectiveId: OBJECTIVE_ID, required: true, description: "Explains the mechanism" }] },
+      verification: { required: false, basis: "frozen_rubric" },
+    });
+    const session = createSession(db, { goalId: GOAL_ID, mode });
+    const id = kernel.openAttempt("performance", 1, session.id).attempt.id;
+    const q = kernel.openAttemptSubquestion(id, { promptText: "Explain the mechanism.", questionChunking: "default" });
+    const before = kernel.resumeSession(session.id);
+    expect(() => kernel.recordHintUse(id, { level: 1, scope: { allTargets: true } })).toThrow(/debrief/);
+    expect(() => kernel.recordTeachingRequest(session.id, { attemptId: id, learnerRequestText: "Help", teachingMaterial: { content: "Example", format: "markdown" } })).toThrow(/debrief/);
+    expect(() => kernel.recordExposure(null, { attemptId: id, objectiveIds: [OBJECTIVE_ID], exposureType: "worked_example_shown", teachingMaterial: { content: "Example", format: "markdown" } })).toThrow(/debrief/);
+    expect(() => kernel.replaceAttemptSubquestion(id, { seq: q.seq, promptText: "Smaller question?", questionChunking: "atomic", scopeCriterionId: "mechanism", scopeNote: "One step" })).toThrow(/decomposition/);
+    expect(() => kernel.answerAttemptSubquestion(id, { seq: q.seq, responseText: "Partial", followUpQuestion: { promptText: "What next?", questionChunking: "default" } })).toThrow(/decomposition/);
+    expect(kernel.resumeSession(session.id)).toEqual(before);
+    expect(() => kernel.submitAttempt(id, { responseText: "My complete answer.", questionSeq: q.seq })).not.toThrow();
+  });
+
+  it("rejects stale defect rejection without changing active learner state", () => {
+    const q = kernel.openAttemptSubquestion(attemptId, { promptText: "Explain the mechanism.", questionChunking: "default" });
+    const before = kernel.resumeSession(sessionId);
+    const defect = { reason: "ambiguous" as const, defectScope: "challenge_intrinsic" as const, detail: "Ambiguous test fixture." };
+    expect(() => kernel.rejectActiveChallengeAttempt(sessionId, { ...defect, expectedAttemptId: attemptId + 1 })).toThrow(/active attempt changed/);
+    expect(() => kernel.rejectActiveChallengeAttempt(sessionId, { ...defect, expectedAttemptId: attemptId, expectedQuestionSeq: q.seq + 1 })).toThrow(/question changed/);
+    expect(() => kernel.rejectActiveChallengeAttempt(sessionId, { ...defect, expectedAttemptId: attemptId, expectedQuestionSeq: q.seq })).toThrow(/no persisted authoring contract/);
+    expect(kernel.resumeSession(sessionId)).toEqual(before);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM challenge_attempt_dispositions").get()).toEqual({n:0});
   });
 
   it("rejects a stale answer instead of applying it to the next pending question", () => {
