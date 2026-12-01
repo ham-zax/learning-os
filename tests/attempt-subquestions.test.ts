@@ -113,6 +113,18 @@ describe("durable attempt subquestions", () => {
     expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(first.seq)).toEqual({ response_text: partial });
     expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(secondSeq)).toEqual({ response_text: "1" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM evidence_events WHERE attempt_id = ?").get(id)).toEqual({ n: 0 });
+    kernel.recordAssessment(id, { evaluatorType: "agent", assessmentBasis: "frozen_rubric",
+      objectiveResults: [{ objectiveId: OBJECTIVE_ID, result: "correct", criteriaMet: ["binding", "prediction"], criteriaUnmet: [], rationale: "Both steps demonstrate the mechanism and prediction." }],
+    });
+    const receipt = kernel.getObjectiveEvidenceReceipt(OBJECTIVE_ID).evidenceHistory.find(e => e.attemptId === id)!;
+    expect(receipt.challenge.publicPrompt).toBe("Explain closure binding and predict the returned count.");
+    expect(receipt.attempt?.presentedSubquestions).toMatchObject([
+      { seq: first.seq, promptText: "Why does the closure retain count?", responseText: partial, scopeCriterionId: "binding" },
+      { seq: secondSeq, promptText: "What count is returned?", responseText: "1", scopeCriterionId: "prediction" },
+    ]);
+    expect(receipt.attempt?.answeredSubquestions).toHaveLength(2);
+    expect(receipt.attempt?.hintObservations).toEqual([]);
+    expect(receipt.attempt?.exposureHistory).toEqual([]);
   });
 
   it("rejects a stale answer instead of applying it to the next pending question", () => {

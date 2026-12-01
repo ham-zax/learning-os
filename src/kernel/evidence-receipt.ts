@@ -21,11 +21,14 @@ import {
   getAttempt,
   getChallenge,
   getExposureEventsByObjective,
+  getHintObservationsForAttempt,
   getLearningObjective,
   getObjectiveProjection,
 } from "./foundation.js";
 import { getClaimObservationsForEvidence, getWeaknessProjections } from "./evidence.js";
 import type { EvidenceClaimObservationSummary } from "./evidence.js";
+import { getAttemptSubquestions } from "./questions.js";
+import type { HintObservation } from "../db/types.js";
 
 export interface EvidenceReceiptChallengeSurface {
   challengeId: string;
@@ -35,6 +38,20 @@ export interface EvidenceReceiptChallengeSurface {
   deliveryContext: DeliveryContext;
   timeBudgetMinutes: number | null;
   criteria: ChallengeCriterion[];
+}
+
+export interface ReceiptSubquestion {
+  seq: number;
+  purpose: "response" | "reconstruction";
+  contextText: string;
+  promptText: string;
+  responseText: string | null;
+  questionChunking: "default" | "atomic";
+  scopeCriterionId: string | null;
+  scopeNote: string | null;
+  openedAt: string;
+  answeredAt: string | null;
+  supersededAt: string | null;
 }
 
 export interface ObjectiveEvidenceReceiptEvent {
@@ -50,6 +67,12 @@ export interface ObjectiveEvidenceReceiptEvent {
     responseText: string | null;
     artifactRef: Record<string, unknown> | null;
     verificationOutput: VerificationOutput | null;
+    /** All saved presentations, including superseded and later reconstruction; not all were displayed or assessed. */
+    presentedSubquestions: ReceiptSubquestion[];
+    answeredSubquestions: ReceiptSubquestion[];
+    /** Durable assistance history for this attempt; timestamps distinguish later repair from pre-submission help. */
+    hintObservations: HintObservation[];
+    exposureHistory: ObjectiveEvidenceReceiptExposure[];
   } | null;
   challenge: EvidenceReceiptChallengeSurface;
   result: EvidenceResult;
@@ -152,6 +175,14 @@ function getEvidenceHistory(
     }
 
     const claimObservations = getClaimObservationsForEvidence(db, evidence.id);
+    const presentedSubquestions: ReceiptSubquestion[] = attempt == null ? [] : getAttemptSubquestions(db, attempt.id).map(q => ({
+      seq: q.seq, purpose: q.purpose, contextText: q.context_text, promptText: q.prompt_text,
+      responseText: q.response_text, questionChunking: q.question_chunking,
+      scopeCriterionId: q.scope_criterion_id, scopeNote: q.scope_note, openedAt: q.opened_at,
+      answeredAt: q.answered_at, supersededAt: q.superseded_at,
+    }));
+    const attemptExposures = attempt == null ? [] : getExposureEventsByObjective(db, objectiveId)
+      .filter(e => e.attempt_id === attempt.id).map(receiptExposure);
     return {
       evidenceEventId: evidence.id,
       supersedesEventId: evidence.supersedes_event_id,
@@ -171,6 +202,10 @@ function getEvidenceHistory(
             responseText: attempt.response_text,
             artifactRef: attempt.artifact_ref_json,
             verificationOutput: attempt.verification_output_json,
+            presentedSubquestions,
+            answeredSubquestions: presentedSubquestions.filter(q => q.responseText !== null),
+            hintObservations: getHintObservationsForAttempt(db, attempt.id),
+            exposureHistory: attemptExposures,
           },
       challenge: {
         challengeId: challenge.id,
@@ -246,6 +281,7 @@ export function getObjectiveEvidenceReceipt(
       "Some historical exposure rows prove that teaching exposure occurred but do not preserve the exact material shown.",
     );
   }
+  limitations.push("Attempt subquestions are saved presentations and responses, not independent proof of learner-visible display. Later reconstruction and repair remain distinct from the original challenge and assessment.");
   limitations.push(
     "V1 support-environment semantics are reconstructed from each frozen challenge prompt/criteria; they are not stored as a separate structured support contract.",
   );
