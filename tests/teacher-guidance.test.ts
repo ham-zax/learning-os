@@ -10,7 +10,8 @@ describe("shared teaching contract", () => {
     expect(teachingContractVersion).toBe("1.2.1");
     const answerCoverage = getTeachingGuidance("answer_coverage").rules.join(" ");
     expect(answerCoverage).toContain("single-criterion atomic split");
-    expect(answerCoverage).toContain("Never credit an undemonstrated required criterion");
+    expect(answerCoverage).toContain("Never credit an undemonstrated required point");
+    expect(answerCoverage).not.toMatch(/\bcriteria\b|\brubric\b/i);
     expect(answerCoverage).toContain("do not downgrade the assessment merely because an optional exploratory follow-up remains unanswered");
     expect(answerCoverage).toContain("Respect requests to pause or stop without automatically submitting or grading");
     expect(answerCoverage).toContain("quote verbatim or clearly identify excerpts and summaries");
