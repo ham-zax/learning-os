@@ -164,6 +164,8 @@ const ASSESSMENT_JSON_SCHEMA = {
 };
 
 const STUDY_SUBMIT_ACTIONS = [
+  "commit",
+  "advance_step",
   "verify",
   "assess",
   "revise",
@@ -207,7 +209,27 @@ const StudyNextInputSchema = z
   })
   .strict();
 
+const SplitCompletionSchema = z.enum(["combined_answer_complete", "learner_ended_partial"]);
+
 const StudySubmitInputSchema = z.union([
+  z.object({
+    ...DbSelectorFields,
+    action: z.literal("commit"),
+    attemptId: z.number().int().positive(),
+    questionSeq: z.number().int().positive().optional(),
+    responseText: z.string().min(1).optional(),
+    artifactRef: z.record(z.string(), z.unknown()).optional(),
+    activeTimeSeconds: z.number().int().nonnegative().optional(),
+    splitCompletion: SplitCompletionSchema.optional(),
+  }).strict(),
+  z.object({
+    ...DbSelectorFields,
+    action: z.literal("advance_step"),
+    attemptId: z.number().int().positive(),
+    expectedQuestionSeq: z.number().int().positive(),
+    responseText: z.string().min(1),
+    nextQuestion: SubquestionInputSchema,
+  }).strict(),
   z
     .object({
       ...DbSelectorFields,
@@ -215,6 +237,7 @@ const StudySubmitInputSchema = z.union([
       attemptId: z.number().int().positive(),
       responseText: z.string().min(1).optional(),
       questionSeq: z.number().int().positive().optional(),
+      splitCompletion: SplitCompletionSchema.optional(),
       activeTimeSeconds: z.number().int().nonnegative().optional(),
       artifactRef: z.record(z.string(), z.unknown()).optional(),
     })
@@ -226,6 +249,7 @@ const StudySubmitInputSchema = z.union([
       attemptId: z.number().int().positive(),
       responseText: z.string().min(1).optional(),
       questionSeq: z.number().int().positive().optional(),
+      splitCompletion: SplitCompletionSchema.optional(),
       activeTimeSeconds: z.number().int().nonnegative().optional(),
       artifactRef: z.record(z.string(), z.unknown()).optional(),
       assessment: AssessmentResultSchema,
@@ -447,7 +471,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         now: { type: "string", description: "Optional ISO-8601 instant (defaults to current time)." },
         availableMinutes: { type: "integer", minimum: 1, description: "Remaining active study minutes (mutually exclusive with oneEpisode)." },
         oneEpisode: { type: "boolean", description: "Select exactly one episode without inventing a time budget." },
-        resumeParked: { type: "boolean", description: "When true, resume the goal's parked session instead of bypassing it." },
+        resumeParked: { type: "boolean", description: "Omit to resume compatible parked work for an explicit episode or time budget; true forces resume, false deliberately bypasses." },
         practicalWork: { type: "string", enum: ["ask_first", "conversation_only"] },
         retestEligibleWeaknessKeys: { type: "array", items: { type: "string" } },
         mainDeliveryContext: { type: "string", enum: ["learn", "practice", "review", "interview", "mock"] },
@@ -472,12 +496,20 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "study_submit",
     description:
-      "Execute learner turn transitions: 'verify' (run packaged deterministic verification after commitment and return ready verificationOutput), 'assess', 'revise', 'teach_first', 'clarify', 'split', 'reconstruct', 'close_feedback', 'park', 'unpark', or 'abandon'.",
+      "Execute learner turn transitions: 'advance_step' saves a partial answer and opens a distinct missing requirement; 'commit' saves the final response before grading; 'verify' (run packaged deterministic verification after commitment and return ready verificationOutput), 'assess', 'revise', 'teach_first', 'clarify', 'split', 'reconstruct', 'close_feedback', 'park', 'unpark', or 'abandon'.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["action"],
       allOf: [
+        {
+          if: { properties: { action: { const: "commit" } }, required: ["action"] },
+          then: { required: ["attemptId"] },
+        },
+        {
+          if: { properties: { action: { const: "advance_step" } }, required: ["action"] },
+          then: { required: ["attemptId", "expectedQuestionSeq", "responseText", "nextQuestion"] },
+        },
         {
           if: { properties: { action: { const: "verify" } }, required: ["action"] },
           then: { required: ["attemptId"] },
@@ -535,7 +567,10 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         attemptId: { type: "integer", minimum: 1 },
         sessionId: { type: "integer", minimum: 1 },
         seq: { type: "integer", minimum: 1 },
-        questionSeq: { type: "integer", minimum: 1 },
+        questionSeq: { type: "integer", minimum: 1, description: "Exact pending question sequence when committing a presented question." },
+        expectedQuestionSeq: { type: "integer", minimum: 1, description: "Required optimistic sequence for advance_step." },
+        nextQuestion: { ...SUBQUESTION_JSON_SCHEMA, description: "A distinct uncovered requirement for advance_step; preserve atomic scope." },
+        splitCompletion: { type: "string", enum: ["combined_answer_complete", "learner_ended_partial"], description: "Only when accumulated answers cover the full task or the learner explicitly ends with a partial answer. Not a mastery judgment." },
         responseText: { type: "string", minLength: 1, description: "Verbatim learner text with zero edits." },
         learnerRequestText: { type: "string", minLength: 1, description: "Verbatim learner teaching request for action='teach_first'." },
         activeTimeSeconds: { type: "integer", minimum: 0 },
@@ -951,6 +986,42 @@ function handleStudySubmit(
   try {
     const kernel = createTeacherKernel(db, { knowledgeRoot });
     switch (input.action) {
+      case "advance_step": {
+        return {
+          profile: resolvedProfileId,
+          action: "advance_step",
+          ...kernel.advanceAttemptSubquestion(input.attemptId, {
+            expectedQuestionSeq: input.expectedQuestionSeq,
+            responseText: input.responseText,
+            nextQuestion: input.nextQuestion,
+          }),
+        };
+      }
+      case "commit": {
+        return db.transaction(() => {
+          const existing = getAttempt(db, input.attemptId);
+          if (!existing) throw new OperationError("INVALID_ARGUMENT", "Attempt not found.");
+          if (existing.submitted_at !== null) {
+            if ((input.responseText ?? null) !== existing.response_text ||
+                !isDeepStrictEqual(input.artifactRef ?? null, existing.artifact_ref_json)) {
+              throw new OperationError("COMMIT_CONFLICT", "Attempt is already submitted with a different response.");
+            }
+            if (input.questionSeq !== undefined) {
+              const final = db.prepare("SELECT seq FROM attempt_subquestions WHERE attempt_id = ? AND purpose = 'response' AND superseded_at IS NULL AND response_text IS NOT NULL ORDER BY seq DESC LIMIT 1").get(input.attemptId) as { seq: number } | undefined;
+              if (final?.seq !== input.questionSeq) throw new OperationError("STALE_QUESTION_SEQ", "Commit replay refers to a different response question.");
+            }
+            return { profile: resolvedProfileId, action: "commit", attempt: existing, alreadySubmitted: true };
+          }
+          const attempt = kernel.submitAttempt(input.attemptId, {
+            responseText: input.responseText,
+            questionSeq: input.questionSeq,
+            splitCompletion: input.splitCompletion,
+            activeTimeSeconds: input.activeTimeSeconds,
+            artifactRef: input.artifactRef,
+          });
+          return { profile: resolvedProfileId, action: "commit", attempt, alreadySubmitted: false };
+        }).immediate();
+      }
       case "verify": {
         let attempt = getAttempt(db, input.attemptId);
         if (!attempt) {
@@ -985,6 +1056,7 @@ function handleStudySubmit(
           attempt = kernel.submitAttempt(input.attemptId, {
             responseText: input.responseText,
             questionSeq: input.questionSeq,
+            splitCompletion: input.splitCompletion,
             activeTimeSeconds: input.activeTimeSeconds,
             artifactRef: input.artifactRef,
           });
@@ -1056,6 +1128,7 @@ function handleStudySubmit(
             response: {
               responseText: input.responseText,
               questionSeq: input.questionSeq,
+              splitCompletion: input.splitCompletion,
               activeTimeSeconds: input.activeTimeSeconds,
               artifactRef: input.artifactRef,
             },

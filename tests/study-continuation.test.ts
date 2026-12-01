@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createGoal, createSession, setGoalObjective } from "../src/db/database.js";
+import { createGoal, createSession, setGoalBookmark, setGoalObjective } from "../src/db/database.js";
 import { recordAssessment } from "../src/kernel/evidence.js";
 import {
   completeSessionFeedback,
@@ -85,6 +85,24 @@ describe("study continuation", () => {
         },
         additionalResumableSessionIds: [],
       });
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  it("auto-resumes compatible parked work for a bounded episode but preserves deliberate bypass and active-work precedence", () => {
+    const fixture = createKernelFixture();
+    try {
+      const parked = fixture.openPracticeAttempt();
+      setGoalBookmark(fixture.db, GOAL_ID, { parkedSessionId: parked.sessionId });
+      const input = { goalId: GOAL_ID, oneEpisode: true };
+      expect(getStudyContinuation(fixture.db, input)).toMatchObject({ kind: "resume", commitment: { sessionId: parked.sessionId } });
+      expect(getStudyContinuation(fixture.db, { ...input, resumeParked: false }).kind).toBe("recommend");
+      expect(getStudyContinuation(fixture.db, { ...input, mainDeliveryContext: "mock" }).kind).toBe("recommend");
+      expect(getStudyContinuation(fixture.db, { goalId: GOAL_ID }).kind).toBe("needs_budget");
+      const active = fixture.openPracticeAttempt();
+      expect(getStudyContinuation(fixture.db, input)).toMatchObject({ kind: "resume", commitment: { sessionId: active.sessionId } });
+      expect(getStudyContinuation(fixture.db, { ...input, resumeParked: true })).toMatchObject({ kind: "resume", commitment: { sessionId: parked.sessionId } });
     } finally {
       fixture.db.close();
     }

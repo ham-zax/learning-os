@@ -35,7 +35,7 @@ export interface StudyContinuationInput {
   availableMinutes?: number;
   /** Explicit one-episode request; mutually exclusive with availableMinutes. */
   oneEpisode?: boolean;
-  /** When true, resume a parked unsubmitted session instead of bypassing it. */
+  /** Omitted: resume compatible parked work for a bounded episode. True: force parked resume; false: intentionally bypass. */
   resumeParked?: boolean;
   /** Read-only planning choice before a session exists; save it when creating that session. */
   practicalWork?: PracticalWorkPreference;
@@ -51,6 +51,8 @@ export type ContinuationActionId =
   | "assess"
   | "revise"
   | "clarify"
+  | "advance_step"
+  | "commit"
   | "split"
   | "teach_first"
   | "park"
@@ -271,7 +273,9 @@ function deriveResumeAllowedActions(
 ): ContinuationActionId[] {
   switch (commitment.nextFeedbackAction) {
     case "collect_response":
-      return ["assess", "clarify", "split", "teach_first", "park", "abandon"];
+      return commitment.mode === "mock" || commitment.mode === "interview"
+        ? ["commit", "assess", "park", "abandon"]
+        : ["commit", "assess", "clarify", "advance_step", "split", "teach_first", "park", "abandon"];
     case "run_verification":
     case "assess_response": {
       const hasExistingHistory =
@@ -335,12 +339,15 @@ export function getStudyContinuation(
       entry.phase === "awaiting_assessment" ||
       entry.phase === "feedback",
   );
-  const candidateSession =
-    requiredReconstruction ??
-    unresolvedSubmitted ??
-    (input.resumeParked && parkedId !== null
-      ? resumable.find((entry) => entry.session.id === parkedId)
-      : resumable.find((entry) => entry.session.id !== parkedId));
+  const parked = parkedId === null ? undefined : resumable.find((entry) => entry.session.id === parkedId);
+  const active = resumable.find((entry) => entry.session.id !== parkedId);
+  const explicitPerformance = input.mainDeliveryContext === "mock" || input.mainDeliveryContext === "interview";
+  const compatibleParked = parked && (!explicitPerformance || parked.session.mode === input.mainDeliveryContext) ? parked : undefined;
+  const automaticParked = input.resumeParked === undefined && (input.oneEpisode || input.availableMinutes !== undefined)
+    ? compatibleParked
+    : undefined;
+  const candidateSession = requiredReconstruction ?? unresolvedSubmitted ??
+    (input.resumeParked === true ? parked ?? active : active ?? automaticParked);
 
   if (candidateSession) {
     const presentation = getSessionQuestionPresentation(db, candidateSession.session.id);

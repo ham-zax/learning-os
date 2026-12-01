@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { answerAttemptSubquestion, getAttemptSubquestions, openAttemptSubquestion } from "./questions.js";
+import { answerAttemptSubquestion, getAttemptSubquestions, getIncompleteSplitCriterionIds, openAttemptSubquestion } from "./questions.js";
 import type { OpenAttemptSubquestionInput } from "./questions.js";
 import {
   AttemptSchema,
@@ -46,7 +46,7 @@ import {
   getGoalObjectives,
   getPracticalWorkPolicy,
 } from "../db/database.js";
-import { parseRequestInput } from "../errors.js";
+import { OperationError, parseRequestInput } from "../errors.js";
 import {
   ChallengeAuthoringContractSchema,
   ChallengeIntentSchema,
@@ -78,6 +78,8 @@ export interface SubmitAttemptInput {
   artifactRef?: Record<string, unknown>;
   /** Answer this pending response question and submit with the same text in one transaction. */
   questionSeq?: number;
+  /** Explicit completion intent when a split has structurally unattempted criteria. Not a mastery assertion. */
+  splitCompletion?: "combined_answer_complete" | "learner_ended_partial";
   /** Reliable active learner time known so far; omit when unknown. */
   activeTimeSeconds?: number;
 }
@@ -823,6 +825,13 @@ export function submitAttempt(
       );
     }
 
+    const unattempted = getIncompleteSplitCriterionIds(db, attemptId);
+    if (input.splitCompletion !== undefined && !["combined_answer_complete", "learner_ended_partial"].includes(input.splitCompletion)) {
+      throw new OperationError("INVALID_ARGUMENT", "Invalid split completion reason.");
+    }
+    if (unattempted.length && !input.splitCompletion) {
+      throw new OperationError("INCOMPLETE_SPLIT_STEPS", "Split response has unattempted frozen criteria. Advance to a distinct missing requirement, or explicitly declare combined answer completion or learner-ended partial submission.");
+    }
     const submittedAt = new Date().toISOString();
     const update = db
       .prepare(

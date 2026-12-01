@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { AttemptSchema, AttemptSubquestionSchema, SessionSchema } from "../db/types.js";
 import type { AttemptSubquestion, Session } from "../db/types.js";
+import { OperationError } from "../errors.js";
 
 type QuestionPurpose = AttemptSubquestion["purpose"];
 type QuestionChunking = AttemptSubquestion["question_chunking"];
@@ -256,6 +257,86 @@ export function answerAttemptSubquestion(
       db.prepare("SELECT * FROM attempt_subquestions WHERE seq = ?").get(question.seq),
     );
   })();
+}
+
+export interface AdvanceAttemptSubquestionInput {
+  expectedQuestionSeq: number;
+  responseText: string;
+  nextQuestion: OpenAttemptSubquestionInput;
+}
+
+/**
+ * Persist a genuinely partial response and open its next required step atomically.
+ * The original sequence is a bounded replay key in schema v24. An exact saved
+ * response and immediate successor may be returned as a historical receipt;
+ * the current presentation is always read separately. No mastery is inferred.
+ * A general operation-ID ledger requires a separately reviewed migration.
+ */
+export function advanceAttemptSubquestion(
+  db: Database.Database,
+  attemptId: number,
+  input: AdvanceAttemptSubquestionInput,
+) {
+  validateSeq(input.expectedQuestionSeq);
+  nonempty(input.responseText, "Subquestion response");
+  return db.transaction(() => {
+    const purpose = activePurpose(db, attemptId);
+    const attempt = AttemptSchema.parse(db.prepare("SELECT * FROM attempts WHERE id = ?").get(attemptId));
+    const session = SessionSchema.parse(db.prepare("SELECT * FROM sessions WHERE id = ?").get(attempt.session_id));
+    if (purpose !== "response" || session.mode === "interview" || session.mode === "mock") {
+      throw new OperationError("COACHING_DEFERRED", "Stepwise coaching is unavailable during this performance or reconstruction.");
+    }
+    const history = getAttemptSubquestions(db, attemptId).filter((q) => q.purpose === "response");
+    const sourceIndex = history.findIndex((q) => q.seq === input.expectedQuestionSeq);
+    const source = history[sourceIndex];
+    if (!source || source.superseded_at !== null) {
+      throw new OperationError("STALE_QUESTION_SEQ", "The expected response question is no longer valid.", true);
+    }
+    if (source.question_chunking === "atomic" && input.nextQuestion.questionChunking !== "atomic") {
+      throw new OperationError("INVALID_ARGUMENT", "An atomic step requires explicit next-step scope.");
+    }
+    const prepared = prepareSubquestion(db, attemptId, {
+      ...input.nextQuestion,
+      contextText: input.nextQuestion.contextText?.trim() ? input.nextQuestion.contextText : source.context_text,
+    });
+    const receipt = (opened: AttemptSubquestion, alreadyAdvanced: boolean) => ({
+      operationReceipt: { answeredSeq: source.seq, openedSeq: opened.seq, openedPromptText: opened.prompt_text, alreadyAdvanced },
+      presentation: getSessionQuestionPresentation(db, session.id),
+    });
+    if (source.response_text !== null) {
+      const next = history[sourceIndex + 1];
+      if (source.response_text === input.responseText && next &&
+          next.prompt_text === prepared.prompt && next.context_text === prepared.context &&
+          next.question_chunking === prepared.chunking && next.scope_criterion_id === prepared.scopeCriterionId &&
+          next.scope_note === prepared.scopeNote) {
+        return receipt(next, true);
+      }
+      throw new OperationError("STALE_QUESTION_SEQ", "The earlier question was already answered with a different transition.", true);
+    }
+    if (source.prompt_text === prepared.prompt && source.context_text === prepared.context) {
+      throw new OperationError("STEP_CONFLICT", "Advance must open a distinct question; clarify ambiguity instead.");
+    }
+    const pending = pendingQuestion(db, attemptId);
+    if (!pending || pending.seq !== source.seq) {
+      throw new OperationError("STALE_QUESTION_SEQ", "The expected response question is not pending.", true);
+    }
+    const opened = answerAttemptSubquestion(db, attemptId, {
+      seq: source.seq, responseText: input.responseText,
+      followUpQuestion: { ...input.nextQuestion, contextText: prepared.context },
+    });
+    return receipt(opened, false);
+  }).immediate();
+}
+
+/** Structural scope coverage, never semantic assessment or mastery. */
+export function getIncompleteSplitCriterionIds(db: Database.Database, attemptId: number): string[] {
+  const rows = getAttemptSubquestions(db, attemptId).filter((q) => q.purpose === "response" && q.superseded_at === null);
+  if (!rows.some((q) => q.question_chunking === "atomic")) return [];
+  const attempt = AttemptSchema.parse(db.prepare("SELECT * FROM attempts WHERE id = ?").get(attemptId));
+  const required = db.prepare("SELECT criterion_id FROM challenge_criteria WHERE challenge_id = ? AND version = ? AND required = 1 ORDER BY position")
+    .all(attempt.challenge_id, attempt.challenge_version) as Array<{ criterion_id: string }>;
+  const attempted = new Set(rows.filter((q) => q.response_text !== null && q.scope_criterion_id !== null).map((q) => q.scope_criterion_id));
+  return required.map((r) => r.criterion_id).filter((id) => !attempted.has(id));
 }
 
 /** A small display view. Never synthesize a question from a solution or old answers. */

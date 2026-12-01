@@ -102,12 +102,14 @@ import type { ActivateQuestionBankItemInput } from "./ingest/question-bank.js";
 import { getStudyContinuation } from "./study/continuation.js";
 import type { StudyContinuationInput } from "./study/continuation.js";
 import {
+  advanceAttemptSubquestion,
   answerAttemptSubquestion,
   getSessionQuestionPresentation,
   openAttemptSubquestion,
   replaceAttemptSubquestion,
 } from "./kernel/questions.js";
 import type {
+  AdvanceAttemptSubquestionInput,
   AnswerAttemptSubquestionInput,
   OpenAttemptSubquestionInput,
   ReplaceAttemptSubquestionInput,
@@ -223,6 +225,8 @@ export function createTeacherKernel(db: Database.Database, options: { knowledgeR
       openAttemptSubquestion(db, attemptId, input),
     answerAttemptSubquestion: (attemptId: number, input: AnswerAttemptSubquestionInput) =>
       answerAttemptSubquestion(db, attemptId, input),
+    advanceAttemptSubquestion: (attemptId: number, input: AdvanceAttemptSubquestionInput) =>
+      advanceAttemptSubquestion(db, attemptId, input),
     recordHintUse: (attemptId: number, input: RecordHintUseInput) =>
       recordHintUse(db, attemptId, input),
     recordExposure: (sessionId: number | null, input: RecordExposureInput) =>

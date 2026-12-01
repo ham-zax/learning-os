@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createDatabase } from "../src/db/database.js";
+import { createDatabase, createSession } from "../src/db/database.js";
+import { callLearningOsTool } from "../src/mcp/tools.js";
 import { createTeacherKernel } from "../src/teacher.js";
 import { createKernelFixture, GOAL_ID, OBJECTIVE_ID } from "./helpers/kernel-fixture.js";
 
@@ -72,6 +73,46 @@ describe("durable attempt subquestions", () => {
       contextText, promptText: "Another?", questionChunking: "default",
     }))
       .toThrow("after attempt submission");
+  });
+
+  it("Task 42 regression: advances partial split answers, prevents premature grading, and replays without replacing the current question", () => {
+    kernel.registerChallenge({
+      id: "closure-regression", version: 1, publicPrompt: "Explain closure binding and predict the returned count.",
+      taskForm: "explanation", deliveryContext: "practice",
+      targets: [{ objectiveId: OBJECTIVE_ID, novelty: "same", criterionIds: ["binding", "prediction"] }],
+      rubric: { id: "closure-regression-rubric", version: 1, criteria: [
+        { id: "binding", objectiveId: OBJECTIVE_ID, required: true, description: "Explains live lexical binding" },
+        { id: "prediction", objectiveId: OBJECTIVE_ID, required: true, description: "Predicts the count" },
+      ] },
+      verification: { required: false, basis: "frozen_rubric" },
+    });
+    const session = createSession(db, { goalId: GOAL_ID, mode: "practice" });
+    const id = kernel.openAttempt("closure-regression", 1, session.id).attempt.id;
+    const first = kernel.openAttemptSubquestion(id, {
+      questionChunking: "atomic", scopeCriterionId: "binding", scopeNote: "Explain live binding", promptText: "Why does the closure retain count?",
+    });
+    const partial = "It retains a live lexical binding.";
+    const assessment = {
+      evaluatorType: "agent", assessmentBasis: "frozen_rubric",
+      objectiveResults: [{ objectiveId: OBJECTIVE_ID, result: "partially_correct", criteriaMet: ["binding"], criteriaUnmet: ["prediction"], rationale: "Missing prediction." }],
+    };
+    expect(() => callLearningOsTool("study_submit", { dbPath, action: "assess", attemptId: id, questionSeq: first.seq, responseText: partial, assessment }))
+      .toThrow(/unattempted frozen criteria/);
+    expect(db.prepare("SELECT response_text, submitted_at FROM attempts WHERE id = ?").get(id)).toEqual({ response_text: null, submitted_at: null });
+    expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(first.seq)).toEqual({ response_text: null });
+    const advanceArgs = { dbPath, action: "advance_step", attemptId: id, expectedQuestionSeq: first.seq, responseText: partial,
+      nextQuestion: { questionChunking: "atomic", scopeCriterionId: "prediction", scopeNote: "Predict the value", promptText: "What count is returned?" } };
+    const advanced = callLearningOsTool("study_submit", advanceArgs) as { presentation: { seq: number } };
+    const secondSeq = advanced.presentation.seq;
+    expect(advanced).toMatchObject({ operationReceipt: { answeredSeq: first.seq, openedSeq: secondSeq, alreadyAdvanced: false } });
+    expect(() => callLearningOsTool("study_submit", { ...advanceArgs, responseText: "different" })).toThrow(/different transition/);
+    const replay = callLearningOsTool("study_submit", advanceArgs);
+    expect(replay).toMatchObject({ operationReceipt: { answeredSeq: first.seq, openedSeq: secondSeq, alreadyAdvanced: true }, presentation: { seq: secondSeq } });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM evidence_events WHERE attempt_id = ?").get(id)).toEqual({ n: 0 });
+    callLearningOsTool("study_submit", { dbPath, action: "commit", attemptId: id, questionSeq: secondSeq, responseText: "1" });
+    expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(first.seq)).toEqual({ response_text: partial });
+    expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(secondSeq)).toEqual({ response_text: "1" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM evidence_events WHERE attempt_id = ?").get(id)).toEqual({ n: 0 });
   });
 
   it("rejects a stale answer instead of applying it to the next pending question", () => {
