@@ -479,10 +479,11 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
   it("enforces privacy-safe allowlisted validation errors, discriminator union branches, and schema parity", () => {
     const submitTool = MCP_TOOLS.find((t) => t.name === "study_submit")!;
     expect(submitTool.inputSchema).toHaveProperty("allOf");
-    expect((submitTool.inputSchema.allOf as unknown[]).length).toBe(11);
+    expect((submitTool.inputSchema.allOf as unknown[]).length).toBe(12);
     expect(submitTool.inputSchema.allOf).toEqual(expect.arrayContaining([
       expect.objectContaining({ if: { properties: { action: { const: "advance_step" } }, required: ["action"] }, then: { required: ["attemptId", "expectedQuestionSeq", "responseText", "nextQuestion"] } }),
       expect.objectContaining({ if: { properties: { action: { const: "commit" } }, required: ["action"] }, then: { required: ["attemptId"] } }),
+      expect.objectContaining({ if: { properties: { action: { const: "reject_challenge" } }, required: ["action"] }, then: { required: ["reason", "defectScope", "detail"] } }),
     ]));
     expect(submitTool.inputSchema).toMatchObject({ additionalProperties: false });
 
