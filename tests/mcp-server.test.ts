@@ -632,6 +632,36 @@ describe("Learning OS 5-tool MCP server", () => {
         },
       }),
     ).toThrow(/has not been rejected/i);
+    // An already rejected attempt is not a bypass for unresolved replacement work.
+    const duplicateReplacement = {
+      dbPath,
+      replaceRejectedAttemptId: attemptId,
+      promptText: "Another replacement.",
+      challengeSpec: {
+        id: "mcp-replacement-duplicate",
+        version: 1,
+        publicPrompt: "Another replacement.",
+        taskForm: intent.taskForm,
+        deliveryContext: intent.deliveryContext,
+        targets: [{ objectiveId: OBJECTIVE_ID, novelty: "same", criterionIds: ["mechanism"] }],
+        rubric: {
+          id: "mcp-replacement-duplicate-rubric",
+          version: 1,
+          criteria: [{ id: "mechanism", objectiveId: OBJECTIVE_ID, required: true, description: "Explains mechanism." }],
+        },
+        verification: { required: false, basis: "frozen_rubric" },
+        gradingBasis: "frozen_rubric",
+      },
+    };
+    expect(() => callLearningOsTool("study_next", duplicateReplacement)).toThrow(/Resolve existing session work/i);
+    expect(() => callLearningOsTool("study_next", { ...duplicateReplacement, goalId: "different-goal" })).toThrow(/Replacement goal must match/i);
+    const dbDuplicate = createDatabase(dbPath);
+    try {
+      expect(dbDuplicate.prepare("SELECT COUNT(*) AS n FROM attempts").get()).toEqual({ n: 2 });
+      expect(dbDuplicate.prepare("SELECT COUNT(*) AS n FROM challenge_versions WHERE challenge_id = ?").get("mcp-replacement-duplicate")).toEqual({ n: 0 });
+    } finally {
+      dbDuplicate.close();
+    }
     const verbatim = "My original submitted explanation that must stay immutable.";
     callLearningOsTool("study_submit", {
       dbPath,

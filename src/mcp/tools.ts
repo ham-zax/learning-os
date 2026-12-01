@@ -878,6 +878,19 @@ function handleStudyNext(
             pack.objective.capabilityId === intent.capabilityId,
         );
       const opened = db.transaction(() => {
+        if (input.goalId !== undefined && input.goalId !== intent.goalId) {
+          throw new OperationError("INVALID_ARGUMENT", "Replacement goal must match the rejected attempt.");
+        }
+        const current = kernel.getStudyContinuation({
+          goalId: intent.goalId,
+          oneEpisode: input.oneEpisode,
+          availableMinutes: input.availableMinutes,
+          resumeParked: input.resumeParked,
+          mainDeliveryContext: intent.deliveryContext,
+        });
+        if (current.kind === "resume") {
+          throw new OperationError("CONTINUATION_BLOCKED", "Resolve existing session work before opening a replacement.", true);
+        }
         const challenge = kernel.registerChallenge(input.challengeSpec!, intent);
         const session = kernel.createSession(
           intent.goalId,
@@ -898,7 +911,7 @@ function handleStudyNext(
           presentation: kernel.getSessionQuestionPresentation(session.id),
           feedback: kernel.getSessionFeedback(session.id),
         };
-      })();
+      }).immediate();
       return {
         profile: resolvedProfileId,
         kind: "opened",
