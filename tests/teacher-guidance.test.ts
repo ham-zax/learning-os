@@ -7,8 +7,14 @@ describe("shared teaching contract", () => {
   it("uses the authoritative packaged bytes and version", () => {
     const doc = readFileSync(new URL("../skills/learning-os-teacher/references/shared-teaching-contract.md", import.meta.url));
     expect(teachingContractSha256).toBe(createHash("sha256").update(doc).digest("hex"));
-    expect(teachingContractVersion).toBe("1.2.0");
-    expect(getTeachingGuidance("answer_coverage").rules.join(" ")).toContain("single-criterion atomic split");
+    expect(teachingContractVersion).toBe("1.2.1");
+    const answerCoverage = getTeachingGuidance("answer_coverage").rules.join(" ");
+    expect(answerCoverage).toContain("single-criterion atomic split");
+    expect(answerCoverage).toContain("Never credit an undemonstrated required criterion");
+    expect(answerCoverage).toContain("do not downgrade the assessment merely because an optional exploratory follow-up remains unanswered");
+    expect(answerCoverage).toContain("Respect requests to pause or stop without automatically submitting or grading");
+    expect(answerCoverage).toContain("quote verbatim or clearly identify excerpts and summaries");
+    expect(getTeachingGuidance("performance_coverage").rules.join(" ")).toContain("quote verbatim or clearly identify excerpts and summaries");
     expect(getResponseGuidance("practice").rules.join(" ")).toContain("entire original challenge");
     expect(getResponseGuidance("practice").rules.join(" ")).toContain("do not grade unrelated material");
     expect(() => getTeachingGuidance("unknown")).toThrow(/Unknown teaching situation/);
