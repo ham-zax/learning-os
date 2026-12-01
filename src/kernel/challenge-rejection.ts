@@ -46,6 +46,89 @@ export interface ChallengeAttemptRejectionResult {
   invalidatedEvidenceIds: string[];
 }
 
+export interface RejectedAttemptReplacementContext {
+  disposition: ChallengeAttemptDispositionRow;
+  session: Session;
+  replacementIntent: ChallengeIntent;
+  rejectedChallenge: RecentChallengeRef;
+}
+
+function buildReplacementIntent(
+  db: Database.Database,
+  attemptId: number,
+  challengeId: string,
+  challengeVersion: number,
+  performedAt: string,
+): { replacementIntent: ChallengeIntent; rejectedChallenge: RecentChallengeRef } {
+  const challenge = getChallenge(db, challengeId, challengeVersion);
+  if (!challenge) {
+    throw new Error(`Frozen challenge version not found: ${challengeId}@${challengeVersion}`);
+  }
+  const contract = getChallengeAuthoringContract(db, challenge.id, challenge.version);
+  if (!contract) {
+    throw new OperationError(
+      "MISSING_AUTHORING_CONTRACT",
+      `Challenge ${challenge.id}@${challenge.version} has no persisted authoring contract; same-intent replacement cannot be reconstructed safely`,
+    );
+  }
+  const rejectedChallenge: RecentChallengeRef = {
+    challengeId: challenge.id,
+    version: challenge.version,
+    attemptId,
+    taskForm: challenge.taskForm,
+    novelty: challenge.targets[0]?.novelty ?? contract.novelty,
+    performedAt,
+  };
+  const { contractVersion: _contractVersion, ...baseIntent } = contract;
+  const replacementIntent = ChallengeIntentSchema.parse({
+    ...baseIntent,
+    avoidRecentChallenges: [
+      rejectedChallenge,
+      ...contract.avoidRecentChallenges.filter(
+        (item) =>
+          item.challengeId !== rejectedChallenge.challengeId ||
+          item.version !== rejectedChallenge.version ||
+          item.attemptId !== rejectedChallenge.attemptId,
+      ),
+    ],
+  });
+  return { replacementIntent, rejectedChallenge };
+}
+
+export function getRejectedAttemptReplacementIntent(
+  db: Database.Database,
+  attemptId: number,
+): RejectedAttemptReplacementContext {
+  const attempt = getAttempt(db, attemptId);
+  if (!attempt) {
+    throw new OperationError("INVALID_ARGUMENT", `Attempt not found: ${attemptId}`);
+  }
+  const disposition = getChallengeAttemptDisposition(db, attemptId);
+  if (!disposition) {
+    throw new OperationError(
+      "INVALID_ARGUMENT",
+      `Attempt ${attemptId} has not been rejected; call study_submit(action='reject_challenge') first.`,
+    );
+  }
+  if (attempt.session_id === null) {
+    throw new OperationError("INVALID_ARGUMENT", `Rejected attempt ${attemptId} has no associated session.`);
+  }
+  if (attempt.challenge_id === null || attempt.challenge_version === null) {
+    throw new OperationError("INVALID_ARGUMENT", `Rejected attempt ${attemptId} has no frozen challenge reference.`);
+  }
+  const session = SessionSchema.parse(
+    db.prepare(`SELECT * FROM sessions WHERE id = ?`).get(attempt.session_id),
+  );
+  const { replacementIntent, rejectedChallenge } = buildReplacementIntent(
+    db,
+    attempt.id,
+    attempt.challenge_id,
+    attempt.challenge_version,
+    attempt.submitted_at ?? attempt.started_at,
+  );
+  return { disposition, session, replacementIntent, rejectedChallenge };
+}
+
 function requireDetail(value: string): string {
   const detail = value.trim();
   if (detail.length === 0) {
@@ -112,39 +195,13 @@ export function rejectActiveChallengeAttempt(
       throw new Error(`Session ${sessionId} active attempt does not match its frozen challenge reference`);
     }
 
-    const challenge = getChallenge(db, session.active_challenge_id, session.active_challenge_version);
-    if (!challenge) {
-      throw new Error(
-        `Frozen challenge version not found: ${session.active_challenge_id}@${session.active_challenge_version}`,
-      );
-    }
-    const contract = getChallengeAuthoringContract(db, challenge.id, challenge.version);
-    if (!contract) {
-      throw new OperationError("MISSING_AUTHORING_CONTRACT",
-        `Challenge ${challenge.id}@${challenge.version} has no persisted authoring contract; same-intent replacement cannot be reconstructed safely`);
-    }
-
-    const rejectedChallenge: RecentChallengeRef = {
-      challengeId: challenge.id,
-      version: challenge.version,
-      attemptId: attempt.id,
-      taskForm: challenge.taskForm,
-      novelty: challenge.targets[0]?.novelty ?? contract.novelty,
-      performedAt: attempt.submitted_at ?? attempt.started_at,
-    };
-    const { contractVersion: _contractVersion, ...baseIntent } = contract;
-    const replacementIntent = ChallengeIntentSchema.parse({
-      ...baseIntent,
-      avoidRecentChallenges: [
-        rejectedChallenge,
-        ...contract.avoidRecentChallenges.filter(
-          (item) =>
-            item.challengeId !== rejectedChallenge.challengeId ||
-            item.version !== rejectedChallenge.version ||
-            item.attemptId !== rejectedChallenge.attemptId,
-        ),
-      ],
-    });
+    const { replacementIntent, rejectedChallenge } = buildReplacementIntent(
+      db,
+      attempt.id,
+      session.active_challenge_id,
+      session.active_challenge_version,
+      attempt.submitted_at ?? attempt.started_at,
+    );
 
     if (attempt.submitted_at === null) {
       const disposition = insertDisposition(

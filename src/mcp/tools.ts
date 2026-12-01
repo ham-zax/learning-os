@@ -207,6 +207,7 @@ const StudyNextInputSchema = z
     transferDeliveryContext: DeliveryContext.optional(),
     autoOpenCalibrated: z.boolean().optional(),
     activateBankItemId: z.string().min(1).optional(),
+    replaceRejectedAttemptId: z.number().int().positive().optional(),
     challengeSpec: ChallengeSpecSchema.optional(),
     promptText: z.string().min(1).optional(),
     contextText: z.string().min(1).optional(),
@@ -501,9 +502,14 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "string",
           description: "Promote a searchable question_bank_items entry into a durable concept, objective, matching frozen challenge, and active goal membership.",
         },
+        replaceRejectedAttemptId: {
+          type: "integer",
+          minimum: 1,
+          description: "Rejected attemptId from study_submit(action='reject_challenge'); uses its persisted same-intent replacementIntent when opening challengeSpec.",
+        },
         challengeSpec: {
           type: "object",
-          description: "Optional frozen ChallengeSpec to register and open atomically for the recommended intent.",
+          description: "Optional frozen ChallengeSpec to register and open atomically for the recommended or replacement intent.",
         },
         promptText: { type: "string", description: "First learner-facing prompt when opening challengeSpec." },
         contextText: { type: "string", description: "Optional context override when opening challengeSpec (defaults to challengeSpec.publicPrompt)." },
@@ -841,10 +847,68 @@ function handleStudyNext(
       "promptText is required when providing challengeSpec.",
     );
   }
+  if (input.replaceRejectedAttemptId !== undefined) {
+    if (!input.challengeSpec || !input.promptText) {
+      throw new OperationError(
+        "INVALID_ARGUMENT",
+        "replaceRejectedAttemptId requires both challengeSpec and promptText.",
+      );
+    }
+    if (input.activateBankItemId || input.autoOpenCalibrated) {
+      throw new OperationError(
+        "INVALID_ARGUMENT",
+        "replaceRejectedAttemptId cannot be combined with activateBankItemId or autoOpenCalibrated.",
+      );
+    }
+  }
   const knowledgeRoot = context.knowledgeRoot ?? DEFAULT_KNOWLEDGE_ROOT;
   const { db, resolvedProfileId } = openTargetDatabase(input, context);
   try {
     const kernel = createTeacherKernel(db, { knowledgeRoot });
+
+    if (input.replaceRejectedAttemptId !== undefined) {
+      const rejected = kernel.getRejectedAttemptReplacementIntent(input.replaceRejectedAttemptId);
+      const intent = rejected.replacementIntent;
+      const practicalWork = input.practicalWork ?? rejected.session.practical_work ?? undefined;
+      const availableScaffolds = kernel
+        .listScaffoldPacks()
+        .filter(
+          (pack) =>
+            pack.objective.conceptId === intent.conceptId &&
+            pack.objective.capabilityId === intent.capabilityId,
+        );
+      const opened = db.transaction(() => {
+        const challenge = kernel.registerChallenge(input.challengeSpec!, intent);
+        const session = kernel.createSession(
+          intent.goalId,
+          intent.deliveryContext,
+          practicalWork,
+        );
+        const attemptResult = kernel.openAttempt(challenge.id, challenge.version, session.id);
+        const subquestion = kernel.openAttemptSubquestion(attemptResult.attempt.id, {
+          contextText: input.contextText ?? challenge.publicPrompt,
+          promptText: input.promptText!,
+          questionChunking: "default",
+        });
+        return {
+          session,
+          attempt: attemptResult.attempt,
+          challenge,
+          subquestion,
+          presentation: kernel.getSessionQuestionPresentation(session.id),
+          feedback: kernel.getSessionFeedback(session.id),
+        };
+      })();
+      return {
+        profile: resolvedProfileId,
+        kind: "opened",
+        replacedAttemptId: input.replaceRejectedAttemptId,
+        availableScaffolds,
+        intent,
+        ...opened,
+        teachingGuidance: getResponseGuidance(intent.deliveryContext, intent.taskForm === "design" && intent.capabilityId === "design"),
+      };
+    }
 
     if (input.activateBankItemId) {
       const targetGoalId =
@@ -1307,6 +1371,8 @@ function handleStudySubmit(
           profile: resolvedProfileId,
           action: "reject_challenge",
           ...rejected,
+          nextAction:
+            "To open a tracked same-intent replacement, call study_next with replaceRejectedAttemptId, challengeSpec, and promptText.",
         };
       }
     }

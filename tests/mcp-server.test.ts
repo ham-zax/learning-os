@@ -557,10 +557,34 @@ describe("Learning OS 5-tool MCP server", () => {
       invalidatedEvidenceIds: [],
     });
 
-    // 3. Same-intent replacement opens cleanly and preserves submitted response if later voided
+    // 3. Same-intent replacement opens cleanly via replaceRejectedAttemptId even if recommender moves on, and preserves submitted response if later voided
+    expect(() =>
+      callLearningOsTool("study_next", {
+        dbPath,
+        replaceRejectedAttemptId: 99999,
+        promptText: "Replacement prompt.",
+        challengeSpec: {
+          id: "mcp-replacement-bad",
+          version: 1,
+          publicPrompt: "Replacement prompt.",
+          taskForm: intent.taskForm,
+          deliveryContext: intent.deliveryContext,
+          targets: [{ objectiveId: OBJECTIVE_ID, novelty: "same", criterionIds: ["mechanism"] }],
+          rubric: {
+            id: "mcp-replacement-bad-rubric",
+            version: 1,
+            criteria: [{ id: "mechanism", objectiveId: OBJECTIVE_ID, required: true, description: "Explains mechanism." }],
+          },
+          verification: { required: false, basis: "frozen_rubric" },
+          gradingBasis: "frozen_rubric",
+        },
+      }),
+    ).toThrow(/Attempt not found/i);
+
     const replacement = callLearningOsTool("study_next", {
       dbPath,
       oneEpisode: true,
+      replaceRejectedAttemptId: attemptId,
       promptText: "Explain how the mechanism transitions state.",
       challengeSpec: {
         id: "mcp-replacement-2",
@@ -578,8 +602,36 @@ describe("Learning OS 5-tool MCP server", () => {
         gradingBasis: "frozen_rubric",
       },
     });
+    expect(replacement).toMatchObject({
+      kind: "opened",
+      replacedAttemptId: attemptId,
+      intent: { objectiveId: OBJECTIVE_ID, taskForm: intent.taskForm },
+    });
     const repAttemptId = (replacement.attempt as { id: number }).id;
     const repSeq = (replacement.presentation as { seq: number }).seq;
+    // Unrejected active attempt cannot be used with replaceRejectedAttemptId
+    expect(() =>
+      callLearningOsTool("study_next", {
+        dbPath,
+        replaceRejectedAttemptId: repAttemptId,
+        promptText: "Should fail.",
+        challengeSpec: {
+          id: "mcp-replacement-unrejected",
+          version: 1,
+          publicPrompt: "Should fail.",
+          taskForm: intent.taskForm,
+          deliveryContext: intent.deliveryContext,
+          targets: [{ objectiveId: OBJECTIVE_ID, novelty: "same", criterionIds: ["mechanism"] }],
+          rubric: {
+            id: "mcp-replacement-unrejected-rubric",
+            version: 1,
+            criteria: [{ id: "mechanism", objectiveId: OBJECTIVE_ID, required: true, description: "Explains mechanism." }],
+          },
+          verification: { required: false, basis: "frozen_rubric" },
+          gradingBasis: "frozen_rubric",
+        },
+      }),
+    ).toThrow(/has not been rejected/i);
     const verbatim = "My original submitted explanation that must stay immutable.";
     callLearningOsTool("study_submit", {
       dbPath,

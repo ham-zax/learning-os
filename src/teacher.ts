@@ -81,7 +81,10 @@ import type { AssessmentResultInput } from "./db/types.js";
 import { getTodayMission, resolveRequestedChallenge } from "./plan/today.js";
 import type { RequestedChallengeInput, TodayMissionInput } from "./plan/today.js";
 import type { ChallengeIntent } from "./selection/types.js";
-import { rejectActiveChallengeAttempt } from "./kernel/challenge-rejection.js";
+import {
+  getRejectedAttemptReplacementIntent,
+  rejectActiveChallengeAttempt,
+} from "./kernel/challenge-rejection.js";
 import type { RejectActiveChallengeAttemptInput } from "./kernel/challenge-rejection.js";
 import {
   getDurablePreparationContext,
@@ -246,6 +249,8 @@ export function createTeacherKernel(db: Database.Database, options: { knowledgeR
     abandonUnsubmittedSession: (sessionId: number) => abandonUnsubmittedSession(db, sessionId),
     rejectActiveChallengeAttempt: (sessionId: number, input: RejectActiveChallengeAttemptInput) =>
       rejectActiveChallengeAttempt(db, sessionId, input),
+    getRejectedAttemptReplacementIntent: (attemptId: number) =>
+      getRejectedAttemptReplacementIntent(db, attemptId),
     finishSessionInteraction: (sessionId: number) => finishSessionInteraction(db, sessionId),
     completeSessionFeedback: (sessionId: number, input: CompleteSessionFeedbackInput = {}) =>
       completeSessionFeedback(db, sessionId, input),
