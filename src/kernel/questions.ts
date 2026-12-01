@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { AttemptSchema, AttemptSubquestionSchema, SessionSchema } from "../db/types.js";
 import type { AttemptSubquestion, Session } from "../db/types.js";
 import { OperationError } from "../errors.js";
+import { PHASE_ORDER, getPhasePrompt } from "../interview/design-phase-prompts.js";
 
 type QuestionPurpose = AttemptSubquestion["purpose"];
 type QuestionChunking = AttemptSubquestion["question_chunking"];
@@ -221,8 +222,57 @@ export function openAttemptSubquestion(
     const purpose = activePurpose(db, attemptId);
     if (pendingQuestion(db, attemptId)) throw new Error(`Attempt ${attemptId} already has a pending subquestion`);
     const prepared = prepareSubquestion(db, attemptId, input);
+    // Saving an interview/mock answer separately must not authorize adaptive
+    // follow-ups. The existing system-design drill has fixed performance
+    // phases; only its exact next question is permitted, not arbitrary text.
+    // Required post-assessment reconstruction is a different purpose.
+    if (purpose === "response" && (prepared.chunking === "atomic" ||
+        db.prepare("SELECT 1 FROM attempt_subquestions WHERE attempt_id = ? AND purpose = 'response' LIMIT 1").get(attemptId)) &&
+        !isNextFrozenDesignPhase(db, attemptId, prepared)) {
+      requireResponseDecompositionAllowed(db, attemptId, purpose);
+    }
     return insertPreparedSubquestion(db, attemptId, purpose, prepared);
-  })();
+  }).immediate();
+}
+
+// Recognize only the built-in, sequential, frozen system-design interview.
+// Do not trust a caller flag, mutable problem-bank text, or an arbitrary phase.
+function isNextFrozenDesignPhase(db: Database.Database, attemptId: number, prepared: ReturnType<typeof prepareSubquestion>): boolean {
+  if (prepared.chunking !== "default") return false;
+  const row = db.prepare(`SELECT c.challenge_id, c.version, c.source_problem_id, c.public_prompt
+    FROM attempts a JOIN sessions s ON s.id = a.session_id
+    JOIN challenge_versions c ON c.challenge_id = a.challenge_id AND c.version = a.challenge_version
+    WHERE a.id = ? AND s.mode = 'interview' AND c.delivery_context = 'interview'
+      AND c.task_form = 'design' AND c.source_problem_id IS NOT NULL AND c.is_frozen = 1
+      AND c.verification_required = 0 AND c.verification_basis = 'frozen_rubric'`).get(attemptId) as
+    { challenge_id: string; version: number; source_problem_id: string; public_prompt: string } | undefined;
+  if (!row || row.challenge_id !== `interview:design:${row.source_problem_id}`) return false;
+  const targets = db.prepare(`SELECT o.capability_id FROM challenge_targets t
+    JOIN learning_objectives o ON o.id = t.objective_id
+    WHERE t.challenge_id = ? AND t.version = ?`).all(row.challenge_id, row.version) as { capability_id: string }[];
+  if (targets.length !== 1 || targets[0]?.capability_id !== "design") return false;
+  const history = getAttemptSubquestions(db, attemptId).filter(q => q.purpose === "response");
+  if (!history.length || history.length >= PHASE_ORDER.length) return false;
+  const separator = row.public_prompt.indexOf("\n\n");
+  const rubric = { requirements: [] as string[], highLevel: [] as string[], deepDive: [] as string[], tradeOffs: [] as string[] };
+  const criteria = db.prepare("SELECT criterion_id, description FROM challenge_criteria WHERE challenge_id = ? AND version = ? ORDER BY position")
+    .all(row.challenge_id, row.version) as { criterion_id: string; description: string }[];
+  for (const phase of PHASE_ORDER) {
+    if (phase !== "complete") rubric[phase] = criteria.filter(c => c.criterion_id.startsWith(phase + "-")).map(c => c.description);
+  }
+  const problem = {
+    title: separator < 0 ? row.public_prompt : row.public_prompt.slice(0, separator),
+    description: separator < 0 ? "" : row.public_prompt.slice(separator + 2),
+    tags: [], rubric,
+  };
+  const context = problem.title + "\n\n" + problem.description;
+  const promptFor = (index: number) => {
+    const p = getPhasePrompt({ problem, currentPhase: PHASE_ORDER[index]! });
+    return p.prompt + (p.followUp ? "\n\n" + p.followUp : "");
+  };
+  return history.every((q, index) => q.response_text !== null && q.superseded_at === null &&
+    q.question_chunking === "default" && q.context_text === context && q.prompt_text === promptFor(index)) &&
+    prepared.context === context && prepared.prompt === promptFor(history.length);
 }
 
 function requireResponseDecompositionAllowed(db: Database.Database, attemptId: number, purpose: QuestionPurpose) {

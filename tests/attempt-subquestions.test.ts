@@ -144,15 +144,75 @@ describe("durable attempt subquestions", () => {
     });
     const session = createSession(db, { goalId: GOAL_ID, mode });
     const id = kernel.openAttempt("performance", 1, session.id).attempt.id;
+    const snapshot = () => ({
+      session: kernel.resumeSession(session.id),
+      attempts: db.prepare("SELECT * FROM attempts ORDER BY id").all(),
+      questions: db.prepare("SELECT * FROM attempt_subquestions ORDER BY seq").all(),
+      hints: db.prepare("SELECT * FROM hint_observations ORDER BY seq").all(),
+      exposures: db.prepare("SELECT * FROM exposure_events ORDER BY seq").all(),
+      evidence: db.prepare("SELECT * FROM evidence_events ORDER BY seq").all(),
+      reviews: db.prepare("SELECT * FROM review_cards").all(),
+    });
+    const initial = snapshot();
+    expect(() => kernel.openAttemptSubquestion(id, { promptText: "One small part?", questionChunking: "atomic", scopeCriterionId: "mechanism", scopeNote: "One step" })).toThrow(/decomposition/);
+    expect(snapshot()).toEqual(initial);
     const q = kernel.openAttemptSubquestion(id, { promptText: "Explain the mechanism.", questionChunking: "default" });
-    const before = kernel.resumeSession(session.id);
+    const before = snapshot();
+    const presentation = kernel.getSessionQuestionPresentation(session.id);
+    expect(presentation).toMatchObject({ kind: "question", purpose: "response", seq: q.seq, promptText: q.prompt_text });
+    expect(kernel.getSessionQuestionPresentation(session.id)).toEqual(presentation);
+    expect(snapshot()).toEqual(before); // Neutral restatement is a read, not a new question.
     expect(() => kernel.recordHintUse(id, { level: 1, scope: { allTargets: true } })).toThrow(/debrief/);
     expect(() => kernel.recordTeachingRequest(session.id, { attemptId: id, learnerRequestText: "Help", teachingMaterial: { content: "Example", format: "markdown" } })).toThrow(/debrief/);
     expect(() => kernel.recordExposure(null, { attemptId: id, objectiveIds: [OBJECTIVE_ID], exposureType: "worked_example_shown", teachingMaterial: { content: "Example", format: "markdown" } })).toThrow(/debrief/);
     expect(() => kernel.replaceAttemptSubquestion(id, { seq: q.seq, promptText: "Smaller question?", questionChunking: "atomic", scopeCriterionId: "mechanism", scopeNote: "One step" })).toThrow(/decomposition/);
     expect(() => kernel.answerAttemptSubquestion(id, { seq: q.seq, responseText: "Partial", followUpQuestion: { promptText: "What next?", questionChunking: "default" } })).toThrow(/decomposition/);
-    expect(kernel.resumeSession(session.id)).toEqual(before);
-    expect(() => kernel.submitAttempt(id, { responseText: "My complete answer.", questionSeq: q.seq })).not.toThrow();
+    expect(snapshot()).toEqual(before);
+    expect(() => kernel.openAttemptSubquestion(id, { promptText: "Another question?" })).toThrow(/pending subquestion/);
+    expect(snapshot()).toEqual(before);
+    // The formerly successful separate-call bypass: a legitimate saved answer
+    // does not authorize another response question (default or atomic).
+    const responseText = "My complete answer.";
+    kernel.answerAttemptSubquestion(id, { seq: q.seq, responseText });
+    const answered = snapshot();
+    for (const input of [
+      { promptText: "What next?" },
+      { promptText: "One part?", questionChunking: "atomic" as const, scopeCriterionId: "mechanism", scopeNote: "One step" },
+    ]) {
+      expect(() => kernel.openAttemptSubquestion(id, input)).toThrow(/decomposition/);
+      expect(snapshot()).toEqual(answered);
+    }
+    expect(kernel.getSessionQuestionPresentation(session.id)).toMatchObject({ kind: "answered", purpose: "response", seq: q.seq });
+    expect(kernel.submitAttempt(id, { responseText }).response_text).toBe(responseText);
+    kernel.recordAssessment(id, { evaluatorType: "agent", assessmentBasis: "frozen_rubric",
+      objectiveResults: [{ objectiveId: OBJECTIVE_ID, result: "incorrect", criteriaMet: [], criteriaUnmet: ["mechanism"], rationale: "Mechanism missing." }],
+    });
+    kernel.recordExposure(session.id, {
+      attemptId: id, objectiveIds: [OBJECTIVE_ID], exposureType: "corrective_feedback_shown",
+      teachingMaterial: { content: "Explain the mechanism with a causal example." }, requireReconstruction: true,
+    });
+    const reconstruction = kernel.openAttemptSubquestion(id, { promptText: "In your own words, what causes it?", questionChunking: "atomic", scopeCriterionId: "mechanism", scopeNote: "Reconstruct the repaired relation." });
+    expect(reconstruction.purpose).toBe("reconstruction");
+    const evidence = db.prepare("SELECT * FROM evidence_events ORDER BY seq").all();
+    kernel.answerAttemptSubquestion(id, { seq: reconstruction.seq, responseText: "Reconstructed mechanism." });
+    kernel.resolveSessionReconstruction(session.id, { outcome: "completed", responseText: "Reconstructed mechanism." });
+    expect(kernel.resumeSession(session.id).phase).toBe("complete");
+    expect(db.prepare("SELECT * FROM evidence_events ORDER BY seq").all()).toEqual(evidence);
+  });
+
+  it.each(["mock", "interview"] as const)("still commits the first full question atomically (%s)", mode => {
+    kernel.registerChallenge({
+      id: "performance-direct", version: 1, publicPrompt: "Explain the mechanism.", taskForm: "explanation", deliveryContext: mode,
+      targets: [{ objectiveId: OBJECTIVE_ID, novelty: "same", criterionIds: ["mechanism"] }],
+      rubric: { id: "performance-direct-rubric", version: 1, criteria: [{ id: "mechanism", objectiveId: OBJECTIVE_ID, required: true, description: "Explains the mechanism" }] },
+      verification: { required: false, basis: "frozen_rubric" },
+    });
+    const session = createSession(db, { goalId: GOAL_ID, mode });
+    const id = kernel.openAttempt("performance-direct", 1, session.id).attempt.id;
+    const q = kernel.openAttemptSubquestion(id, { promptText: "Explain the mechanism." });
+    const answer = "My complete answer.";
+    expect(kernel.submitAttempt(id, { questionSeq: q.seq, responseText: answer }).response_text).toBe(answer);
+    expect(kernel.resumeSession(session.id).activeAttemptState?.subquestions).toMatchObject([{ seq: q.seq, response_text: answer }]);
   });
 
   it("rejects stale defect rejection without changing active learner state", () => {

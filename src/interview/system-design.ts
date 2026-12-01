@@ -23,6 +23,9 @@ import { getSession } from "../db/database.js";
 import { answerAttemptSubquestion, getAttemptSubquestions, openAttemptSubquestion } from "../kernel/questions.js";
 import { recordAssessment } from "../kernel/evidence.js";
 import { createInterviewSessionForConcept, prepareInterviewChallenge } from "./evidence.js";
+import { PHASE_ORDER, getPhasePrompt } from "./design-phase-prompts.js";
+export { getPhasePrompt } from "./design-phase-prompts.js";
+export type { InterviewerPrompt } from "./design-phase-prompts.js";
 
 // ─── Exported types ────────────────────────────────────────────────────────
 
@@ -68,20 +71,11 @@ export interface DesignDrillResult {
   feedback: string;
 }
 
-export interface InterviewerPrompt {
-  phase: string;
-  prompt: string;
-  followUp?: string;
-}
+
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 
-const PHASE_ORDER: DesignDrillState["currentPhase"][] = [
-  "requirements",
-  "highLevel",
-  "deepDive",
-  "tradeOffs",
-];
+
 
 const DEFAULT_PHASE_LIMITS: Required<NonNullable<DesignDrillConfig["phaseTimeLimitMinutes"]>> = {
   requirements: 5,
@@ -96,16 +90,7 @@ function pickRandom<T>(items: T[]): T {
   return items[Math.floor(Math.random() * items.length)];
 }
 
-function extractFirstComponent(problem: Pick<SystemDesignProblem, "rubric" | "tags" | "title">): string {
-  // Try to pull a component name from the first rubric deepDive entry.
-  const first = problem.rubric.deepDive[0];
-  if (first) {
-    const match = first.match(/(?:deep dive into|component|service|module)[:\s]*(.+)/i);
-    if (match?.[1]) return match[1].trim();
-  }
-  // Fallback: first tag or the problem title.
-  return problem.tags[0] ?? problem.title.replace(/^System Design:\s*/i, "");
-}
+
 
 function frozenDesignCriteria(problem: SystemDesignProblem) {
   const phases = ["requirements", "highLevel", "deepDive", "tradeOffs"] as const;
@@ -291,50 +276,7 @@ function openDesignPhaseQuestion(db: Database, state: DesignDrillState): void {
   });
 }
 
-/**
- * Get the interviewer prompt for the current drill phase.
- */
-export function getPhasePrompt(state: DesignDrillState): InterviewerPrompt {
-  const { problem, currentPhase } = state;
 
-  switch (currentPhase) {
-    case "requirements":
-      return {
-        phase: "requirements",
-        prompt: `For the problem "${problem.title}":\n\n${problem.description}\n\nWhat are the functional and non-functional requirements? Consider scalability, availability, latency, and any constraints or assumptions.`,
-        followUp: "Can you estimate the scale? How many users, requests per second, data volume?",
-      };
-
-    case "highLevel":
-      return {
-        phase: "highLevel",
-        prompt: "Walk me through the high-level architecture. What are the major components, and how does data flow between them?",
-        followUp: "How would you sketch this on a whiteboard? What are the key interfaces between components?",
-      };
-
-    case "deepDive": {
-      const component = extractFirstComponent(problem);
-      return {
-        phase: "deepDive",
-        prompt: `Let's dive deeper into ${component}. How does it work internally? What are the data structures, algorithms, or protocols involved?`,
-        followUp: "How does this component handle failure? What happens when it goes down?",
-      };
-    }
-
-    case "tradeOffs":
-      return {
-        phase: "tradeOffs",
-        prompt: "What trade-offs did you make in this design? What alternatives did you consider, and why did you choose this approach?",
-        followUp: "If you had to scale this 10x, what would you change? What are the bottlenecks?",
-      };
-
-    case "complete":
-      return {
-        phase: "complete",
-        prompt: "The design drill is complete. Submit your responses for grading.",
-      };
-  }
-}
 
 /**
  * Save the candidate's response for the current phase and advance to the next.

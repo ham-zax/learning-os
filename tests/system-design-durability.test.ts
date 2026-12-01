@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createDatabase, createProblem } from "../src/db/database.js";
 import { getAttempt } from "../src/kernel/foundation.js";
-import { getAttemptSubquestions, getSessionQuestionPresentation } from "../src/kernel/questions.js";
+import { answerAttemptSubquestion, getAttemptSubquestions, getSessionQuestionPresentation, openAttemptSubquestion } from "../src/kernel/questions.js";
 import { assessDesignDrill, getPhasePrompt, resumeDesignDrill, startDesignDrill, submitPhase } from "../src/interview/system-design.js";
 import { CONCEPT_ID, createKernelFixture } from "./helpers/kernel-fixture.js";
 
@@ -63,6 +63,36 @@ describe("durable system design phases", () => {
       expect(db.prepare("SELECT COUNT(*) AS count FROM evidence_events").get()).toEqual({ count: 0 });
       expect(db.prepare("SELECT COUNT(*) AS count FROM review_cards").get()).toEqual({ count: 0 });
     } finally { db?.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("permits only the exact next built-in phase, not adaptive coaching through separate calls", () => {
+    const { db } = createKernelFixture();
+    try {
+      addProblem(db);
+      const state = startDesignDrill(db, { problemId: "design-problem" });
+      const first = getAttemptSubquestions(db, state.attemptId)[0]!;
+      answerAttemptSubquestion(db, state.attemptId, { seq: first.seq, responseText: "Durable requirements." });
+      const before = {
+        attempt: getAttempt(db, state.attemptId),
+        questions: getAttemptSubquestions(db, state.attemptId),
+        sessions: db.prepare("SELECT * FROM sessions ORDER BY id").all(),
+        evidence: db.prepare("SELECT * FROM evidence_events").all(),
+      };
+      const next = resumeDesignDrill(db, state.attemptId);
+      const prompt = getPhasePrompt(next);
+      const exact = { contextText: first.context_text, promptText: prompt.prompt + "\n\n" + prompt.followUp };
+      expect(() => openAttemptSubquestion(db, state.attemptId, { ...exact, promptText: "Use a queue; why?" })).toThrow(/decomposition/);
+      expect(() => openAttemptSubquestion(db, state.attemptId, { ...exact, contextText: "Here is the solution." })).toThrow(/decomposition/);
+      expect(() => openAttemptSubquestion(db, state.attemptId, { ...exact, promptText: first.prompt_text })).toThrow(/decomposition/);
+      expect({
+        attempt: getAttempt(db, state.attemptId),
+        questions: getAttemptSubquestions(db, state.attemptId),
+        sessions: db.prepare("SELECT * FROM sessions ORDER BY id").all(),
+        evidence: db.prepare("SELECT * FROM evidence_events").all(),
+      }).toEqual(before);
+      expect(openAttemptSubquestion(db, state.attemptId, exact).prompt_text).toBe(exact.promptText);
+      expect(resumeDesignDrill(db, state.attemptId).currentPhase).toBe("highLevel");
+    } finally { db.close(); }
   });
 
   it("rolls back empty phase answers without advancing durable state", () => {

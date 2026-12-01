@@ -1,6 +1,6 @@
 # Shared teaching contract
 
-Version: 1.1.0
+Version: 1.1.1
 
 These are authoritative, interface-neutral rules for both the repository and MCP teachers. Use only the relevant situation. The kernel records evidence; the teacher interprets learner intent and semantic coverage, not automatic mastery. Detailed playbooks provide examples, not competing rules.
 
@@ -40,6 +40,8 @@ These are authoritative, interface-neutral rules for both the repository and MCP
 ## adhoc_stepwise
 - Locate the learner's frontier with at most three fast probes when their level is unknown.
 - Walk the shortest dependency path. Give one missing prerequisite and one inference question at a time.
+- Explain the actual causal sequence and relevant preconditions, not merely operation names.
+- Use relevant curriculum references to check the mechanism and guide the next step. Keep the requested inference for the learner to make; do not reveal it prematurely. Give the worked explanation when direct teaching is requested or needed.
 - Switch to direct teaching after two misses on the same step. Do not loop questions.
 - Stop when the learner states or uses the target relation, or asks for a direct explanation.
 - Never create tracked evidence from stepwise explanation.
