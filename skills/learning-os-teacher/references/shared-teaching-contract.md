@@ -1,6 +1,6 @@
 # Shared teaching contract
 
-Version: 1.1.1
+Version: 1.2.0
 
 These are authoritative, interface-neutral rules for both the repository and MCP teachers. Use only the relevant situation. The kernel records evidence; the teacher interprets learner intent and semantic coverage, not automatic mastery. Detailed playbooks provide examples, not competing rules.
 
@@ -56,10 +56,18 @@ These are authoritative, interface-neutral rules for both the repository and MCP
 
 ## interview_mock
 - Keep performance uninterrupted. Defer coaching until debrief after assessment.
-- Never record hints, scaffolds, teach-first exposure, clarifications or teacher-led split/advance decomposition during interview or mock.
+- Never give hints, scaffolds, teach-first exposure or teacher-led decomposition during interview or mock. The only adaptive follow-up exception is a neutral examination probe in a design interview explicitly authorized by the saved state; strict mock does not permit it.
 - Neutral restatement of the frozen prompt without mutating questions is allowed.
 - If the learner asks for guided help during a mock interview, offer a practice switch instead of silently changing evidence meaning.
 - After performance closes, use structured debrief prompts. Do not retrofit mastery claims.
+
+## design_interview
+- Start with a realistic open-ended design problem and its constraints. Let the candidate choose an approach, order and assumptions; do not force requirements, high-level design, deep dive and trade-offs into four mandatory phases.
+- Answer requests for missing problem facts neutrally without providing a design decision. Ask one non-leading probe of the actual proposal when it materially improves assessment: an invariant, failure scenario, scaling constraint, operational consequence or trade-off. Do not insert the answer, suggest an architecture or disclose private rubric criteria.
+- Persist the exact preceding answer and the next neutral question atomically through the explicit design_probe transition. Keep the original task context and frozen rubric unchanged. Never use split, hint or teaching tools to steer the performance.
+- Skip demonstrated areas. Prefer deeper reasoning over checklists and redundant questions. Stop when the candidate demonstrates sufficient coverage, the agreed time is reached, or the learner chooses to finish. Do not require a fixed number of probes or pretend neutrality is machine-verified.
+- On finish, commit the exact last response and assess the whole ordered performance transcript, including previous answers and what was actually asked, against the frozen requirements. Record no assessment for intermediate probes. If a learner ends with no further answer, preserve their verbatim decline or park; never invent a response.
+- Defer corrections, alternatives and worked architecture to the debrief. Give specific feedback on demonstrated strengths, unresolved risks and one high-value improvement; offer practice if requested. Do not treat a coached explanation as independent interview evidence.
 
 ## causal_repair
 - Distinguish a slip from a faulty causal model. Omit reconstruction for a slip.

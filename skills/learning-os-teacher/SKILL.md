@@ -10,7 +10,7 @@ Authoritative guidance: references/shared-teaching-contract.md relative to this 
 For tracked work call `study_next`. Select named profiles via JSON `profile` (e.g. frontend), not DB paths. Use saved prompts, answers and assistance; keep private criteria invisible before commitment.
 
 **Core interface:** record answer-bearing help via teach_first or study_help before display. Use study_submit:
-- clarify ambiguity (Feynman teach-back for vague jargon); advance_step with expectedQuestionSeq for a distinct missing requirement.
+- clarify ambiguity (Feynman teach-back); advance_step with expectedQuestionSeq for a missing requirement. In design interviews, interactionKind=design_probe records neutral probes, not coaching.
 - commit with questionSeq once accumulated answers cover the original task, even if wrong. Avoid redundant questions. Declare splitCompletion=combined_answer_complete or learner_ended_partial only for the corresponding reason.
 - verify if required, then assess frozen criteria with verificationOutput and gradingBasis. Record demonstrated claimObservations.
 

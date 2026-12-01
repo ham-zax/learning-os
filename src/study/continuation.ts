@@ -17,7 +17,7 @@ import type {
 import { getEffectiveEvidenceEventsByObjective } from "../kernel/evidence.js";
 import { listResumableSessions } from "../kernel/foundation.js";
 import type { ResumedSession } from "../kernel/foundation.js";
-import { getSessionQuestionPresentation } from "../kernel/questions.js";
+import { allowsDesignInterviewProbe, getSessionQuestionPresentation } from "../kernel/questions.js";
 import type { QuestionPresentation } from "../kernel/questions.js";
 import { getSessionFeedback } from "../kernel/feedback.js";
 import type { SessionFeedback } from "../kernel/feedback.js";
@@ -91,6 +91,8 @@ export interface ResumeCommitment {
   sessionId: number;
   goalId: string;
   mode: DeliveryContext;
+  /** Only a frozen design interview may use neutral adaptive performance probes. */
+  designInterviewProbes?: boolean;
   attemptId: number | null;
   challengeId: string | null;
   challengeVersion: number | null;
@@ -226,6 +228,7 @@ function buildResumeCommitment(
     sessionId: resumed.session.id,
     goalId: resumed.session.goal_id,
     mode: resumed.session.mode,
+    ...(attempt && allowsDesignInterviewProbe(db, attempt.id) ? { designInterviewProbes: true } : {}),
     attemptId: attempt?.id ?? null,
     challengeId: challenge?.id ?? null,
     challengeVersion: challenge?.version ?? null,
@@ -274,7 +277,7 @@ function deriveResumeAllowedActions(
   switch (commitment.nextFeedbackAction) {
     case "collect_response":
       return commitment.mode === "mock" || commitment.mode === "interview"
-        ? ["commit", "assess", "park", "abandon"]
+        ? ["commit", "assess", ...(commitment.designInterviewProbes ? ["advance_step" as const] : []), "park", "abandon"]
         : ["commit", "assess", "clarify", "advance_step", "split", "teach_first", "park", "abandon"];
     case "run_verification":
     case "assess_response": {

@@ -23,8 +23,8 @@ export function getTeachingGuidance(...situations: string[]) {
   });
   return { version: teachingContractVersion, sha256: teachingContractSha256, situations, rules };
 }
-export function getResponseGuidance(mode: string) {
+export function getResponseGuidance(mode: string, designInterviewProbes = false) {
   return mode === "interview" || mode === "mock"
-    ? getTeachingGuidance("performance_coverage", "interview_mock")
+    ? getTeachingGuidance("performance_coverage", "interview_mock", ...(mode === "interview" && designInterviewProbes ? ["design_interview"] : []))
     : getTeachingGuidance("answer_coverage", "learner_signals", "capability_visuals");
 }

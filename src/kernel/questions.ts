@@ -2,7 +2,6 @@ import type Database from "better-sqlite3";
 import { AttemptSchema, AttemptSubquestionSchema, SessionSchema } from "../db/types.js";
 import type { AttemptSubquestion, Session } from "../db/types.js";
 import { OperationError } from "../errors.js";
-import { PHASE_ORDER, getPhasePrompt } from "../interview/design-phase-prompts.js";
 
 type QuestionPurpose = AttemptSubquestion["purpose"];
 type QuestionChunking = AttemptSubquestion["question_chunking"];
@@ -222,57 +221,29 @@ export function openAttemptSubquestion(
     const purpose = activePurpose(db, attemptId);
     if (pendingQuestion(db, attemptId)) throw new Error(`Attempt ${attemptId} already has a pending subquestion`);
     const prepared = prepareSubquestion(db, attemptId, input);
-    // Saving an interview/mock answer separately must not authorize adaptive
-    // follow-ups. The existing system-design drill has fixed performance
-    // phases; only its exact next question is permitted, not arbitrary text.
-    // Required post-assessment reconstruction is a different purpose.
+    // Generic question opening never grants follow-up authority in performance.
+    // Adaptive design interviewing uses the explicit atomic design_probe
+    // transition below. Post-assessment reconstruction is a different purpose.
     if (purpose === "response" && (prepared.chunking === "atomic" ||
-        db.prepare("SELECT 1 FROM attempt_subquestions WHERE attempt_id = ? AND purpose = 'response' LIMIT 1").get(attemptId)) &&
-        !isNextFrozenDesignPhase(db, attemptId, prepared)) {
+        db.prepare("SELECT 1 FROM attempt_subquestions WHERE attempt_id = ? AND purpose = 'response' LIMIT 1").get(attemptId))) {
       requireResponseDecompositionAllowed(db, attemptId, purpose);
     }
     return insertPreparedSubquestion(db, attemptId, purpose, prepared);
   }).immediate();
 }
 
-// Recognize only the built-in, sequential, frozen system-design interview.
-// Do not trust a caller flag, mutable problem-bank text, or an arbitrary phase.
-function isNextFrozenDesignPhase(db: Database.Database, attemptId: number, prepared: ReturnType<typeof prepareSubquestion>): boolean {
-  if (prepared.chunking !== "default") return false;
-  const row = db.prepare(`SELECT c.challenge_id, c.version, c.source_problem_id, c.public_prompt
-    FROM attempts a JOIN sessions s ON s.id = a.session_id
+/** A frozen design interview permits neutral examination, not teaching.
+ * Strict mock and all other performance tasks remain single-response.
+ */
+export function allowsDesignInterviewProbe(db: Database.Database, attemptId: number): boolean {
+  return !!db.prepare(`SELECT 1 FROM attempts a
+    JOIN sessions s ON s.id = a.session_id
     JOIN challenge_versions c ON c.challenge_id = a.challenge_id AND c.version = a.challenge_version
     WHERE a.id = ? AND s.mode = 'interview' AND c.delivery_context = 'interview'
-      AND c.task_form = 'design' AND c.source_problem_id IS NOT NULL AND c.is_frozen = 1
-      AND c.verification_required = 0 AND c.verification_basis = 'frozen_rubric'`).get(attemptId) as
-    { challenge_id: string; version: number; source_problem_id: string; public_prompt: string } | undefined;
-  if (!row || row.challenge_id !== `interview:design:${row.source_problem_id}`) return false;
-  const targets = db.prepare(`SELECT o.capability_id FROM challenge_targets t
-    JOIN learning_objectives o ON o.id = t.objective_id
-    WHERE t.challenge_id = ? AND t.version = ?`).all(row.challenge_id, row.version) as { capability_id: string }[];
-  if (targets.length !== 1 || targets[0]?.capability_id !== "design") return false;
-  const history = getAttemptSubquestions(db, attemptId).filter(q => q.purpose === "response");
-  if (!history.length || history.length >= PHASE_ORDER.length) return false;
-  const separator = row.public_prompt.indexOf("\n\n");
-  const rubric = { requirements: [] as string[], highLevel: [] as string[], deepDive: [] as string[], tradeOffs: [] as string[] };
-  const criteria = db.prepare("SELECT criterion_id, description FROM challenge_criteria WHERE challenge_id = ? AND version = ? ORDER BY position")
-    .all(row.challenge_id, row.version) as { criterion_id: string; description: string }[];
-  for (const phase of PHASE_ORDER) {
-    if (phase !== "complete") rubric[phase] = criteria.filter(c => c.criterion_id.startsWith(phase + "-")).map(c => c.description);
-  }
-  const problem = {
-    title: separator < 0 ? row.public_prompt : row.public_prompt.slice(0, separator),
-    description: separator < 0 ? "" : row.public_prompt.slice(separator + 2),
-    tags: [], rubric,
-  };
-  const context = problem.title + "\n\n" + problem.description;
-  const promptFor = (index: number) => {
-    const p = getPhasePrompt({ problem, currentPhase: PHASE_ORDER[index]! });
-    return p.prompt + (p.followUp ? "\n\n" + p.followUp : "");
-  };
-  return history.every((q, index) => q.response_text !== null && q.superseded_at === null &&
-    q.question_chunking === "default" && q.context_text === context && q.prompt_text === promptFor(index)) &&
-    prepared.context === context && prepared.prompt === promptFor(history.length);
+      AND c.task_form = 'design' AND c.is_frozen = 1
+      AND c.verification_required = 0 AND c.verification_basis = 'frozen_rubric'
+      AND EXISTS (SELECT 1 FROM challenge_targets t JOIN learning_objectives o ON o.id = t.objective_id
+        WHERE t.challenge_id = c.challenge_id AND t.version = c.version AND o.capability_id = 'design')`).get(attemptId);
 }
 
 function requireResponseDecompositionAllowed(db: Database.Database, attemptId: number, purpose: QuestionPurpose) {
@@ -323,6 +294,8 @@ export interface AdvanceAttemptSubquestionInput {
   expectedQuestionSeq: number;
   responseText: string;
   nextQuestion: OpenAttemptSubquestionInput;
+  /** Explicit neutral interviewer probe, never stepwise coaching or strict mock. */
+  interactionKind?: "design_probe";
 }
 
 /**
@@ -343,8 +316,17 @@ export function advanceAttemptSubquestion(
     const purpose = activePurpose(db, attemptId);
     const attempt = AttemptSchema.parse(db.prepare("SELECT * FROM attempts WHERE id = ?").get(attemptId));
     const session = SessionSchema.parse(db.prepare("SELECT * FROM sessions WHERE id = ?").get(attempt.session_id));
-    if (purpose !== "response" || session.mode === "interview" || session.mode === "mock") {
-      throw new OperationError("COACHING_DEFERRED", "Stepwise coaching is unavailable during this performance or reconstruction.");
+    const designProbe = input.interactionKind === "design_probe";
+    if (input.interactionKind !== undefined && !designProbe) {
+      throw new OperationError("INVALID_ARGUMENT", "Unknown response interaction kind.");
+    }
+    if (purpose !== "response" ||
+        (designProbe ? !allowsDesignInterviewProbe(db, attemptId) : session.mode === "interview" || session.mode === "mock")) {
+      throw new OperationError("COACHING_DEFERRED", "This transition is unavailable during the current performance or reconstruction.");
+    }
+    if (designProbe && (input.nextQuestion.questionChunking === "atomic" ||
+        input.nextQuestion.scopeCriterionId !== undefined || input.nextQuestion.scopeNote !== undefined)) {
+      throw new OperationError("INVALID_ARGUMENT", "A design interview probe must not expose a criterion or decompose the task.");
     }
     const history = getAttemptSubquestions(db, attemptId).filter((q) => q.purpose === "response");
     const sourceIndex = history.findIndex((q) => q.seq === input.expectedQuestionSeq);
@@ -359,6 +341,10 @@ export function advanceAttemptSubquestion(
       ...input.nextQuestion,
       contextText: input.nextQuestion.contextText?.trim() ? input.nextQuestion.contextText : source.context_text,
     });
+    if (designProbe && (source.question_chunking !== "default" || prepared.context !== source.context_text ||
+        !prepared.prompt.trim().endsWith("?"))) {
+      throw new OperationError("INVALID_ARGUMENT", "A design probe must be a neutral question in the unchanged task context.");
+    }
     const receipt = (opened: AttemptSubquestion, alreadyAdvanced: boolean) => ({
       operationReceipt: { answeredSeq: source.seq, openedSeq: opened.seq, openedPromptText: opened.prompt_text, alreadyAdvanced },
       presentation: getSessionQuestionPresentation(db, session.id),
@@ -379,6 +365,17 @@ export function advanceAttemptSubquestion(
     const pending = pendingQuestion(db, attemptId);
     if (!pending || pending.seq !== source.seq) {
       throw new OperationError("STALE_QUESTION_SEQ", "The expected response question is not pending.", true);
+    }
+    if (designProbe) {
+      const normalized = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
+      if (history.some(q => normalized(q.prompt_text) === normalized(prepared.prompt))) {
+        throw new OperationError("STEP_CONFLICT", "Do not repeat a design interview question.");
+      }
+      // The trusted teacher must author a non-leading probe. The kernel can
+      // enforce mode, sequence, shape, context and atomicity, not semantic
+      // neutrality of arbitrary language. Qualification reviews the content.
+      answerAttemptSubquestion(db, attemptId, { seq: source.seq, responseText: input.responseText });
+      return receipt(insertPreparedSubquestion(db, attemptId, "response", prepared), false);
     }
     const opened = answerAttemptSubquestion(db, attemptId, {
       seq: source.seq, responseText: input.responseText,

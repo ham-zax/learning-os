@@ -226,6 +226,7 @@ const StudySubmitInputSchema = z.union([
   z.object({
     ...DbSelectorFields,
     action: z.literal("advance_step"),
+    interactionKind: z.literal("design_probe").optional(),
     attemptId: z.number().int().positive(),
     expectedQuestionSeq: z.number().int().positive(),
     responseText: z.string().min(1),
@@ -461,7 +462,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "study_next",
     description:
-      "Resume an active Learning OS commitment (phase-specific handoff), unpark/resume a parked session, activate a question-bank item, or get the next evidence-driven recommendation. Read-only unless autoOpenCalibrated=true, activateBankItemId, or challengeSpec is provided.",
+      "Resume active or parked work, activate a bank item, or recommend the next evidence-driven episode. Read-only unless autoOpenCalibrated, activateBankItemId, or challengeSpec is set.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -479,7 +480,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         transferDeliveryContext: { type: "string", enum: ["learn", "practice", "review", "interview", "mock"] },
         autoOpenCalibrated: {
           type: "boolean",
-          description: "When true and recommendation matches a calibrated pack, atomically register challenge, create session, open attempt, and open the first subquestion.",
+          description: "Atomically open a matching calibrated challenge and first question.",
         },
         activateBankItemId: {
           type: "string",
@@ -497,7 +498,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "study_submit",
     description:
-      "Execute learner turn transitions: 'advance_step' saves a partial answer and opens a distinct missing requirement; 'commit' saves the final response before grading; 'verify' (run packaged deterministic verification after commitment and return ready verificationOutput), 'assess', 'revise', 'teach_first', 'clarify', 'split', 'reconstruct', 'close_feedback', 'park', 'unpark', or 'abandon'.",
+      "Save learner turns. advance_step saves a partial answer and opens a distinct missing requirement; design_probe permits neutral design interview follow-ups only. commit saves the final response before assessment; verify returns deterministic verificationOutput. Use the phase-specific handoff for other actions.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -570,7 +571,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         seq: { type: "integer", minimum: 1 },
         questionSeq: { type: "integer", minimum: 1, description: "Exact pending question sequence when committing a presented question." },
         expectedQuestionSeq: { type: "integer", minimum: 1, description: "Required optimistic sequence for advance_step." },
-        nextQuestion: { ...SUBQUESTION_JSON_SCHEMA, description: "A distinct uncovered requirement for advance_step; preserve atomic scope." },
+        interactionKind: { type: "string", enum: ["design_probe"], description: "Neutral design interview probes only; never mock or coaching." },
+        nextQuestion: { ...SUBQUESTION_JSON_SCHEMA, description: "Distinct missing requirement, or neutral design probe with unchanged context and default chunking." },
         splitCompletion: { type: "string", enum: ["combined_answer_complete", "learner_ended_partial"], description: "Only when accumulated answers cover the full task or the learner explicitly ends with a partial answer. Not a mastery judgment." },
         responseText: { type: "string", minLength: 1, description: "Verbatim learner text with zero edits." },
         learnerRequestText: { type: "string", minLength: 1, description: "Verbatim learner teaching request for action='teach_first'." },
@@ -864,7 +866,7 @@ function handleStudyNext(
     if (continuation.kind !== "recommend") {
       const guidance = continuation.kind === "resume"
         ? (continuation.commitment.nextFeedbackAction === "collect_response"
-            ? getResponseGuidance(continuation.commitment.mode)
+            ? getResponseGuidance(continuation.commitment.mode, continuation.commitment.designInterviewProbes)
             : getTeachingGuidance("causal_repair", "answer_coverage"))
         : undefined;
       return {
@@ -930,7 +932,7 @@ function handleStudyNext(
         availableScaffolds,
         intent,
         ...opened,
-        teachingGuidance: getResponseGuidance(intent.deliveryContext),
+        teachingGuidance: getResponseGuidance(intent.deliveryContext, intent.taskForm === "design" && intent.capabilityId === "design"),
         teacherOnlyCalibration: built.calibration,
       };
     }
@@ -966,14 +968,14 @@ function handleStudyNext(
         availableScaffolds,
         intent,
         ...opened,
-        teachingGuidance: getResponseGuidance(intent.deliveryContext),
+        teachingGuidance: getResponseGuidance(intent.deliveryContext, intent.taskForm === "design" && intent.capabilityId === "design"),
       };
     }
 
     return {
       profile: resolvedProfileId,
       continuation,
-      teachingGuidance: getResponseGuidance(intent.deliveryContext),
+      teachingGuidance: getResponseGuidance(intent.deliveryContext, intent.taskForm === "design" && intent.capabilityId === "design"),
       calibratedMatch,
       availableScaffolds,
     };
@@ -1004,6 +1006,7 @@ function handleStudySubmit(
             expectedQuestionSeq: input.expectedQuestionSeq,
             responseText: input.responseText,
             nextQuestion: input.nextQuestion,
+            interactionKind: input.interactionKind,
           }),
         };
       }

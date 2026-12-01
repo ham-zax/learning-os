@@ -7,7 +7,7 @@ describe("shared teaching contract", () => {
   it("uses the authoritative packaged bytes and version", () => {
     const doc = readFileSync(new URL("../skills/learning-os-teacher/references/shared-teaching-contract.md", import.meta.url));
     expect(teachingContractSha256).toBe(createHash("sha256").update(doc).digest("hex"));
-    expect(teachingContractVersion).toBe("1.1.1");
+    expect(teachingContractVersion).toBe("1.2.0");
     expect(getTeachingGuidance("answer_coverage").rules.join(" ")).toContain("single-criterion atomic split");
     expect(getResponseGuidance("practice").rules.join(" ")).toContain("entire original challenge");
     expect(getResponseGuidance("practice").rules.join(" ")).toContain("do not grade unrelated material");
@@ -24,6 +24,12 @@ describe("shared teaching contract", () => {
     expect(stepwise.join(" ")).toContain("do not reveal it prematurely");
     expect(stepwise.join(" ")).toContain("after two misses");
     expect(stepwise.join(" ")).toContain("Never create tracked evidence");
+  });
+
+  it("adds adaptive design probes only to an authorized interview", () => {
+    expect(getResponseGuidance("interview", true).situations).toContain("design_interview");
+    expect(getResponseGuidance("mock", true).situations).not.toContain("design_interview");
+    expect(getResponseGuidance("practice", true).situations).not.toContain("design_interview");
   });
 
   it.each(["interview", "mock"])("limits %s response guidance to uninterrupted performance", mode => {

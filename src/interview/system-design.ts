@@ -1,9 +1,7 @@
 /**
- * System design drill — phased interview simulation.
- *
- * Walks through four phases (requirements, high-level, deep-dive, trade-offs),
- * persists the candidate response on a frozen interview attempt, then optionally assesses the
- * exact frozen rubric through a trusted evaluator.
+ * Agent-led system design interview: one open problem, optional neutral
+ * adaptive probes, then one assessment of the frozen rubric and full transcript.
+ * The kernel persists the interaction; it never selects a probe or grades mastery.
  */
 
 import type { Database } from "better-sqlite3";
@@ -17,15 +15,12 @@ import type {
 } from "../llm/grader.js";
 import type { LLMClient } from "../llm/client.js";
 import type { Novelty } from "../db/types.js";
-import { getAttempt, getChallenge, openAttempt, submitAttempt } from "../kernel/foundation.js";
+import { commitAttemptResponse, getAttempt, getChallenge, openAttempt } from "../kernel/foundation.js";
 import { getLearningObjective, getChallengeAttemptDisposition } from "../kernel/foundation.js";
 import { getSession } from "../db/database.js";
-import { answerAttemptSubquestion, getAttemptSubquestions, openAttemptSubquestion } from "../kernel/questions.js";
+import { advanceAttemptSubquestion, getAttemptSubquestions, openAttemptSubquestion } from "../kernel/questions.js";
 import { recordAssessment } from "../kernel/evidence.js";
 import { createInterviewSessionForConcept, prepareInterviewChallenge } from "./evidence.js";
-import { PHASE_ORDER, getPhasePrompt } from "./design-phase-prompts.js";
-export { getPhasePrompt } from "./design-phase-prompts.js";
-export type { InterviewerPrompt } from "./design-phase-prompts.js";
 
 // ─── Exported types ────────────────────────────────────────────────────────
 
@@ -33,31 +28,29 @@ export interface DesignDrillConfig {
   problemId?: string;
   conceptId?: string;
   difficulty?: number;
-  phaseTimeLimitMinutes?: {
-    requirements?: number; // default 5
-    highLevel?: number;    // default 10
-    deepDive?: number;     // default 20
-    tradeOffs?: number;    // default 10
-  };
+  /** Overall interview budget, not a mandatory sequence of phase timers. */
+  timeBudgetMinutes?: number;
   /** Challenge novelty is independent from interview delivery context. */
   novelty?: Novelty;
 }
 
+export interface DesignInterviewTurn {
+  seq: number;
+  question: string;
+  response: string | null;
+}
+
 export interface DesignDrillState {
-  // Difficulty is catalog metadata, absent from a frozen durable challenge.
   problem: Omit<SystemDesignProblem, "difficulty"> & { difficulty?: number };
   sessionId: number;
   objectiveId: string;
   challengeId: string;
   challengeVersion: number;
   attemptId: number;
-  currentPhase: "requirements" | "highLevel" | "deepDive" | "tradeOffs" | "complete";
-  phases: {
-    requirements: string;
-    highLevel: string;
-    deepDive: string;
-    tradeOffs: string;
-  };
+  submitted: boolean;
+  pendingQuestion: DesignInterviewTurn | null;
+  turns: DesignInterviewTurn[];
+  timeBudgetMinutes?: number;
   startedAt: number;
 }
 
@@ -77,12 +70,7 @@ export interface DesignDrillResult {
 
 
 
-const DEFAULT_PHASE_LIMITS: Required<NonNullable<DesignDrillConfig["phaseTimeLimitMinutes"]>> = {
-  requirements: 5,
-  highLevel: 10,
-  deepDive: 20,
-  tradeOffs: 10,
-};
+const DEFAULT_DESIGN_BUDGET_MINUTES = 45;
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
@@ -100,15 +88,6 @@ function frozenDesignCriteria(problem: SystemDesignProblem) {
       description,
     })),
   );
-}
-
-function combinedResponse(state: DesignDrillState): string {
-  return [
-    "## Requirements\n" + state.phases.requirements,
-    "## High-Level Design\n" + state.phases.highLevel,
-    "## Deep Dive\n" + state.phases.deepDive,
-    "## Trade-Offs\n" + state.phases.tradeOffs,
-  ].join("\n\n");
 }
 
 // ─── Exported functions ────────────────────────────────────────────────────
@@ -181,12 +160,10 @@ function startDesignDrillInTransaction(db: Database, config?: DesignDrillConfig)
   }
 
   const criteria = frozenDesignCriteria(problem);
-  const phaseLimits = {
-    requirements: config?.phaseTimeLimitMinutes?.requirements ?? DEFAULT_PHASE_LIMITS.requirements,
-    highLevel: config?.phaseTimeLimitMinutes?.highLevel ?? DEFAULT_PHASE_LIMITS.highLevel,
-    deepDive: config?.phaseTimeLimitMinutes?.deepDive ?? DEFAULT_PHASE_LIMITS.deepDive,
-    tradeOffs: config?.phaseTimeLimitMinutes?.tradeOffs ?? DEFAULT_PHASE_LIMITS.tradeOffs,
-  };
+  const timeBudgetMinutes = config?.timeBudgetMinutes ?? DEFAULT_DESIGN_BUDGET_MINUTES;
+  if (!Number.isFinite(timeBudgetMinutes) || timeBudgetMinutes <= 0) {
+    throw new Error("System design interview budget must be positive.");
+  }
   const prepared = prepareInterviewChallenge(db, {
     problemId: problem.id,
     conceptId: problem.conceptId,
@@ -194,7 +171,7 @@ function startDesignDrillInTransaction(db: Database, config?: DesignDrillConfig)
     taskForm: "design",
     publicPrompt: `${problem.title}\n\n${problem.description}`,
     novelty: config?.novelty,
-    timeBudgetMinutes: Object.values(phaseLimits).reduce((sum, minutes) => sum + minutes, 0),
+    timeBudgetMinutes,
     criteria,
     verificationRequired: false,
     verificationBasis: "frozen_rubric",
@@ -202,14 +179,18 @@ function startDesignDrillInTransaction(db: Database, config?: DesignDrillConfig)
   const sessionId = createInterviewSessionForConcept(db, problem.conceptId);
   const opened = openAttempt(db, prepared.challenge.id, prepared.challenge.version, sessionId);
 
+  openAttemptSubquestion(db, opened.attempt.id, {
+    contextText: prepared.challenge.publicPrompt,
+    promptText: "How would you design this system end to end? Explain your assumptions, architecture and reasoning in the order you choose.",
+    questionChunking: "default",
+  });
   const state = resumeDesignDrill(db, opened.attempt.id);
-  openDesignPhaseQuestion(db, state);
   // These catalog fields are for the initial display only; resumed pedagogical
   // content comes from the frozen challenge, even if the catalog later changes.
   return { ...state, problem: { ...state.problem, difficulty: problem.difficulty, tags: problem.tags } };
 }
 
-/** Reconstruct a drill from its frozen challenge and durable phase answers, never the mutable problem bank. */
+/** Reconstruct the complete interview from its frozen problem and durable questions and answers. */
 export function resumeDesignDrill(db: Database, attemptId: number): DesignDrillState {
   const attempt = getAttempt(db, attemptId);
   if (!attempt || attempt.session_id === null || attempt.challenge_id === null || attempt.challenge_version === null) {
@@ -236,77 +217,57 @@ export function resumeDesignDrill(db: Database, attemptId: number): DesignDrillS
   const title = separator < 0 ? challenge.publicPrompt : challenge.publicPrompt.slice(0, separator);
   const description = separator < 0 ? "" : challenge.publicPrompt.slice(separator + 2);
   const rubric = { requirements: [] as string[], highLevel: [] as string[], deepDive: [] as string[], tradeOffs: [] as string[] };
-  for (const phase of PHASE_ORDER) {
-    if (phase !== "complete") rubric[phase] = challenge.rubric.criteria
-      .filter((criterion) => criterion.id.startsWith(`${phase}-`)).map((criterion) => criterion.description);
+  for (const area of ["requirements", "highLevel", "deepDive", "tradeOffs"] as const) {
+    rubric[area] = challenge.rubric.criteria
+      .filter((criterion) => criterion.id.startsWith(`${area}-`)).map((criterion) => criterion.description);
   }
-  const phases = { requirements: "", highLevel: "", deepDive: "", tradeOffs: "" };
   const questions = getAttemptSubquestions(db, attemptId)
-    .filter((question) => question.purpose === "response" && question.superseded_at === null);
-  if (questions.length > PHASE_ORDER.length) throw new Error(`Unexpected design phase history: ${attemptId}`);
-  let answered = 0;
-  for (let index = 0; index < questions.length; index++) {
-    const question = questions[index];
-    if (question.response_text === null) {
-      if (index !== questions.length - 1) throw new Error(`Nonsequential design phase history: ${attemptId}`);
-      break;
-    }
-    const phase = PHASE_ORDER[index];
-    if (phase !== "complete") phases[phase] = question.response_text;
-    answered++;
+    .filter(question => question.purpose === "response" && question.superseded_at === null);
+  const turns = questions.map(q => ({ seq: q.seq, question: q.prompt_text, response: q.response_text }));
+  if (turns.some((q, index) => q.response === null && index !== turns.length - 1)) {
+    throw new Error(`Invalid design interview question history: ${attemptId}`);
   }
-  if (attempt.submitted_at !== null && answered !== PHASE_ORDER.length) {
-    throw new Error(`Submitted design attempt has incomplete phase history: ${attemptId}`);
+  const pendingQuestion = turns.at(-1)?.response === null ? turns.at(-1)! : null;
+  if (attempt.submitted_at !== null && pendingQuestion) {
+    throw new Error(`Submitted design interview has an unanswered question: ${attemptId}`);
   }
   return {
     problem: { id: challenge.sourceProblemId, title, description, tags: [], rubric, conceptId: objective.concept_id },
     sessionId: attempt.session_id, objectiveId: objective.id,
     challengeId: challenge.id, challengeVersion: challenge.version, attemptId,
-    currentPhase: PHASE_ORDER[answered] ?? "complete", phases,
+    submitted: attempt.submitted_at !== null, pendingQuestion, turns,
+    timeBudgetMinutes: challenge.timeBudgetMinutes ?? undefined,
     startedAt: Date.parse(attempt.started_at ?? attempt.created_at),
   };
 }
 
-function openDesignPhaseQuestion(db: Database, state: DesignDrillState): void {
-  const prompt = getPhasePrompt(state);
-  openAttemptSubquestion(db, state.attemptId, {
-    questionChunking: "default",
-    contextText: `${state.problem.title}\n\n${state.problem.description}`,
-    promptText: prompt.prompt + (prompt.followUp ? `\n\n${prompt.followUp}` : ""),
-  });
-}
-
-
-
-/**
- * Save the candidate's response for the current phase and advance to the next.
- *
- * Returns the updated state. Once the last phase is submitted, `currentPhase`
- * is set to `"complete"`.
+/** The interviewer decides whether a distinct neutral probe is warranted.
+ * Omitting nextProbe commits the performance immediately, even after one answer.
  */
-export function submitPhase(
+export function submitDesignResponse(
   db: Database,
   state: DesignDrillState,
   response: string,
+  nextProbe?: string,
 ): DesignDrillState {
   return db.transaction(() => {
     const durable = resumeDesignDrill(db, state.attemptId);
-    if (durable.currentPhase === "complete") {
-      throw new Error("Drill is already complete. Call assessDesignDrill to get results.");
+    if (durable.submitted) throw new Error("Design interview is already submitted.");
+    const pending = durable.pendingQuestion;
+    if (!pending || state.pendingQuestion?.seq !== pending.seq) {
+      throw new Error("Design interview state is stale; resume before answering");
     }
-    if (state.currentPhase !== durable.currentPhase) throw new Error("Design drill state is stale; resume before answering");
-    const pending = getAttemptSubquestions(db, state.attemptId)
-      .find((question) => question.purpose === "response" && question.superseded_at === null && question.response_text === null);
-    if (!pending) throw new Error(`Design phase question is missing: ${state.attemptId}`);
-    answerAttemptSubquestion(db, state.attemptId, { seq: pending.seq, responseText: response });
-    const updated = resumeDesignDrill(db, state.attemptId);
-    if (updated.currentPhase === "complete") {
-      submitAttempt(db, state.attemptId, { responseText: combinedResponse(updated) });
+    if (!response.trim()) throw new Error("Design response must not be empty");
+    if (nextProbe !== undefined) {
+      advanceAttemptSubquestion(db, state.attemptId, {
+        expectedQuestionSeq: pending.seq, responseText: response,
+        nextQuestion: { promptText: nextProbe }, interactionKind: "design_probe",
+      });
     } else {
-      openDesignPhaseQuestion(db, updated);
+      commitAttemptResponse(db, state.attemptId, { questionSeq: pending.seq, responseText: response });
     }
-    return updated;
-  })();
+    return resumeDesignDrill(db, state.attemptId);
+  }).immediate();
 }
 
 export function assessDesignAttempt(
@@ -384,11 +345,7 @@ export async function assessDesignDrill(
   state: DesignDrillState,
 ): Promise<DesignDrillResult> {
   state = resumeDesignDrill(db, state.attemptId);
-  if (state.currentPhase !== "complete") {
-    throw new Error(
-      `Cannot assess — drill is still in the "${state.currentPhase}" phase. Submit all phases first.`,
-    );
-  }
+  if (!state.submitted) throw new Error("Cannot assess an unsubmitted design interview.");
 
   const timeSpentSeconds = Math.round((Date.now() - state.startedAt) / 1000);
   if (!client) {
@@ -417,7 +374,10 @@ export async function assessDesignDrill(
         required: criterion.required,
       })),
     },
-    phases: { ...state.phases },
+    turns: state.turns.map(turn => ({
+      question: turn.question,
+      response: turn.response ?? "",
+    })),
     timeSpentSeconds,
   };
   const assessment = await assessDesignAgainstRubric(client, submission);

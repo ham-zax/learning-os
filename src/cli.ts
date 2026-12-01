@@ -66,8 +66,7 @@ import { startCodingDrill, submitCodingSolution, formatCodingResult } from "./in
 import {
   startDesignDrill,
   resumeDesignDrill,
-  submitPhase,
-  getPhasePrompt,
+  submitDesignResponse,
   assessDesignDrill,
   formatDesignResult,
 } from "./interview/system-design.js";
@@ -762,10 +761,14 @@ async function runDesignDrill(
       console.log(state.problem.description);
       console.log();
 
-      while (currentState.currentPhase !== "complete") {
-        const prompt = getPhasePrompt(currentState);
-        console.log(chalk.bold.underline(`\nPhase: ${prompt.phase}`));
-        console.log(prompt.prompt);
+      // The standalone CLI has no configured interviewer model. It presents
+      // the open task and commits one complete response; agent teachers use
+      // advance_step/design_probe for adaptive performance follow-ups.
+      while (!currentState.submitted) {
+        const question = currentState.pendingQuestion;
+        if (!question) throw new Error("Resume the pending design interview question with an agent teacher.");
+        console.log(chalk.bold.underline("\nDesign interview"));
+        console.log(question.question);
         console.log();
 
         warn("Enter your response (type END on a blank line to finish):\n");
@@ -776,8 +779,8 @@ async function runDesignDrill(
         }
 
         const response = lines.join("\n");
-        currentState = submitPhase(db, currentState, response);
-        success(`  Phase "${prompt.phase}" recorded.`);
+        currentState = submitDesignResponse(db, currentState, response);
+        success("  Performance response recorded.");
       }
     } finally {
       rl.close();

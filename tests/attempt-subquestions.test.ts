@@ -167,6 +167,7 @@ describe("durable attempt subquestions", () => {
     expect(() => kernel.recordExposure(null, { attemptId: id, objectiveIds: [OBJECTIVE_ID], exposureType: "worked_example_shown", teachingMaterial: { content: "Example", format: "markdown" } })).toThrow(/debrief/);
     expect(() => kernel.replaceAttemptSubquestion(id, { seq: q.seq, promptText: "Smaller question?", questionChunking: "atomic", scopeCriterionId: "mechanism", scopeNote: "One step" })).toThrow(/decomposition/);
     expect(() => kernel.answerAttemptSubquestion(id, { seq: q.seq, responseText: "Partial", followUpQuestion: { promptText: "What next?", questionChunking: "default" } })).toThrow(/decomposition/);
+    expect(() => kernel.advanceAttemptSubquestion(id, { expectedQuestionSeq: q.seq, responseText: "Partial", nextQuestion: { promptText: "What next?" }, interactionKind: "design_probe" })).toThrow(/unavailable/);
     expect(snapshot()).toEqual(before);
     expect(() => kernel.openAttemptSubquestion(id, { promptText: "Another question?" })).toThrow(/pending subquestion/);
     expect(snapshot()).toEqual(before);

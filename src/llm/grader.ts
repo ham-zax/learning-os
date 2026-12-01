@@ -35,12 +35,7 @@ export interface DesignSubmission {
       required: boolean;
     }>;
   };
-  phases: {
-    requirements: string;
-    highLevel: string;
-    deepDive: string;
-    tradeOffs: string;
-  };
+  turns: Array<{ question: string; response: string }>;
   timeSpentSeconds: number;
 }
 
@@ -172,23 +167,14 @@ ${criteria}
 
 ## Candidate's Response
 
-### Phase 1 — Requirements
-${submission.phases.requirements}
-
-### Phase 2 — High-Level Design
-${submission.phases.highLevel}
-
-### Phase 3 — Deep Dive
-${submission.phases.deepDive}
-
-### Phase 4 — Trade-Offs
-${submission.phases.tradeOffs}
+${submission.turns.map((turn, index) =>
+  `### Turn ${index + 1}\nInterviewer: ${turn.question}\nCandidate: ${turn.response}`).join("\n\n")}
 
 Time spent: ${submission.timeSpentSeconds} seconds
 
 ## Assessment Instructions
 1. Classify every frozen criterion exactly once as met or unmet.
-2. Use only the frozen criterion descriptions above; do not invent new success criteria from the response.
+2. Use the entire ordered candidate transcript and actual questions. Never credit a fact merely supplied by the interviewer or invent new success criteria from the response.
 3. Give a concise rationale for each classification.
 4. Provide optional overall feedback, but do not return a numeric score.
 
