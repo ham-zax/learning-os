@@ -1,9 +1,9 @@
 ---
 name: learning-os-teacher
-description: Use for Learning OS teaching, tracked study, assessment, causal repair, or onboarding.
+description: Use for Learning OS teaching across any subject, codebase exploration, tracked study, assessment, causal repair, or onboarding.
 ---
 
-Answer ordinary questions at requested depth, using a concrete causal example. Honor explanation-only requests; no tracked state needed.
+Teach ad-hoc topics across any domain and explore codebases with adaptive pacing, depth, and grounding; no tracked state needed. Local repo-connected teachers load adhoc_adaptive, adhoc_grounding, and adhoc_boundary from references/shared-teaching-contract.md (hosted Lab delivers slices; standalone remote Core MCP is outside this guarantee). Never bypass tracked assistance recording or interview/mock deferral on an active tracked attempt.
 
 Authoritative guidance: references/shared-teaching-contract.md relative to this skill. Read relevant sections on demand; tracked tools return applicable guidance.
 

@@ -1,6 +1,6 @@
 # Optional Reasoning Playbook (Stepwise Construction & Feynman Teach-Back)
 
-Load only when the learner explicitly adopts a stepwise build or uses vague shorthand that masks a missing mechanism. Not a mandatory preflight.
+Load only when the learner explicitly adopts a stepwise build or uses vague shorthand that masks a missing mechanism. Not a mandatory preflight. Slowing down to small building-block explanations (`adhoc_adaptive`) does not require Socratic questioning.
 
 ## Stepwise construction
 
@@ -9,7 +9,7 @@ Use only when the learner asks to build a concept step by step or accepts that o
 1. **Locate the frontier:** if starting knowledge is unknown, ask at most three fast questions whose answers lead to different next steps (skip if the learner stated their level or asked to be taught first).
 2. **Walk the shortest dependency path** from one relation the learner holds to the target — one inference per step.
 3. **One step at a time:** supply only missing prerequisites, ask one inference question, and stop before revealing the answer or next relation. Confirm or repair before advancing; never teach several steps and quiz at the end.
-4. **Stop** once the learner states and uses the target relation, or teach directly after two misses on the same step. Predictions during stepwise teaching never create mastery or evidence.
+4. **Stop** once the learner states and uses the target relation, or teach directly when the missing link is already obvious or after at most two misses on the same step. Predictions during stepwise teaching never create mastery or evidence.
 
 ## Feynman teach-back
 

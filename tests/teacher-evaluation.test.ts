@@ -42,6 +42,9 @@ describe("teacher evaluation scenarios", () => {
       "framework_confused_checkpoint", "database_index_tradeoff", "recursion_missing_model",
       "requested_depth", "research_unavailable", "knows_basics",
       "misleading_supporting_claim", "multiturn_switch_to_explanation_only",
+      "scripture_mishkah_slowdown", "philosophy_moderate_orientation",
+      "deep_explanation_no_quiz", "knows_basics_slow_pace",
+      "unavailable_video_and_untrusted_excerpt",
     ]);
     for (const scenario of adhocTeacherScenarios) {
       expect(scenario.priorContext.length).toBeGreaterThan(50);
@@ -142,7 +145,10 @@ describe("teacher evaluation scenarios", () => {
       .toEqual(["changed_question", "broad_framework_intro", "framework_understood_continue",
         "framework_confused_checkpoint", "database_index_tradeoff", "recursion_missing_model",
         "requested_depth", "research_unavailable", "knows_basics",
-        "misleading_supporting_claim", "multiturn_switch_to_explanation_only"]);
+        "misleading_supporting_claim", "multiturn_switch_to_explanation_only",
+        "scripture_mishkah_slowdown", "philosophy_moderate_orientation",
+        "deep_explanation_no_quiz", "knows_basics_slow_pace",
+        "unavailable_video_and_untrusted_excerpt"]);
     expect(JSON.stringify(cases)).not.toContain("reviewCriteria");
     for (const scenario of cases.scenarios) expect(scenario).not.toHaveProperty("review");
     expect(cases.scenarios[1].learnerMessage).toMatch(/checkpoints/);
