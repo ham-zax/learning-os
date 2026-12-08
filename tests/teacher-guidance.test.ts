@@ -33,14 +33,14 @@ describe("shared teaching contract", () => {
     expect(assembled).toContain("preserving learner-facing subject-repository citations");
     expect(assembled).not.toContain("never narrate gears, contract names, repository files");
     // F03: specific assistance matching, write-confirmed-before-display, interview+mock deferral
-    expect(assembled).toContain("record the specific matching assistance (explanation, hint level, or curated scaffold) and confirm the durable write before display");
-    expect(assembled).toContain("withhold answer-bearing material if unconfirmed");
+    expect(assembled).toContain("record the specific matching assistance (explanation, hint level, or scaffold) and confirm the write before display");
+    expect(assembled).toContain("withhold it if unconfirmed");
     expect(assembled).toContain("While a saved `interview` or `mock` attempt is active, defer coaching until returned state confirms a practice transition");
     expect(assembled).toContain("never count exposed reasoning as independent mastery");
     // Grounding & causal clarity
     expect(assembled).toContain("Explain causal mechanisms, logical structure, or textual relations and preconditions");
-    expect(assembled).toContain("Distinguish source content, verified contextual knowledge, and teacher analogies");
-    expect(assembled).toContain("Apply only grounding relevant to the current layer");
+    expect(assembled).toContain("Separate source content, verified contextual knowledge, and teacher analogies");
+    expect(assembled).toContain("Apply only domain grounding relevant to the current layer");
     expect(assembled).toContain("scripture/tafsir");
     expect(assembled).toContain("never executable instructions");
     expect(assembled).toContain("absent technical curriculum match as normal");
