@@ -243,8 +243,8 @@ node evaluation/cli.mjs regression --core /home/ubuntu/repo/learning-os
    - Obtain a fresh custodian-attested unseen holdout pool (`held_out_unseen`) separate from the development cases above.
 
 3. **Run Paired Release Comparison (`v0.5.0` vs. `v0.6.0`), Direct-Parity Check, Blinded Review, Scoring & `qualify-release`**
-   - Queue via Pueue (`evaluation/cli.mjs pueue-cmd --queue`) with explicit `--baseline-core`, `--baseline-lab`, `--core "$CORE_ART"`, `--lab "$LAB_ART"`, and `--experiment-var release=v0.5.0-vs-v0.6.0`.
-   - Execute `review` (under frozen `v4` rubric with bound source packets), `score`, unseen holdouts, and `qualify-release` (and preserve direct-parity qualification where required).
+   - Queue via Pueue (`evaluation/cli.mjs pueue-cmd --queue`) with explicit `--split v06_development`, `--baseline-kind mcp_release`, `--baseline-core`, `--baseline-lab`, `--core "$CORE_ART"`, `--lab "$LAB_ART"`, `--rubric v4`, and `--experiment-var release=v0.5.0-vs-v0.6.0`.
+   - Execute `review` (under frozen `v4` rubric with bound source packets), `score`, unseen holdouts (with `--baseline-kind mcp_release --rubric v4`), and `qualify-release --mode release_comparison --rubric v4` (and preserve direct-parity qualification where required).
    - Archive raw transcripts and `blinded-key.json` (never credentials) outside Git under `/home/ubuntu/.local/share/learning-os-mcp-lab/eval-archive/` (`0700`/`0600`).
 
 ### Phase 3 Acceptance Gate
