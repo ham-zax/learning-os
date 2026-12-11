@@ -55,10 +55,10 @@ afterEach(() => {
   }
 });
 
-function start() {
+function start(defaultProfile?: string) {
   runtime?.close();
   runtime = createLearningOsRuntime({
-    dataDir, knowledgeRoot, reposConfigPath: configPath, env: {}, coreRevision: "layer5-product-test",
+    dataDir, knowledgeRoot, reposConfigPath: configPath, defaultProfile, env: {}, coreRevision: "layer5-product-test",
   });
   startupFiles = snapshot();
   return runtime;
@@ -460,6 +460,79 @@ describe("Layer 5 product journeys", () => {
     });
     expect(snapshot()).toEqual(beforeAmbiguous);
     expect(snapshot(bDir)).toEqual(bBeforeA);
+  });
+
+  it("refuses delayed writes and assessment retries against a different active profile", async () => {
+    start();
+    const a = await onboard(studyPlan("Learner A"));
+    const first = await open(a, "Explain price elasticity.");
+    const b = await onboard(studyPlan("Learner B", "Philosophy", ["Inductive reasoning"]));
+    const second = await open(b, "Explain induction.");
+    expect(first.attemptId).toBe(second.attemptId);
+    expect(first.questionSeq).toBe(second.questionSeq);
+    await call("study_profile", { action: "select", profile: b.profile });
+    start();
+    const before = snapshot();
+    const ambiguous = { code: "PROFILE_SELECTION_REQUIRED", details: { recovery: expect.stringContaining("profile") } };
+    await expect(commit({ ...first, profile: undefined, goalId: undefined }, elasticityAnswer)).rejects.toMatchObject(ambiguous);
+    await expect(call("study_assist", { kind: "hint", attemptId: first.attemptId, level: 1 })).rejects.toMatchObject(ambiguous);
+    await expect(call("study_lifecycle", { action: "park", sessionId: first.sessionId })).rejects.toMatchObject(ambiguous);
+    await expect(call("study_notes", { action: "save", scopeKind: "session", scopeId: String(first.sessionId), markdown: "Review this." }))
+      .rejects.toMatchObject(ambiguous);
+    await expect(call("study_settings", { ...b, goalId: a.goalId, scope: "session", sessionId: second.sessionId, practicalWork: "conversation_only" }))
+      .rejects.toMatchObject({ code: "SESSION_MISMATCH" });
+    await expect(call("study_settings", { scope: "session", sessionId: first.sessionId, practicalWork: "conversation_only" }))
+      .rejects.toMatchObject(ambiguous);
+    expect(snapshot()).toEqual(before);
+
+    await commit(second, "An inductive conclusion extrapolates from observations.");
+    await call("study_profile", { action: "select", profile: a.profile });
+    await finish(first, elasticityAnswer);
+    await call("study_profile", { action: "select", profile: b.profile });
+    start(b.profile);
+    const bBefore = snapshot(join(dataDir, "profiles", b.profile));
+    await expect(call("study_assess", assessment({ ...first, profile: undefined, goalId: undefined })))
+      .rejects.toMatchObject(ambiguous);
+    expect(await call("study_assess", assessment(first))).toMatchObject({ receipt: { replayed: true } });
+    expect(snapshot(join(dataDir, "profiles", b.profile))).toEqual(bBefore);
+    expect(evidence(b.profile)).toHaveLength(0);
+    expect(cards(b.profile)).toHaveLength(0);
+    expect(evidence(a.profile)).toHaveLength(1);
+    expect(cards(a.profile)).toHaveLength(1);
+  });
+
+  it("checks a revision against the original session goal before changing evidence or scheduling", async () => {
+    start();
+    const a = await onboard(studyPlan());
+    await finish(await open(a, "Explain price elasticity."), elasticityAnswer);
+    const b = await onboard({
+      ...studyPlan("Economics learner", "Astronomy", ["Orbital periods"]),
+      target: { mode: "existing_profile", profileId: a.profile },
+    });
+    await finish(await open(b, "Explain the orbital period."), "A period measures the time for one revolution.");
+    const shared = await onboard({
+      ...studyPlan("Economics learner", "Economics", ["Price elasticity", "Opportunity cost"]),
+      target: { mode: "existing_profile", profileId: a.profile },
+    });
+    const event = evidence(a.profile)[0]!;
+    expect(database(a.profile, db => db.prepare("SELECT 1 FROM goal_objectives WHERE goal_id = ? AND objective_id = ?")
+      .get(shared.goalId, event.objective_id))).toBeDefined();
+    const revision = { action: "revise", evidenceEventId: event.id, revisionAction: "invalidate", reason: "Recheck the rubric." };
+    expect(cards(a.profile)).toHaveLength(2);
+    const before = snapshot();
+    for (const wrongGoal of [b, shared]) {
+      await expect(call("study_lifecycle", { ...wrongGoal, ...revision })).rejects.toMatchObject({ code: "EVIDENCE_GOAL_MISMATCH" });
+    }
+    expect(snapshot()).toEqual(before);
+    await call("study_lifecycle", { ...a, ...revision });
+    expect(cards(a.profile)).toHaveLength(1);
+    const invalidated = snapshot();
+    await expect(call("study_lifecycle", { ...a, ...revision, goalId: "missing", revisionAction: "restore" }))
+      .rejects.toMatchObject({ code: "EVIDENCE_GOAL_MISMATCH" });
+    expect(snapshot()).toEqual(invalidated);
+    await call("study_lifecycle", { ...a, ...revision, revisionAction: "restore" });
+    expect(cards(a.profile)).toHaveLength(2);
+    expect(evidence(a.profile)).toHaveLength(2);
   });
 
   it("changes the active profile when the learner explicitly selects it during onboarding", async () => {

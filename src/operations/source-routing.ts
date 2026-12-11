@@ -2,15 +2,16 @@ import type { ReposConfig } from "../runtime-config.js";
 
 export type SourceRouteDecision =
   | { kind: "general_or_curriculum" }
-  | { kind: "registered_repository"; repo: string; evidence: string[] }
+  | { kind: "registered_repository"; repo: string; evidence: string[]; requiresConfirmation: boolean }
   | { kind: "clarify_ambiguous"; candidates: string[]; reason: string };
 
 const NON_REPO_DISCLAIMER =
   /\bnot\s+(?:(?:a|an|the|our|your|this)\s+)?(?:software\s+(?:project|(?:repos?|repositor(?:y|ies))|codebase)|(?:repos?|repositor(?:y|ies))|codebase)\b/iu;
 const REPOSITORY_CUE =
   /\b(?:(?:repos?|repositor(?:y|ies))|codebase|source\s+(?:code|files?)|(?:renderer|compiler)\s+code|package\.json|tsconfig(?:\.json)?|pull\s+request)\b|\b(?:src|packages|apps|lib)\//iu;
-const SOURCE_REFERENCE = "(?:repos?|repositor(?:y|ies)|codebases?|(?:private\\s+)?sources?(?:\\s+(?:code|files?|excerpts?))?)";
+const SOURCE_REFERENCE = "(?:code|files?|repos?|repositor(?:y|ies)|codebases?|(?:private\\s+)?sources?(?:\\s+(?:code|files?|excerpts?))?)";
 const SOURCE_EXCLUSION = new RegExp(
+  "\\bno\\s+(?:(?:private|local|project|repository)\\s+)?" + SOURCE_REFERENCE + "\\b|" +
   "\\b(?:without|avoid|exclude|skip|never|do\\s+not|don['’]t)\\b(?:\\s+[\\p{L}'’-]+){0,7}\\s+" + SOURCE_REFERENCE + "\\b|" +
   "\\bnot\\s+(?:from|using|through)(?:\\s+[\\p{L}'’-]+){0,5}\\s+" + SOURCE_REFERENCE + "\\b",
   "iu",
@@ -112,6 +113,7 @@ export function resolveSourceRoute(
     };
   });
   const named = new Map<string, Set<string>>();
+  const inferred = new Map<string, Set<string>>();
   const byPath = new Map<string, Set<string>>();
   const bySubsystem = new Map<string, Set<string>>();
   let hasNamedReference = false;
@@ -137,10 +139,13 @@ export function resolveSourceRoute(
       if (mentions.length) {
         const usesCommonNoun = mentions.every(({ index }) => COMMON_NOUN_PREFIX.test(sentence.slice(0, index)));
         if (usesCommonNoun && !pathEvidence.length && !boundSoftwareCue.test(subject)) continue;
-        const evidence = [...pathEvidence, ...subsystemEvidence];
         const cue = repositoryCue ?? softwareCue ?? files[0];
-        if (cue) evidence.push(cue);
-        addEvidence(named, repo, evidence);
+        // A word from an approved filename suggests relevance, not permission to read.
+        if (!cue && !pathEvidence.length) {
+          addEvidence(inferred, repo, subsystemEvidence);
+          continue;
+        }
+        addEvidence(named, repo, [...pathEvidence, ...subsystemEvidence, ...(cue ? [cue] : [])]);
       } else {
         addEvidence(byPath, repo, pathEvidence);
         if (repositoryCue || softwareCue) addEvidence(bySubsystem, repo, subsystemEvidence);
@@ -148,7 +153,7 @@ export function resolveSourceRoute(
     }
   }
 
-  if (hasNamedReference) return chooseRoute(named) ?? general;
+  if (hasNamedReference) return chooseRoute(named) ?? chooseRoute(inferred, true) ?? general;
   if (byPath.size) return chooseRoute(byPath)!;
   if (hasRepositoryCue && bySubsystem.size) {
     return chooseRoute(bySubsystem)!;
@@ -172,10 +177,10 @@ function clarify(candidates: string[]): SourceRouteDecision {
   };
 }
 
-function chooseRoute(matches: Map<string, Set<string>>): SourceRouteDecision | null {
+function chooseRoute(matches: Map<string, Set<string>>, requiresConfirmation = false): SourceRouteDecision | null {
   if (matches.size > 1) return clarify([...matches.keys()].sort());
   for (const [repo, evidence] of matches) {
-    return { kind: "registered_repository", repo, evidence: [...evidence] };
+    return { kind: "registered_repository", repo, evidence: [...evidence], requiresConfirmation };
   }
   return null;
 }
@@ -185,5 +190,5 @@ export function matchConfiguredRepoInQuestion(
   question: string,
 ): string | null {
   const decision = resolveSourceRoute(reposConfig, question);
-  return decision.kind === "registered_repository" ? decision.repo : null;
+  return decision.kind === "registered_repository" && !decision.requiresConfirmation ? decision.repo : null;
 }

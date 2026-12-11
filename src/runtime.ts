@@ -30,6 +30,7 @@ import {
   createProfileOperations,
   resolveManagedGoalOrThrow,
   resolveManagedProfileOrThrow,
+  resolveMutationProfileOrThrow,
   type ProfileOperations,
 } from "./operations/profile-operations.js";
 import { createRepoCaptureOperations } from "./operations/repo-capture.js";
@@ -193,6 +194,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
   });
 
   const tracked = createTrackedOperations({
+    defaultProfile,
     dataDir,
     knowledgeRoot,
     coreRevision,
@@ -352,7 +354,10 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     title?: string;
     maxInteractions?: number;
   }): Record<string, unknown> {
-    return withProfile(input.profile, (_db, profileId, kernel) => {
+    const target = input.action === "save"
+      ? resolveMutationProfileOrThrow(input.profile, dataDir, defaultProfile).id
+      : input.profile;
+    return withProfile(target, (_db, profileId, kernel) => {
       switch (input.action) {
         case "evidence_receipt": {
           if (!input.objectiveId) throw new OperationError("INVALID_ARGUMENT", "objectiveId is required.");
@@ -476,7 +481,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
       }
 
       case "study_respond": {
-        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_respond.parse>);
+        const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_respond.parse>;
         const { action, ...rest } = args;
         let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
         if (action === "commit") {
@@ -525,14 +530,14 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
       }
 
       case "study_assess": {
-        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assess.parse>);
+        const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assess.parse>;
         const result = tracked.assess(args);
         const guidance = attachTrackedGuidance(result.state);
         return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
       }
 
       case "study_assist": {
-        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assist.parse>);
+        const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assist.parse>;
         const { kind, ...rest } = args;
         let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
         if (kind === "teach_first") {
@@ -565,7 +570,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
       }
 
       case "study_repair": {
-        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_repair.parse>);
+        const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_repair.parse>;
         const { action, ...rest } = args;
         let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
         if (action === "repair") {
@@ -598,7 +603,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
       }
 
       case "study_lifecycle": {
-        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_lifecycle.parse>);
+        const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_lifecycle.parse>;
         const { action, ...rest } = args;
         if (action === "reject") {
           const reasonParsed = ChallengeRejectionReason.safeParse(rest.reason);
@@ -616,6 +621,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         if (action === "revise") {
           return tracked.reviseEvidence({
             ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
             evidenceEventId: rest.evidenceEventId,
             revisionAction: rest.revisionAction,
             reason: rest.reason,
@@ -650,10 +656,10 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         return handleStudyStatus(withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_status.parse>));
 
       case "study_settings":
-        return tracked.updateSettings(withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_settings.parse>));
+        return tracked.updateSettings(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_settings.parse>);
 
       case "study_notes":
-        return handleStudyNotes(withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_notes.parse>));
+        return handleStudyNotes(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_notes.parse>);
     }
   }
 

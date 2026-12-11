@@ -304,7 +304,7 @@ export function buildPublicToolCatalog(configuredRepos: readonly string[] = []):
     },
     {
       name: "study_resume",
-      description: "Start or resume tracked study; returns phase-safe state, recommendation binding, or calibrated episode.",
+      description: "Start or resume tracked study. Pass its profile and goalId on every subsequent write and retry.",
       inputSchema: toPublicInputSchema(StudyResumeSchema),
     },
     {

@@ -86,6 +86,21 @@ export function resolveManagedProfileOrThrow(profileId: string | undefined, data
   });
 }
 
+/** A local identifier is only meaningful inside the profile that issued it. */
+export function resolveMutationProfileOrThrow(profileId: string | undefined, dataDir: string, defaultProfile?: string): LearnerProfile {
+  const selected = resolveManagedProfileOrThrow(profileId ?? defaultProfile, dataDir);
+  if (profileId === undefined) {
+    const profiles = listProfiles({ dataDir });
+    if (profiles.length > 1) {
+      throw new OperationError("PROFILE_SELECTION_REQUIRED", "This write requires an explicit learner profile.", false, {
+        availableProfiles: profileChoices(profiles),
+        recovery: "Pass the original profile from study_resume or study_open, including on retries.",
+      });
+    }
+  }
+  return selected;
+}
+
 export function resolveManagedGoalOrThrow(db: Database.Database, profileId: string, explicitGoalId?: string): string {
   if (explicitGoalId !== undefined) {
     if (getGoal(db, explicitGoalId)) return explicitGoalId;

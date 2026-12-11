@@ -191,7 +191,7 @@ export function createUniversalTeachingOperations(
       const route = excludesRepositorySources(question)
         ? { kind: "general_or_curriculum" as const }
         : resolveSourceRoute(getReposConfig(), question);
-      if (route.kind === "registered_repository") {
+      if (route.kind === "registered_repository" && !route.requiresConfirmation) {
         return {
           mode: "redirect_to_codebase",
           tracked: false,

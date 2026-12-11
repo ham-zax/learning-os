@@ -174,7 +174,9 @@ describe("profile selection and learning continuity", () => {
     const active = startAttempt("learner-a");
     const parked = startAttempt("learner-b");
     const study = startTracked();
-    study.commitAnswer({ attemptId: active.attemptId, responseText: "A changes B.", expectedQuestionSeq: 1 });
+    const answer = { attemptId: active.attemptId, responseText: "A changes B.", expectedQuestionSeq: 1 };
+    expect(() => study.commitAnswer(answer)).toThrowError(expect.objectContaining({ code: "PROFILE_SELECTION_REQUIRED" }));
+    study.commitAnswer({ profile: "learner-a", ...answer });
     study.park({ profile: "learner-b", sessionId: parked.sessionId, note: "Pause", nextMove: "Finish the answer" });
 
     expect(profiles.select({ profile: "learner-b" })).toMatchObject({

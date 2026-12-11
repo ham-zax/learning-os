@@ -74,7 +74,7 @@ import {
   safeStepProgress,
 } from "./episode.js";
 import { isIntentOperationCommitted } from "./intent-recovery.js";
-import { resolveManagedGoalOrThrow, resolveManagedProfileOrThrow } from "./profile-operations.js";
+import { resolveManagedGoalOrThrow, resolveManagedProfileOrThrow, resolveMutationProfileOrThrow } from "./profile-operations.js";
 import {
   createIntentStore,
   hashPayload,
@@ -245,7 +245,7 @@ const closeFeedbackSchema = z.object({
 }).strict().refine(input => input.sessionId !== undefined || input.attemptId !== undefined);
 
 const reviseEvidenceSchema = z.object({
-  profile: text.optional(),
+  ...scope,
   evidenceEventId: text.transform(v => v.trim()),
   revisionAction: EvidenceRevisionAction,
   reason: text.transform(v => v.trim()),
@@ -529,6 +529,7 @@ type OpenOperation = Extract<OperationInput, { kind: "open" }>;
 type RejectOperation = Extract<OperationInput, { kind: "reject" }>;
 
 export interface TrackedOperationsOptions {
+  defaultProfile?: string;
   dataDir: string;
   knowledgeRoot: string;
   coreRevision: string;
@@ -541,6 +542,7 @@ export interface TrackedOperationsOptions {
 }
 
 export function createTrackedOperations({
+  defaultProfile,
   dataDir,
   knowledgeRoot,
   coreRevision,
@@ -603,7 +605,7 @@ export function createTrackedOperations({
     let db: Database.Database;
     let selected: string;
     try {
-      selected = resolveManagedProfileOrThrow(profile, dataDir).id;
+      selected = resolveMutationProfileOrThrow(profile, dataDir, defaultProfile).id;
       journal();
       db = openProfileDatabase(selected, { dataDir });
     } catch (error) {
@@ -845,7 +847,9 @@ export function createTrackedOperations({
     const input = parse(resumeSchema, raw);
     const { profile: profileId, goalId: requestedGoalId, autoOpenCalibrated, resumeParked, ...continuationArgs } = input;
     recoverPending(profileId);
-    return profileOperation(profileId, true, (db, profile, kernel) => {
+    // Navigation may follow selection. Subsequent writes must identify the original profile.
+    const selected = profileId ?? resolveManagedProfileOrThrow(defaultProfile, dataDir).id;
+    return profileOperation(selected, true, (db, profile, kernel) => {
       const goalId = resolveManagedGoalOrThrow(db, profile, requestedGoalId);
       const continuation = kernel.getStudyContinuation({ ...continuationArgs, goalId, resumeParked: resumeParked === true });
       if (continuation.kind === "resume") {
@@ -1682,6 +1686,19 @@ export function createTrackedOperations({
   function reviseEvidence(raw: unknown) {
     const input = parse(reviseEvidenceSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const event = db.prepare(`
+        SELECT e.attempt_id, a.response_text, e.session_id, s.goal_id
+        FROM evidence_events e LEFT JOIN attempts a ON a.id = e.attempt_id
+        LEFT JOIN sessions s ON s.id = e.session_id WHERE e.id = ?
+      `).get(input.evidenceEventId) as {
+        attempt_id: number | null;
+        goal_id: string | null;
+        response_text: string | null;
+        session_id: number | null;
+      } | undefined;
+      if (input.goalId !== undefined && event?.goal_id !== input.goalId) {
+        fail("EVIDENCE_GOAL_MISMATCH", "The evidence does not belong to the requested goal.");
+      }
       let revised: ReturnType<TeacherKernel["reviseEvidence"]>;
       try {
         revised = kernel.reviseEvidence(input.evidenceEventId, {
@@ -1700,15 +1717,6 @@ export function createTrackedOperations({
           recovery: "Resume tracked study and confirm the evidence belongs to an effective assessment of an active attempt.",
         });
       }
-      const event = db.prepare(`
-        SELECT e.attempt_id, e.objective_id, a.response_text, a.session_id
-        FROM evidence_events e LEFT JOIN attempts a ON a.id = e.attempt_id WHERE e.id = ?
-      `).get(input.evidenceEventId) as {
-        attempt_id: number | null;
-        objective_id: string;
-        response_text: string | null;
-        session_id: number | null;
-      } | undefined;
       const state = event?.attempt_id && event.session_id
         ? projectAttemptState(db, kernel, { profile, attemptId: event.attempt_id, knowledgeRoot })
         : null;
@@ -1855,6 +1863,9 @@ export function createTrackedOperations({
         fail("INVALID_ARGUMENT");
       }
       return profileOperation(input.profile, true, (db, selected, kernel) => {
+        if (input.goalId !== undefined && getSession(db, input.sessionId!)?.goal_id !== input.goalId) {
+          fail("SESSION_MISMATCH", "The session does not belong to the requested goal.");
+        }
         const policy = setSessionPracticalWork(
           db,
           input.sessionId!,

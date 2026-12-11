@@ -110,6 +110,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     expect(() => service!.open({ ...input, promptText: "Different question." })).toThrow("BINDING_CONFLICT");
 
     const committed = service!.commitAnswer({
+      profile: "learner",
       attemptId: opened.receipt.attemptId,
       responseText: "Synthetic committed answer.",
       expectedQuestionSeq: 1,
@@ -120,12 +121,14 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Identical commit replay returns alreadySubmitted=true; conflicting commit fails.
     const commitReplay = service!.commitAnswer({
+      profile: "learner",
       attemptId: opened.receipt.attemptId,
       responseText: "Synthetic committed answer.",
       expectedQuestionSeq: 1,
     });
     expect(commitReplay.receipt.alreadySubmitted).toBe(true);
     expect(() => service!.commitAnswer({
+      profile: "learner",
       attemptId: opened.receipt.attemptId,
       responseText: "Different answer.",
       expectedQuestionSeq: 1,
@@ -141,9 +144,10 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     start();
     const opened = service!.open(request(recommend()));
     const attemptId = opened.receipt.attemptId;
-    service!.commitAnswer({ attemptId, responseText: "Full causal answer.", expectedQuestionSeq: 1 });
+    service!.commitAnswer({ profile: "learner", attemptId, responseText: "Full causal answer.", expectedQuestionSeq: 1 });
 
     const assessInput = {
+      profile: "learner",
       attemptId,
       result: "correct" as const,
       metCriterionIds: ["mechanism"],
@@ -180,6 +184,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     // Evidence revision remains a separate intentional operation; retrying assess after revision fails explicitly.
     const evidenceEventId = first.receipt.evidenceEventIds[0]!;
     const revised = service!.reviseEvidence({
+      profile: "learner",
       evidenceEventId,
       revisionAction: "invalidate",
       reason: "Grading review found an error.",
@@ -200,8 +205,9 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
       promptText: prompt,
       criteria: [{ id: "mechanism", description: privateCriterion, claimIds: ["claim-auto-clear"] }],
     });
-    service!.commitAnswer({ attemptId: open1.receipt.attemptId, responseText: "Correct answer.", expectedQuestionSeq: 1 });
+    service!.commitAnswer({ profile: "learner", attemptId: open1.receipt.attemptId, responseText: "Correct answer.", expectedQuestionSeq: 1 });
     const req1 = {
+      profile: "learner",
       attemptId: open1.receipt.attemptId,
       result: "correct" as const,
       metCriterionIds: ["mechanism"],
@@ -230,8 +236,9 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
       criteria: [{ id: "mechanism", description: privateCriterion, claimIds: ["claim-auto-observe"] }],
     });
     if (open2.state.phase !== "awaiting_response") throw new Error("Expected awaiting_response");
-    service!.commitAnswer({ attemptId: open2.receipt.attemptId, responseText: "Wrong answer.", expectedQuestionSeq: open2.state.currentQuestionSeq! });
+    service!.commitAnswer({ profile: "learner", attemptId: open2.receipt.attemptId, responseText: "Wrong answer.", expectedQuestionSeq: open2.state.currentQuestionSeq! });
     const req2 = {
+      profile: "learner",
       attemptId: open2.receipt.attemptId,
       result: "incorrect" as const,
       metCriterionIds: [],
@@ -256,7 +263,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     })).toThrowError(expect.objectContaining({ code: "ASSESSMENT_CONFLICT" }));
 
     // Close feedback on attempt 2 so attempt 3 can open
-    service!.recordRepair({ attemptId: open2.receipt.attemptId, explanation: "Corrected explanation." });
+    service!.recordRepair({ profile: "learner", attemptId: open2.receipt.attemptId, explanation: "Corrected explanation." });
 
     // 3. Multiple criteria referencing the same claim (one met, one unmet -> observed wins) + explicit claim observation
     const open3 = service!.open({
@@ -268,8 +275,9 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
       ],
     });
     if (open3.state.phase !== "awaiting_response") throw new Error("Expected awaiting_response");
-    service!.commitAnswer({ attemptId: open3.receipt.attemptId, responseText: "Partial answer.", expectedQuestionSeq: open3.state.currentQuestionSeq! });
+    service!.commitAnswer({ profile: "learner", attemptId: open3.receipt.attemptId, responseText: "Partial answer.", expectedQuestionSeq: open3.state.currentQuestionSeq! });
     const req3 = {
+      profile: "learner",
       attemptId: open3.receipt.attemptId,
       result: "partially_correct" as const,
       metCriterionIds: ["mechanism"],
@@ -291,6 +299,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // After revision on attempt 3, retrying assess must fail with EVIDENCE_REVISION_REQUIRED
     service!.reviseEvidence({
+      profile: "learner",
       evidenceEventId: res3.receipt.evidenceEventIds[0]!,
       revisionAction: "invalidate",
       reason: "Re-grading required.",
@@ -305,6 +314,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Clarify vague reply
     const clarified = service!.clarify({
+      profile: "learner",
       attemptId,
       responseText: "It just balances out.",
       followUpQuestion: "What specific mechanism causes that balance?",
@@ -316,6 +326,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Split into atomic step
     const split = service!.splitQuestion({
+      profile: "learner",
       attemptId,
       promptText: "First, state the primary mechanism.",
       scopeNote: "Primary mechanism only.",
@@ -325,11 +336,12 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     expect(split.receipt.nextQuestionSeq).toBe(3);
 
     // Record hint + teach-first assistance (preserves assisted evidence semantics)
-    const hint = service!.recordHint({ attemptId, level: 2 });
+    const hint = service!.recordHint({ profile: "learner", attemptId, level: 2 });
     expect(hint.receipt.hintSaved).toBe(true);
     expect(count("hint_observations")).toBe(1);
 
     const taught = service!.teachFirst({
+      profile: "learner",
       attemptId,
       requestText: "Explain how this works first.",
       explanation: "Here is the core mechanism.",
@@ -341,6 +353,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Advance step to second criterion
     const advanced = service!.advanceStep({
+      profile: "learner",
       attemptId,
       responseText: "Step 1 answer.",
       nextPromptText: "Now explain the trade-off.",
@@ -353,6 +366,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Commit final answer
     const committed = service!.commitAnswer({
+      profile: "learner",
       attemptId,
       responseText: "Step 2 answer with trade-off.",
       expectedQuestionSeq: 4,
@@ -361,6 +375,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Assess as incorrect -> enters feedback_repair
     const assessed = service!.assess({
+      profile: "learner",
       attemptId,
       result: "incorrect",
       metCriterionIds: [],
@@ -375,6 +390,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Identical retry in feedback_repair phase replays cleanly
     const replayGap = service!.assess({
+      profile: "learner",
       attemptId,
       result: "incorrect",
       metCriterionIds: [],
@@ -386,6 +402,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Record repair with reconstruction question -> enters reconstruction
     const repaired = service!.recordRepair({
+      profile: "learner",
       attemptId,
       explanation: "Cause precedes effect in this mechanism.",
       reconstructionQuestion: "In your own words, why does A cause B rather than B causing A?",
@@ -394,6 +411,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
 
     // Complete reconstruction -> enters completion
     const reconstructed = service!.recordReconstruction({
+      profile: "learner",
       attemptId,
       outcome: "completed",
       responseText: "A triggers B because of the state invariant.",
@@ -401,29 +419,29 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     expect(reconstructed.state.phase).toBe("completion");
 
     // Settings, parking, and abandonment
-    const settings = service!.updateSettings({ questionChunking: "atomic", practicalWork: "conversation_only" });
+    const settings = service!.updateSettings({ profile: "learner", questionChunking: "atomic", practicalWork: "conversation_only" });
     expect(settings.interactionPreferences.questionChunking).toBe("atomic");
     expect(settings.practicalWork.preference).toBe("conversation_only");
 
     const opened2 = service!.open({ ...request(recommend()), promptText: "Explain the relationship when another operation delays the triggering event." });
-    const parked = service!.park({ note: "Paused mid-way", nextMove: "Finish later" });
+    const parked = service!.park({ profile: "learner", note: "Paused mid-way", nextMove: "Finish later" });
     expect(parked.receipt.bookmark?.parkedSessionId).toBe(opened2.receipt.sessionId);
-    const unparked = service!.unpark({ note: "Ready again" });
+    const unparked = service!.unpark({ profile: "learner", note: "Ready again" });
     expect(unparked.receipt.bookmark?.parkedSessionId).toBeNull();
-    const abandoned = service!.abandon({});
+    const abandoned = service!.abandon({ profile: "learner" });
     expect(abandoned.state.phase).toBe("abandoned");
   });
 
   it("records a rejection once and never resurrects an explicitly cancelled replacement", () => {
     start();
     const opened = service!.open(request(recommend()));
-    const input = { attemptId: opened.receipt.attemptId, reason: "ambiguous", defectScope: "attempt_context", detail: "Fixture lacks a premise.", expectedQuestionSeq: 1 };
+    const input = { profile: "learner", attemptId: opened.receipt.attemptId, reason: "ambiguous", defectScope: "attempt_context", detail: "Fixture lacks a premise.", expectedQuestionSeq: 1 };
     const rejected = service!.reject(input);
     expect(rejected.replayed).toBe(false);
     expect(rejected.receipt.intentBinding).toBeTruthy();
     expect(count("challenge_attempt_dispositions")).toBe(1);
     expect(count("evidence_events")).toBe(0);
-    expect(service!.clearReplacement({})).toMatchObject({ cleared: true, bindingId: rejected.receipt.intentBinding });
+    expect(service!.clearReplacement({ profile: "learner" })).toMatchObject({ cleared: true, bindingId: rejected.receipt.intentBinding });
     expect(start().reject(input)).toEqual({ ...rejected, replayed: true });
     expect(() => service!.open(request(rejected.receipt.intentBinding))).toThrow("BINDING_CONFLICT");
     expect(count("attempts")).toBe(1);

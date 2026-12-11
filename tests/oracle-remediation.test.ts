@@ -221,10 +221,41 @@ describe("Oracle cross-layer remediation", () => {
     expect(rows("SELECT id FROM concepts WHERE id = 'foundations'")).toEqual([]);
   });
 
-  it.each(["Explain Mercury's opening balance without using a repository.", "Do not use the Mercury repository. Explain the planet.", "Explain Mercury source code, but do not access the repository."])("respects source exclusion: %s", async question => {
+  it("keeps filename hints separate from requests for private sources in either order", async () => {
+    for (const names of [["Mercury", "Ledger"], ["Ledger", "Mercury"]]) {
+      const repos = Object.fromEntries(names.map(name => [name, reposConfig.repos.Mercury!]));
+      const runtime = start({ reposConfig: { repos } });
+      for (const question of ["Ledger balance?", "Explain Mercury balance.", "Explain the balance in Mercury."]) {
+        const result = await runtime.callTool("teach_topic", { question });
+        expect(result).toMatchObject({ mode: "ad_hoc_topic" });
+        expect(result).not.toHaveProperty("recommendedArgs");
+      }
+      for (const question of ["Explain balance in the Ledger repository. No quiz.", "Explain Ledger src/balance.ts"]) {
+        const redirect = await runtime.callTool("teach_topic", { question, pace: "slow", questioning: "none" });
+        expect(redirect).toMatchObject({ mode: "redirect_to_codebase", recommendedArgs: { repo: "Ledger", pace: "slow", questioning: "none" } });
+        expect(await runtime.callTool("teach_codebase", redirect.recommendedArgs)).toMatchObject({
+          status: "ok", excerpts: [expect.objectContaining({ content: expect.stringContaining("return 42") })],
+        });
+      }
+      runtime.close();
+    }
+  });
+
+  it.each([
+    "Explain Mercury balance. No repo.",
+    "Explain the balance in Mercury. No code.",
+    "Explain Mercury's API. No repository access please.",
+    "Explain Mercury src/balance.ts. Do not read any files.",
+    "Explain Mercury's renderer. Don’t use its code.",
+    "Explain Mercury's opening balance without using a repository.",
+    "Do not use the Mercury repository. Explain the planet.",
+    "Explain Mercury source code, but do not access the repository.",
+  ])("respects source exclusion: %s", async question => {
     const runtime = start();
     expect(await runtime.callTool("teach_topic", { question })).toMatchObject({ mode: "ad_hoc_topic", persistence: "none" });
     await expect(runtime.callTool("teach_codebase", { repo: "Mercury", question })).rejects.toMatchObject({ code: "SOURCE_EXCLUDED" });
+    await expect(runtime.callTool("teach_codebase", { repo: "Mercury", question, focusPath: "src/balance.ts" }))
+      .rejects.toMatchObject({ code: "SOURCE_EXCLUDED" });
     expect(existsSync(dataDir)).toBe(false);
     expect(await runtime.callTool("teach_codebase", { repo: "Mercury", question: "Explain balance.", focusPath: "src/balance.ts" })).toMatchObject({ status: "ok" });
   });
