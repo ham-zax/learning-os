@@ -49,31 +49,33 @@ it("provisions a custom non-technical subject and preserves assistance, commitme
   const results: { objectiveId: string; response: string; attemptId: number; retrieval: number; readiness: string }[] = [];
   for (const assistance of cases) {
     const rec = operations.resume({ profile, oneEpisode: true });
-    expect(rec).toMatchObject({ continuation: { kind: "recommend", item: { intent: { taskForm: "explanation", capabilityId: "explain" } } }, calibratedMatch: null, availableScaffolds: [] });
-    if (!("intentBinding" in rec) || !rec.intentBinding || rec.continuation?.kind !== "recommend") throw new Error("Expected a bound economics recommendation.");
-    const intent = rec.continuation.item.intent;
+    expect(rec.state).toMatchObject({ phase: "recommendation", intent: { taskForm: "explanation", capabilityId: "explain" }, calibratedMatch: null, availableScaffolds: [] });
+    if (rec.state.phase !== "recommendation") throw new Error("Expected a bound economics recommendation.");
+    const intent = rec.state.intent;
     const [prompt, response] = prompts[intent.conceptId]!;
     const opened = operations.open({
-      profile, intentBinding: rec.intentBinding, promptText: prompt,
+      profile, intentBinding: rec.state.intentBinding, promptText: prompt,
       criteria: [{ id: "mechanism", description: "Explains the relevant economic relationship." }],
     });
-    const { attemptId, sessionId } = opened.receipt;
-    if (opened.state.status !== "awaiting_response" || opened.state.presentation.kind !== "question") throw new Error("Expected a frozen question.");
+    const { attemptId } = opened.receipt;
+    if (opened.state.phase !== "awaiting_response" || opened.state.presentation.kind !== "question") throw new Error("Expected a frozen question.");
     const questionSeq = opened.state.presentation.seq;
     const resumed = operations.resume({ profile, oneEpisode: true });
-    expect(resumed).toMatchObject({ continuation: { kind: "resume", commitment: { attemptId, totalCriteria: 1 } } });
+    expect(resumed.state).toMatchObject({ phase: "awaiting_response", attemptId, totalCriteria: 1 });
     expect(JSON.stringify(resumed)).not.toContain("Explains the relevant economic relationship.");
-    if (assistance === "exposed") tool("study_submit", { action: "teach_first", attemptId, sessionId, learnerRequestText: "Explain the answer first (synthetic fixture).", objectiveIds: [intent.objectiveId], exposureType: "solution_walkthrough", content: response });
-    if (assistance === "hinted") tool("study_help", { kind: "hint", attemptId, level: 3, scope: { objectiveId: intent.objectiveId } });
-    const answer = { action: "commit", attemptId, questionSeq, responseText: response };
-    expect(() => tool("study_submit", { ...answer, questionSeq: 999 })).toThrow();
-    tool("study_submit", answer);
-    expect(tool("study_submit", answer)).toMatchObject({ alreadySubmitted: true });
-    const assessed = tool("study_submit", { action: "assess", attemptId, assessment: {
-      evaluatorType: "agent", assessmentBasis: "frozen_rubric",
-      objectiveResults: [{ objectiveId: intent.objectiveId, result: "correct", criteriaMet: ["mechanism"], criteriaUnmet: [], rationale: "Synthetic mechanical fixture; not learner performance." }],
-    } });
-    expect(assessed.feedbackClosed).toBe(true);
+    if (assistance === "exposed") operations.teachFirst({ profile, attemptId, requestText: "Explain the answer first (synthetic fixture).", exposureType: "solution_walkthrough", explanation: response });
+    if (assistance === "hinted") operations.recordHint({ profile, attemptId, level: 3 });
+    const answer = { profile, attemptId, expectedQuestionSeq: questionSeq, responseText: response };
+    expect(() => operations!.commitAnswer({ ...answer, expectedQuestionSeq: 999 })).toThrow();
+    const committed = operations.commitAnswer(answer);
+    expect(committed.state.phase).toBe("awaiting_assessment");
+    expect(operations.commitAnswer(answer).receipt.alreadySubmitted).toBe(true);
+    const assessed = operations.assess({
+      profile, attemptId, result: "correct", metCriterionIds: ["mechanism"],
+      rationale: "Synthetic mechanical fixture; not learner performance.",
+    });
+    expect(assessed.receipt.feedbackClosed).toBe(true);
+    expect(assessed.state.phase).toBe("completion");
     results.push({ objectiveId: intent.objectiveId, response, attemptId, retrieval: assistance === "unaided" ? 1 : 0, readiness: assistance === "exposed" ? "exposed" : "guided" });
   }
   const db = openProfileDatabase(profile, { dataDir });
@@ -91,5 +93,5 @@ it("provisions a custom non-technical subject and preserves assistance, commitme
     expect(db.pragma("foreign_key_check")).toEqual([]);
   } finally { db.close(); }
   expect(tool("study_status")).toMatchObject({ goal: { byReadiness: { unknown: 1, exposed: 1, guided: 2, independent: 0 } } });
-  expect(operations.resume({ profile, oneEpisode: true })).toMatchObject({ continuation: { kind: "recommend" } });
+  expect(operations.resume({ profile, oneEpisode: true }).state).toMatchObject({ phase: "recommendation" });
 });

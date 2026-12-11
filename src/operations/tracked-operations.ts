@@ -1,28 +1,99 @@
 /**
- * One managed-profile operation service for tracked recommendation, challenge
- * authoring, rejection and recovery. No transport, tool names or JSON-RPC.
- * The kernel owns learner evidence; the journal owns durable intent receipts.
+ * One managed-profile operation authority for the entire tracked study
+ * lifecycle: recommendation, challenge authoring, rejection, answer commitment,
+ * assessment (with idempotent retry & conflict rejection), step progression,
+ * clarification, assistance/scaffolds/exposure, repair/reconstruction,
+ * feedback completion, evidence revision, parking/abandonment, and settings.
+ *
+ * No transport, tool names, or JSON-RPC. The kernel owns learner evidence;
+ * the journal owns durable open/reject intent receipts; tracked-projection
+ * owns the single phase-safe response representation.
  */
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import { getGoal, getInteractionPreferences, getPracticalWorkPolicy, getSession, listGoals } from "../db/database.js";
-import { ChallengeDefectScope, ChallengeRejectionReason, DeliveryContext, PracticalWorkPreference, type Attempt, type ChallengeSpecInput } from "../db/types.js";
+import {
+  clearGoalStudyFocus,
+  getGoal,
+  getInteractionPreferences,
+  getPracticalWorkPolicy,
+  getSession,
+  listGoals,
+  setGoalStudyFocus,
+  setInteractionPreferences,
+  setSessionPracticalWork,
+} from "../db/database.js";
+import {
+  ChallengeDefectScope,
+  ChallengeRejectionReason,
+  DeliveryContext,
+  EvidenceEventSchema,
+  EvidenceResult,
+  EvidenceRevisionAction,
+  ObjectiveAssessmentResultSchema,
+  PracticalWorkPreference,
+  type Attempt,
+  type ChallengeSpec,
+  type ChallengeSpecInput,
+} from "../db/types.js";
 import { OperationError } from "../errors.js";
-import { getClaim, getEffectiveClaimObservations } from "../kernel/evidence.js";
-import { getAttempt, getChallengeAttemptDisposition, resumeSession } from "../kernel/foundation.js";
-import { allowsDesignInterviewProbe, getAttemptSubquestions, getSessionQuestionPresentation } from "../kernel/questions.js";
+import {
+  getClaim,
+  getClaimObservationsForEvidence,
+  getEffectiveClaimObservations,
+} from "../kernel/evidence.js";
+import { getSessionFeedback } from "../kernel/feedback.js";
+import {
+  commitAttemptResponse,
+  getAttempt,
+  getChallengeAttemptDisposition,
+  resumeSession,
+} from "../kernel/foundation.js";
+import {
+  advanceAttemptSubquestion,
+  allowsDesignInterviewProbe,
+  answerAttemptSubquestion,
+  getAttemptSubquestions,
+  getSessionQuestionPresentation,
+} from "../kernel/questions.js";
 import { findCalibratedPredictionCase } from "../knowledge/challenge-calibration.js";
 import { openProfileDatabase, resolveProfile } from "../profile/index.js";
 import { ChallengeIntentSchema, type ChallengeIntent } from "../selection/types.js";
-import type { StudyContinuation } from "../study/continuation.js";
+import {
+  deriveConfidenceFeedbackDirective,
+  type LearnerConfidence,
+} from "../teacher-pedagogy.js";
 import { createTeacherKernel, type TeacherKernel } from "../teacher.js";
-import { computeStepProgress, matchedScaffolds, openCalibratedEpisode, openStudyEpisode, safeStepProgress, structuralProgress } from "./episode.js";
+import {
+  computeStepProgress,
+  matchedScaffolds,
+  openCalibratedEpisode,
+  openStudyEpisode,
+  safeStepProgress,
+} from "./episode.js";
 import { isIntentOperationCommitted } from "./intent-recovery.js";
-import { createIntentStore, hashPayload, type IntentBinding, type JournalOperation, type OperationInput } from "./intent-store.js";
+import {
+  createIntentStore,
+  hashPayload,
+  type IntentBinding,
+  type JournalOperation,
+  type OperationInput,
+} from "./intent-store.js";
+import {
+  assessmentBasisForChallenge,
+  challengeNeedsVerification,
+  computeRelianceSummary,
+  projectAttemptState,
+  projectSessionState,
+  resolveVerificationOutput,
+  type TrackedSessionState,
+} from "./tracked-projection.js";
 
+const INTERVIEW_MODES = new Set<string>(["interview", "mock"]);
 const text = z.string().refine(value => value.trim().length > 0);
 const positive = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const nonNegative = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const scope = { profile: text.optional(), goalId: text.optional() };
+
 const resumeSchema = z.object({
   ...scope,
   now: text.optional(),
@@ -35,11 +106,13 @@ const resumeSchema = z.object({
   transferDeliveryContext: DeliveryContext.optional(),
   autoOpenCalibrated: z.boolean().optional(),
 }).strict().refine(input => !input.oneEpisode || input.availableMinutes === undefined);
+
 const criterionSchema = z.object({
   id: text.transform(value => value.trim()).pipe(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/i)),
   description: text.transform(value => value.trim()),
   claimIds: z.array(text.transform(value => value.trim())).optional(),
 }).strict();
+
 const openSchema = z.object({
   ...scope,
   intentBinding: text.transform(value => value.trim()),
@@ -48,6 +121,7 @@ const openSchema = z.object({
   criteria: z.array(criterionSchema).min(1).max(5).refine(items => new Set(items.map(item => item.id)).size === items.length),
   minutes: positive.optional(),
 }).strict();
+
 const rejectSchema = z.object({
   ...scope,
   attemptId: positive,
@@ -56,7 +130,153 @@ const rejectSchema = z.object({
   detail: text.transform(value => value.trim()),
   expectedQuestionSeq: positive.optional(),
 }).strict();
+
 const clearSchema = z.object(scope).strict();
+
+const commitAnswerSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  responseText: text,
+  expectedQuestionSeq: positive,
+  splitCompletion: z.enum(["combined_answer_complete", "learner_ended_partial"]).optional(),
+}).strict();
+
+const claimObservationInputSchema = z.object({
+  claimId: text.transform(v => v.trim()),
+  criterionId: text.transform(v => v.trim()),
+  disposition: z.enum(["observed", "cleared"]),
+  description: text.transform(v => v.trim()).optional(),
+  correctionStrategy: text.transform(v => v.trim()).optional(),
+}).strict();
+
+const objectiveGradeInputSchema = z.object({
+  objectiveId: text.transform(v => v.trim()),
+  result: EvidenceResult,
+  rationale: text.transform(v => v.trim()).optional(),
+}).strict();
+
+const assessSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  metCriterionIds: z.array(text.transform(v => v.trim())),
+  result: EvidenceResult.optional(),
+  objectiveGrades: z.array(objectiveGradeInputSchema).min(1).optional(),
+  rationale: text.transform(v => v.trim()).optional(),
+  claimObservations: z.array(claimObservationInputSchema).optional(),
+  learnerConfidence: z.enum(["low", "medium", "high"]).optional(),
+  responseText: text.optional(),
+  closeIfComplete: z.boolean().optional(),
+}).strict();
+
+const clarifySchema = z.object({
+  ...scope,
+  attemptId: positive,
+  responseText: text,
+  followUpQuestion: text.transform(v => v.trim()),
+  expectedQuestionSeq: positive,
+}).strict();
+
+const splitQuestionSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  promptText: text.transform(v => v.trim()),
+  scopeNote: text.transform(v => v.trim()),
+  expectedQuestionSeq: positive,
+  criterionIndex: nonNegative.optional(),
+}).strict();
+
+const advanceStepSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  responseText: text,
+  nextPromptText: text.transform(v => v.trim()),
+  expectedQuestionSeq: positive,
+  criterionIndex: nonNegative.optional(),
+  scopeNote: text.transform(v => v.trim()).optional(),
+  interactionKind: z.enum(["design_probe"]).optional(),
+}).strict();
+
+const teachFirstSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  requestText: text,
+  explanation: text,
+  exposureType: z.enum(["worked_example_shown", "explanation_shown", "answer_revealed", "solution_walkthrough"]).optional(),
+}).strict();
+
+const recordHintSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  level: z.number().int().min(1).max(5),
+}).strict();
+
+const showScaffoldSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  packId: text.transform(v => v.trim()),
+  stage: z.enum(["worked_example", "completion"]),
+}).strict();
+
+const recordRepairSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  explanation: text,
+  reconstructionQuestion: text.optional(),
+}).strict();
+
+const recordReconstructionSchema = z.object({
+  ...scope,
+  attemptId: positive,
+  outcome: z.enum(["completed", "opted_out"]),
+  responseText: text.optional(),
+}).strict();
+
+const closeFeedbackSchema = z.object({
+  ...scope,
+  sessionId: positive.optional(),
+  attemptId: positive.optional(),
+  activeTimeSeconds: nonNegative.optional(),
+}).strict().refine(input => input.sessionId !== undefined || input.attemptId !== undefined);
+
+const reviseEvidenceSchema = z.object({
+  profile: text.optional(),
+  evidenceEventId: text.transform(v => v.trim()),
+  revisionAction: EvidenceRevisionAction,
+  reason: text.transform(v => v.trim()),
+  correctedObjectiveResult: ObjectiveAssessmentResultSchema.optional(),
+}).strict();
+
+const parkSchema = z.object({
+  ...scope,
+  sessionId: positive.optional(),
+  note: text.optional(),
+  nextMove: text.optional(),
+}).strict();
+
+const unparkSchema = z.object({
+  ...scope,
+  note: text.optional(),
+  nextMove: text.optional(),
+}).strict();
+
+const abandonSchema = z.object({
+  ...scope,
+  sessionId: positive.optional(),
+}).strict();
+
+const updateSettingsSchema = z.object({
+  ...scope,
+  scope: z.enum(["profile", "session"]).optional(),
+  sessionId: positive.optional(),
+  clearSessionPracticalWork: z.boolean().optional(),
+  questionChunking: z.enum(["default", "atomic"]).optional(),
+  practicalWork: PracticalWorkPreference.optional(),
+  inputMode: z.enum(["default", "speech_to_text"]).optional(),
+  focusObjectiveIds: z.array(text.transform(v => v.trim())).min(1).optional(),
+  focusLabel: text.transform(v => v.trim()).optional(),
+  clearFocus: z.boolean().optional(),
+}).strict();
+
 const workSchema = z.object({ preference: PracticalWorkPreference, source: z.enum(["session", "profile", "default", "request"]) });
 const effectiveSchema = z.object({
   practicalWork: workSchema.optional(),
@@ -73,8 +293,8 @@ const anchorSchema = z.object({
   maxRevisionSeq: z.number().int().nonnegative().optional(),
 }).passthrough();
 
-function fail(code: string, details?: Record<string, unknown>): never {
-  throw new OperationError(code, code, false, details);
+function fail(code: string, message?: string, details?: Record<string, unknown>): never {
+  throw new OperationError(code, message ?? code, false, details);
 }
 
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
@@ -111,9 +331,6 @@ function maxSequence(db: Database.Database, table: "evidence_events" | "evidence
   return (db.prepare(`SELECT COALESCE(MAX(seq), 0) AS seq FROM ${table}`).get() as { seq: number }).seq;
 }
 
-/** A change to the authoritative goal/session/evidence snapshot invalidates an
- * unconsumed authorization. Keep its digest order stable across recovery.
- */
 function bindingAnchor(db: Database.Database, kernel: TeacherKernel, goalId: string, rejectedAttemptId: number | null = null, rejectedSessionId: number | null = null) {
   const focus = focusRows(db, goalId);
   const sessions = db.prepare("SELECT * FROM sessions WHERE goal_id = ? ORDER BY id").all(goalId) as { id: number }[];
@@ -132,46 +349,75 @@ function bindingAnchor(db: Database.Database, kernel: TeacherKernel, goalId: str
 
 function assertContinuationAllowsOpen(kernel: TeacherKernel, goalId: string, resumeParked?: boolean) {
   const continuation = kernel.getStudyContinuation({ goalId, resumeParked: resumeParked === true });
-  if (continuation.kind === "resume") fail("CONTINUATION_BLOCKED", {
+  if (continuation.kind === "resume") fail("CONTINUATION_BLOCKED", "Continuation is blocked by an active session.", {
     reason: continuation.reason, sessionId: continuation.commitment.sessionId,
   });
 }
 
-/** The tracked response path must not disclose a rubric before commitment.
- * Internal kernel readers remain available to operation executors.
- */
-function visibleContinuation(continuation: StudyContinuation) {
-  if (continuation.kind !== "resume" || continuation.commitment.alreadySubmitted) return continuation;
-  const { criteria, ...commitment } = continuation.commitment;
-  return { ...continuation, commitment: { ...commitment, totalCriteria: criteria.length } };
+function assertCoachingAllowed(mode: string, code = "COACHING_DEFERRED") {
+  if (INTERVIEW_MODES.has(mode)) {
+    fail(code, "Coaching is deferred during interview and mock sessions.", {
+      deliveryContext: mode,
+      recovery: "Offer neutral restatement of the frozen prompt now. Offer a switch to practice mode if the learner wants guided help.",
+    });
+  }
 }
 
-type OpenOperation = Extract<OperationInput, { kind: "open" }>;
-type RejectOperation = Extract<OperationInput, { kind: "reject" }>;
-function openLiveState(db: Database.Database, kernel: TeacherKernel, receipt: OpenOperation["receipt"], intent: ChallengeIntent) {
-  const session = getSession(db, receipt.sessionId);
-  const attempt = getAttempt(db, receipt.attemptId);
-  if (session && attempt && attempt.submitted_at === null && session.phase === "awaiting_response") {
-    const resumed = resumeSession(db, session.id);
-    if (resumed.activeAttempt?.id === attempt.id) {
-      const step = computeStepProgress(db, attempt);
-      const state = resumed.activeAttemptState;
-      const exposureCount = state?.exposureEvents.length ?? 0;
-      const hintCount = state?.hintObservations.length ?? 0;
-      return {
-        status: "awaiting_response" as const, designInterviewProbes: allowsDesignInterviewProbe(db, attempt.id),
-        sessionPhase: session.phase, deliveryContext: session.mode, presentation: kernel.getSessionQuestionPresentation(session.id),
-        availableScaffolds: matchedScaffolds(kernel, intent), pedagogy: kernel.getPedagogyRecommendation(intent),
-        stepProgress: safeStepProgress(step), structuralStepProgress: structuralProgress(step),
-        hasAssistance: exposureCount > 0 || hintCount > 0, exposureCount, hintCount,
-        answeredSubquestions: getAttemptSubquestions(db, attempt.id)
-          .filter(q => q.purpose === "response" && q.response_text !== null)
-          .map(q => ({ seq: q.seq, promptText: q.prompt_text, responseText: q.response_text, scopeNote: q.scope_note ?? null })),
-        practicalWork: getPracticalWorkPolicy(db, session.id),
-      };
-    }
+function resolveSingleGoalId(db: Database.Database, explicitGoalId?: string): string {
+  if (explicitGoalId) {
+    if (!getGoal(db, explicitGoalId)) fail("INVALID_ARGUMENT", "Goal not found.");
+    return explicitGoalId;
   }
-  return { status: "advanced" as const, sessionPhase: session?.phase ?? "unknown", submitted: attempt ? attempt.submitted_at !== null : null, activeAttemptId: session?.active_attempt_id ?? null };
+  const goals = listGoals(db);
+  if (goals.length !== 1) fail("INVALID_ARGUMENT", "Specify goalId when profile does not have a single goal.");
+  return goals[0]!.id;
+}
+
+function resolveActiveAttemptContext(
+  db: Database.Database,
+  kernel: TeacherKernel,
+  attemptId: number,
+  goalId?: string,
+) {
+  const attempt = getAttempt(db, attemptId);
+  if (!attempt || attempt.session_id === null) {
+    fail("ATTEMPT_MISMATCH", "The requested attempt is not active.");
+  }
+  const session = getSession(db, attempt.session_id);
+  if (!session || (goalId !== undefined && session.goal_id !== goalId)) {
+    fail("ATTEMPT_MISMATCH", "The requested attempt does not match the goal or session.");
+  }
+  if (session.phase === "complete") {
+    fail("INVALID_PHASE", "This session is no longer active.");
+  }
+  const resumed = resumeSession(db, session.id);
+  if (resumed.activeAttempt?.id !== attemptId) {
+    fail("ATTEMPT_MISMATCH", "The requested attempt is not the active attempt in its session.");
+  }
+  if (attempt.challenge_id === null || attempt.challenge_version === null) {
+    fail("INVALID_PHASE", "Active attempt has no frozen challenge.");
+  }
+  const challenge = kernel.getChallenge(attempt.challenge_id, attempt.challenge_version);
+  if (!challenge) {
+    fail("INVALID_PHASE", "Frozen challenge not found for active attempt.");
+  }
+  const feedback = getSessionFeedback(db, session.id);
+  const presentation = getSessionQuestionPresentation(db, session.id);
+  return { attempt, session, resumed, challenge, feedback, presentation };
+}
+
+function committedResponseForAttempt(
+  db: Database.Database,
+  attempt: Attempt,
+  feedback: ReturnType<typeof getSessionFeedback>,
+  presentation: ReturnType<typeof getSessionQuestionPresentation>,
+): string | null {
+  if (attempt.submitted_at !== null) return attempt.response_text;
+  if (feedback.nextAction === "collect_response" && presentation.kind === "answered" && presentation.purpose === "response") {
+    const answered = getAttemptSubquestions(db, attempt.id).find(q => q.seq === presentation.seq);
+    return answered?.response_text ?? null;
+  }
+  return null;
 }
 
 function rejectionRecovery(db: Database.Database, attempt: Attempt) {
@@ -190,6 +436,102 @@ function rejectionRecovery(db: Database.Database, attempt: Attempt) {
   return { action: "revise_evidence", message: "The saved evidence is invalidated. Revise it or request an explicit repair handoff." };
 }
 
+function canonicalizeAssessmentObjectives(
+  objectives: Array<{
+    objectiveId: string;
+    result: string;
+    rationale: string;
+    criteriaMet: string[];
+    criteriaUnmet: string[];
+    claimObservations?: Array<{ claimId: string; criterionId: string; disposition: string }>;
+  }>,
+) {
+  return [...objectives]
+    .sort((a, b) => a.objectiveId.localeCompare(b.objectiveId))
+    .map(item => ({
+      objectiveId: item.objectiveId,
+      result: item.result,
+      rationale: item.rationale.trim(),
+      criteriaMet: [...item.criteriaMet].sort(),
+      criteriaUnmet: [...item.criteriaUnmet].sort(),
+      claimObservations: [...(item.claimObservations ?? [])]
+        .map(obs => ({ claimId: obs.claimId, criterionId: obs.criterionId, disposition: obs.disposition }))
+        .sort((a, b) =>
+          a.claimId.localeCompare(b.claimId) ||
+          a.criterionId.localeCompare(b.criterionId) ||
+          a.disposition.localeCompare(b.disposition)),
+    }));
+}
+
+function normalizeAssessmentRequest(
+  input: z.infer<typeof assessSchema>,
+  challenge: ChallengeSpec,
+) {
+  const criteria = challenge.rubric.criteria;
+  const objectiveIds = challenge.targets.map(t => t.objectiveId);
+  let rawGrades = input.objectiveGrades;
+  if (rawGrades === undefined && objectiveIds.length === 1) {
+    if (input.result === undefined) {
+      fail("INVALID_ARGUMENT", "Provide result or objectiveGrades.");
+    }
+    rawGrades = [{ objectiveId: objectiveIds[0]!, result: input.result, rationale: input.rationale }];
+  } else if (input.result !== undefined || !rawGrades || rawGrades.length !== objectiveIds.length) {
+    fail("INVALID_ARGUMENT", "Provide objectiveGrades for every objective and omit result.");
+  }
+
+  const byObjective = new Map<string, { objectiveId: string; result: z.infer<typeof EvidenceResult>; rationale: string }>();
+  for (const entry of rawGrades) {
+    const rationale = (entry.rationale ?? input.rationale)?.trim();
+    if (!rationale || !objectiveIds.includes(entry.objectiveId) || byObjective.has(entry.objectiveId)) {
+      fail("INVALID_ARGUMENT", "Provide one valid result and rationale for each frozen objective.");
+    }
+    byObjective.set(entry.objectiveId, {
+      objectiveId: entry.objectiveId,
+      result: entry.result,
+      rationale,
+    });
+  }
+  const grades = objectiveIds.map(id => byObjective.get(id)!);
+
+  const validCriterionIds = new Set(criteria.map(c => c.id));
+  const metSet = new Set<string>();
+  for (const id of input.metCriterionIds) {
+    if (!validCriterionIds.has(id)) {
+      fail("INVALID_ARGUMENT", "metCriterionIds contains an unknown criterion.");
+    }
+    metSet.add(id);
+  }
+
+  const observations = (input.claimObservations ?? []).map(obs => {
+    if (!validCriterionIds.has(obs.criterionId)) {
+      fail("INVALID_ARGUMENT", "claimObservations[].criterionId is not in the frozen rubric criteria.");
+    }
+    return obs;
+  });
+
+  const objectiveResults = grades.map(grade => {
+    const scoped = criteria.filter(c => c.objectiveId === grade.objectiveId);
+    const criteriaMet = scoped.filter(c => metSet.has(c.id)).map(c => c.id);
+    const claims = observations.filter(obs => scoped.some(c => c.id === obs.criterionId));
+    if (grade.result === "ungradable" && (criteriaMet.length > 0 || claims.length > 0)) {
+      fail("INVALID_ARGUMENT", "Omit met criteria and claim observations for ungradable objectives.");
+    }
+    return {
+      ...grade,
+      criteriaMet,
+      criteriaUnmet: grade.result === "ungradable"
+        ? []
+        : scoped.filter(c => !metSet.has(c.id)).map(c => c.id),
+      ...(claims.length > 0 ? { claimObservations: claims } : {}),
+    };
+  });
+
+  return { grades, objectiveResults };
+}
+
+type OpenOperation = Extract<OperationInput, { kind: "open" }>;
+type RejectOperation = Extract<OperationInput, { kind: "reject" }>;
+
 export interface TrackedOperationsOptions {
   dataDir: string;
   knowledgeRoot: string;
@@ -200,10 +542,21 @@ export interface TrackedOperationsOptions {
   onOperationBoundary?: (kind: "open" | "reject", stage: "journal_prepared" | "core_committed" | "journal_completed") => void;
 }
 
-export function createTrackedOperations({ dataDir, knowledgeRoot, coreRevision, bindingStorePath, intentStore, onOperationBoundary = () => {} }: TrackedOperationsOptions) {
+export function createTrackedOperations({
+  dataDir,
+  knowledgeRoot,
+  coreRevision,
+  bindingStorePath,
+  intentStore,
+  onOperationBoundary = () => {},
+}: TrackedOperationsOptions) {
   const store = intentStore ?? createIntentStore({ path: bindingStorePath, coreRevision });
 
-  function profileOperation<T>(profile: string | undefined, write: boolean, action: (db: Database.Database, selected: string, kernel: TeacherKernel) => T): T {
+  function profileOperation<T>(
+    profile: string | undefined,
+    write: boolean,
+    action: (db: Database.Database, selected: string, kernel: TeacherKernel) => T,
+  ): T {
     let db: Database.Database;
     let selected: string;
     try {
@@ -233,7 +586,10 @@ export function createTrackedOperations({ dataDir, knowledgeRoot, coreRevision, 
     return operation.receipt;
   }
 
-  function recoverPending(profile?: string, observe?: (operation: JournalOperation, error: unknown | null, elapsedMs: number) => void) {
+  function recoverPending(
+    profile?: string,
+    observe?: (operation: JournalOperation, error: unknown | null, elapsedMs: number) => void,
+  ) {
     for (const operation of store.pendingOperations()) {
       if (profile !== undefined && operation.profile !== profile) continue;
       const started = Date.now();
@@ -264,14 +620,25 @@ export function createTrackedOperations({ dataDir, knowledgeRoot, coreRevision, 
     return profileOperation(receipt.profile, false, (db, _profile, kernel) => {
       const challenge = kernel.getChallenge(receipt.challengeId, receipt.challengeVersion);
       if (!challenge) fail("VALIDATION_FAILED");
-      // The immutable receipt contains identity, not cached teaching state.
-      // Derive the present view from the durable attempt on every response.
+      const state = projectSessionState(db, kernel, {
+        profile: receipt.profile,
+        sessionId: receipt.sessionId,
+        knowledgeRoot,
+        expectedAttemptId: receipt.attemptId,
+      });
       return {
         receipt: {
-          operationId: operation.operationId, profile: receipt.profile, goalId: intent.goalId, sessionId: receipt.sessionId, attemptId: receipt.attemptId,
-          challengeId: receipt.challengeId, challengeVersion: receipt.challengeVersion, publicPrompt: challenge.publicPrompt,
+          operationId: operation.operationId,
+          profile: receipt.profile,
+          goalId: intent.goalId,
+          sessionId: receipt.sessionId,
+          attemptId: receipt.attemptId,
+          challengeId: receipt.challengeId,
+          challengeVersion: receipt.challengeVersion,
+          publicPrompt: challenge.publicPrompt,
         },
-        state: openLiveState(db, kernel, receipt, intent), replayed,
+        state,
+        replayed,
       };
     });
   }
@@ -292,7 +659,7 @@ export function createTrackedOperations({ dataDir, knowledgeRoot, coreRevision, 
       if (!existing || existing.kind !== "open" || existing.payloadHash !== payloadHash) fail("BINDING_CONFLICT");
       return openResult(existing, intent, true);
     }
-    if (store.isExpired(binding)) fail("STALE_INTENT", { reason: "expired" });
+    if (store.isExpired(binding)) fail("STALE_INTENT", "Intent binding expired.", { reason: "expired" });
 
     const challengeId = `authored:${intent.conceptId}:${operationId.slice(0, 24)}`;
     const preference = effective.practicalWork?.preference ?? "ask_first";
@@ -313,7 +680,7 @@ export function createTrackedOperations({ dataDir, knowledgeRoot, coreRevision, 
       if ((anchor.rejectedAttemptId !== null && !getChallengeAttemptDisposition(db, anchor.rejectedAttemptId)) ||
           anchor.state !== bindingAnchor(db, kernel, intent.goalId, anchor.rejectedAttemptId).state) fail("STALE_INTENT");
       if (input.minutes !== undefined && input.minutes !== effective.minutes) fail("INTENT_MISMATCH");
-      if (preference === "conversation_only" && (challengeSpec.taskForm === "implementation" || challengeSpec.verification.required)) fail("PRACTICAL_WORK_DEFERRED", {
+      if (preference === "conversation_only" && (challengeSpec.taskForm === "implementation" || challengeSpec.verification.required)) fail("PRACTICAL_WORK_DEFERRED", "Practical work is deferred for this session.", {
         preference, recovery: "Ask the learner to change the practical-work choice, or author a discussion-only challenge. Zero writes occurred.",
       });
       const { challenge, session, attempt } = openStudyEpisode(db, kernel, {
@@ -346,11 +713,11 @@ export function createTrackedOperations({ dataDir, knowledgeRoot, coreRevision, 
       if (!attempt || !session || session.active_attempt_id !== attemptId || (goalId !== undefined && goalId !== session.goal_id)) fail("ATTEMPT_MISMATCH");
       if (attempt.submitted_at === null && expectedQuestionSeq !== undefined) {
         const presentation = getSessionQuestionPresentation(db, session.id);
-        if (presentation.kind !== "question" || presentation.seq !== expectedQuestionSeq) fail("STALE_ATTEMPT", { currentQuestionSeq: "seq" in presentation ? presentation.seq : null });
+        if (presentation.kind !== "question" || presentation.seq !== expectedQuestionSeq) fail("STALE_ATTEMPT", "Question sequence is stale.", { currentQuestionSeq: "seq" in presentation ? presentation.seq : null });
       }
       const contract = attempt.challenge_id === null || attempt.challenge_version === null ? null : kernel.getChallengeAuthoringContract(attempt.challenge_id, attempt.challenge_version);
-      if (!contract) fail("MISSING_AUTHORING_CONTRACT", { attemptId, submitted: attempt.submitted_at !== null, recovery: rejectionRecovery(db, attempt) });
-      if (attempt.submitted_at !== null && reason === "fails_selected_weakness") fail("REJECTION_REFUSED", { reason, recovery: "Finish the submitted assessment and leave the weakness unresolved." });
+      if (!contract) fail("MISSING_AUTHORING_CONTRACT", "Missing authoring contract.", { attemptId, submitted: attempt.submitted_at !== null, recovery: rejectionRecovery(db, attempt) });
+      if (attempt.submitted_at !== null && reason === "fails_selected_weakness") fail("REJECTION_REFUSED", "Cannot reject submitted attempt for fails_selected_weakness.", { reason, recovery: "Finish the submitted assessment and leave the weakness unresolved." });
 
       const practicalWork = kernel.getPracticalWorkPolicy(session.id);
       const result = kernel.rejectActiveChallengeAttempt(session.id, {
@@ -383,13 +750,10 @@ export function createTrackedOperations({ dataDir, knowledgeRoot, coreRevision, 
 
   function clearReplacement(raw: unknown) {
     const input = parse(clearSchema, raw);
-    const target = profileOperation(input.profile, false, (db, profile) => {
-      const goals = listGoals(db);
-      const goalId = input.goalId ?? (goals.length === 1 ? goals[0]!.id : undefined);
-      if (!goalId || !getGoal(db, goalId)) fail("INVALID_ARGUMENT");
-      return { profile, goalId };
-    });
-    // Resolve a previously interrupted reject before cancelling its obligation.
+    const target = profileOperation(input.profile, false, (db, profile) => ({
+      profile,
+      goalId: resolveSingleGoalId(db, input.goalId),
+    }));
     recoverPending(target.profile);
     return { ...target, ...store.clearReplacement(target.profile, target.goalId) };
   }
@@ -426,50 +790,1134 @@ export function createTrackedOperations({ dataDir, knowledgeRoot, coreRevision, 
     return { status: "valid" as const, anchor: bindingAnchor(db, kernel, goalId, rejectedAttemptId, rejectedSessionId), effective: { ...binding.effective, practicalWork } };
   }
 
-  function resume(raw: unknown = {}) {
+  function resume(raw: unknown = {}): { profile: string; state: TrackedSessionState } {
     const input = parse(resumeSchema, raw);
     const { profile: profileId, autoOpenCalibrated, resumeParked, ...continuationArgs } = input;
     recoverPending(profileId);
     return profileOperation(profileId, true, (db, profile, kernel) => {
       const continuation = kernel.getStudyContinuation({ ...continuationArgs, resumeParked: resumeParked === true });
-      if (continuation.kind === "resume") return { profile, continuation: visibleContinuation(continuation) };
+      if (continuation.kind === "resume") {
+        const state = projectSessionState(db, kernel, {
+          profile,
+          sessionId: continuation.commitment.sessionId,
+          knowledgeRoot,
+          autoCloseCompleteFeedback: true,
+        });
+        return { profile, state };
+      }
       const goalId = continuation.kind === "needs_budget" ? continuation.goalId : continuation.mission.goalId;
       const replacement = store.pendingReplacement(profile, goalId, binding => replacementVerdict(db, kernel, binding, goalId, input.practicalWork));
       if (replacement?.binding) {
         const { intent, effective } = bindingState(replacement.binding);
-        return { profile, continuation, replacementObligation: {
-          intent, activeClaims: activeClaims(db, intent), intentBinding: replacement.binding.bindingId,
-          practicalWork: effective.practicalWork, availableScaffolds: matchedScaffolds(kernel, intent), pedagogy: kernel.getPedagogyRecommendation(intent),
-        } };
+        const state: TrackedSessionState = {
+          phase: "recommendation",
+          source: "replacement",
+          profile,
+          goalId,
+          sessionId: null,
+          attemptId: null,
+          intent,
+          intentBinding: replacement.binding.bindingId,
+          activeClaims: activeClaims(db, intent),
+          practicalWork: effective.practicalWork ?? continuation.practicalWork,
+          availableScaffolds: matchedScaffolds(kernel, intent),
+          pedagogy: kernel.getPedagogyRecommendation(intent),
+          bookmark: continuation.bookmark ?? null,
+        };
+        return { profile, state };
       }
-      const stale = replacement?.status === "stale" ? { staleReplacementCleared: true } : {};
+      const staleReplacementCleared = replacement?.status === "stale" ? true : undefined;
       if (resumeParked === undefined && continuation.kind !== "needs_budget") {
         const parked = kernel.getStudyContinuation(continuationArgs);
-        if (parked.kind === "resume") return { profile, continuation: visibleContinuation(parked), ...stale };
+        if (parked.kind === "resume") {
+          const state = projectSessionState(db, kernel, {
+            profile,
+            sessionId: parked.commitment.sessionId,
+            knowledgeRoot,
+            autoCloseCompleteFeedback: true,
+          });
+          return { profile, state };
+        }
       }
-      if (continuation.kind !== "recommend") return { profile, continuation, ...stale };
+      if (continuation.kind === "needs_budget") {
+        return {
+          profile,
+          state: {
+            phase: "needs_budget",
+            profile,
+            goalId,
+            sessionId: null,
+            attemptId: null,
+            suggestedMinutes: continuation.suggestedMinutes ?? null,
+            bookmark: continuation.bookmark ?? null,
+            practicalWork: continuation.practicalWork,
+            ...(staleReplacementCleared ? { staleReplacementCleared } : {}),
+          },
+        };
+      }
+      if (continuation.kind === "no_action") {
+        return {
+          profile,
+          state: {
+            phase: "no_action",
+            profile,
+            goalId,
+            sessionId: null,
+            attemptId: null,
+            mission: continuation.mission ?? null,
+            bookmark: continuation.bookmark ?? null,
+            practicalWork: continuation.practicalWork,
+            ...(staleReplacementCleared ? { staleReplacementCleared } : {}),
+          },
+        };
+      }
+
       const intent = continuation.item.intent;
       const calibratedMatch = findCalibratedPredictionCase(knowledgeRoot, intent, kernel.getChallenge);
       const availableScaffolds = matchedScaffolds(kernel, intent);
       const practicalWork = continuation.practicalWork;
       if (autoOpenCalibrated && calibratedMatch) {
-        if (practicalWork.preference === "conversation_only") fail("PRACTICAL_WORK_DEFERRED", { practicalWork });
-        const opened = openCalibratedEpisode(db, kernel, { knowledgeRoot, intent, match: calibratedMatch, practicalWork: practicalWork.preference, minutes: continuation.item.minutes });
-        // The operation response does not need the frozen private rubric or calibration.
-        return { profile, kind: "opened" as const, calibratedMatch, availableScaffolds, intent,
-          session: opened.session, attempt: { id: opened.attempt.id }, publicPrompt: opened.challenge.publicPrompt,
-          totalCriteria: opened.challenge.rubric.criteria.length, presentation: opened.presentation,
-          practicalWork: getPracticalWorkPolicy(db, opened.session.id), pedagogy: continuation.pedagogy, ...stale };
+        if (practicalWork.preference === "conversation_only") {
+          fail("PRACTICAL_WORK_DEFERRED", "Practical work is deferred for this profile/session.", { practicalWork });
+        }
+        const opened = openCalibratedEpisode(db, kernel, {
+          knowledgeRoot,
+          intent,
+          match: calibratedMatch,
+          practicalWork: practicalWork.preference,
+          minutes: continuation.item.minutes,
+        });
+        const state = projectSessionState(db, kernel, {
+          profile,
+          sessionId: opened.session.id,
+          knowledgeRoot,
+          expectedAttemptId: opened.attempt.id,
+        });
+        return { profile, state };
       }
       const binding = store.issue({
-        source: "recommendation", profile, goalId, intent,
-        effective: { practicalWork, deliveryContext: intent.deliveryContext, transferDeliveryContext: input.transferDeliveryContext,
-          resumeParked: resumeParked === true, minutes: input.availableMinutes ?? continuation.item.minutes, oneEpisode: input.oneEpisode === true },
+        source: "recommendation",
+        profile,
+        goalId,
+        intent,
+        effective: {
+          practicalWork,
+          deliveryContext: intent.deliveryContext,
+          transferDeliveryContext: input.transferDeliveryContext,
+          resumeParked: resumeParked === true,
+          minutes: input.availableMinutes ?? continuation.item.minutes,
+          oneEpisode: input.oneEpisode === true,
+        },
         anchor: bindingAnchor(db, kernel, goalId),
       });
-      return { profile, continuation, calibratedMatch, availableScaffolds, intentBinding: binding.bindingId, activeClaims: activeClaims(db, intent), ...stale };
+      const state: TrackedSessionState = {
+        phase: "recommendation",
+        source: "recommendation",
+        profile,
+        goalId,
+        sessionId: null,
+        attemptId: null,
+        intent,
+        intentBinding: binding.bindingId,
+        activeClaims: activeClaims(db, intent),
+        availableScaffolds,
+        pedagogy: continuation.pedagogy ?? null,
+        reason: continuation.item.reason ?? null,
+        practicalWork,
+        bookmark: continuation.bookmark ?? null,
+        calibratedMatch: calibratedMatch ?? null,
+        ...(staleReplacementCleared ? { staleReplacementCleared } : {}),
+      };
+      return { profile, state };
     });
   }
 
-  return { open, reject, resume, clearReplacement, recoverPending, close: () => store.close() };
+  function commitAnswer(raw: unknown) {
+    const input = parse(commitAnswerSchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      if (!["collect_response", "run_verification", "assess_response"].includes(ctx.feedback.nextAction)) {
+        fail("INVALID_PHASE", "This attempt is no longer accepting an answer.");
+      }
+      if (ctx.attempt.submitted_at === null && (ctx.presentation.kind !== "question" || ctx.presentation.purpose !== "response")) {
+        fail("NO_PENDING_QUESTION", "Learning OS has no saved response question for this attempt.");
+      }
+      let committed: ReturnType<typeof commitAttemptResponse>;
+      try {
+        committed = commitAttemptResponse(db, input.attemptId, {
+          responseText: input.responseText,
+          questionSeq: input.expectedQuestionSeq,
+          splitCompletion: input.splitCompletion,
+        });
+      } catch (error) {
+        if (error instanceof OperationError) {
+          if (error.code === "INCOMPLETE_SPLIT_STEPS") {
+            fail("INCOMPLETE_SPLIT_STEPS", error.message, safeStepProgress(computeStepProgress(db, getAttempt(db, input.attemptId))));
+          }
+          if (error.code === "STALE_QUESTION_SEQ") {
+            const q = getSessionQuestionPresentation(db, ctx.session.id);
+            fail("STALE_QUESTION_SEQ", error.message, q.kind === "question" ? { currentQuestionSeq: q.seq } : undefined);
+          }
+          if (error.code === "COMMIT_CONFLICT") {
+            fail("RESPONSE_MISMATCH", "The supplied response differs from the saved answer.");
+          }
+          throw error;
+        }
+        throw error;
+      }
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          responseText: committed.attempt.response_text,
+          alreadySubmitted: committed.alreadySubmitted,
+        },
+        state,
+      };
+    });
+  }
+
+  function assess(raw: unknown) {
+    const input = parse(assessSchema, raw);
+    const closeIfComplete = input.closeIfComplete ?? true;
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const attempt = getAttempt(db, input.attemptId);
+      if (!attempt || attempt.session_id === null) {
+        fail("ATTEMPT_MISMATCH", "The requested attempt was not found.");
+      }
+      const session = getSession(db, attempt.session_id);
+      if (!session || (input.goalId !== undefined && session.goal_id !== input.goalId)) {
+        fail("ATTEMPT_MISMATCH", "The requested attempt does not match the goal or session.");
+      }
+      if (attempt.challenge_id === null || attempt.challenge_version === null) {
+        fail("INVALID_PHASE", "Attempt has no frozen challenge.");
+      }
+      const challenge = kernel.getChallenge(attempt.challenge_id, attempt.challenge_version);
+      if (!challenge) {
+        fail("INVALID_PHASE", "Frozen challenge not found for attempt.");
+      }
+
+      const existingRows = db.prepare(`
+        SELECT * FROM evidence_events WHERE attempt_id = ? ORDER BY seq ASC
+      `).all(attempt.id).map(row => EvidenceEventSchema.parse(row));
+
+      // Idempotent retry & conflict rejection using durable committed evidence_events.
+      if (existingRows.length > 0) {
+        const hasRevisionOrSupersession = existingRows.some(row => row.supersedes_event_id !== null) ||
+          (db.prepare(`
+            SELECT COUNT(*) AS n
+            FROM evidence_revisions r
+            JOIN evidence_events e ON e.id = r.evidence_event_id
+            WHERE e.attempt_id = ?
+          `).get(attempt.id) as { n: number }).n > 0;
+        if (hasRevisionOrSupersession) {
+          fail("EVIDENCE_REVISION_REQUIRED", "This attempt already has revised evidence history. Use evidence revision instead of retrying assessment.");
+        }
+        if (input.responseText !== undefined && input.responseText !== attempt.response_text) {
+          fail("RESPONSE_MISMATCH", "The supplied response differs from the saved answer.");
+        }
+        const { grades, objectiveResults } = normalizeAssessmentRequest(input, challenge);
+        const committedCanonical = canonicalizeAssessmentObjectives(existingRows.map(event => ({
+          objectiveId: event.objective_id,
+          result: event.result,
+          rationale: event.rationale,
+          criteriaMet: event.criteria_json.met,
+          criteriaUnmet: event.criteria_json.unmet,
+          claimObservations: getClaimObservationsForEvidence(db, event.id),
+        })));
+        const incomingCanonical = canonicalizeAssessmentObjectives(objectiveResults);
+        if (hashPayload(committedCanonical) !== hashPayload(incomingCanonical)) {
+          fail("ASSESSMENT_CONFLICT", "Attempt was already assessed with different results. Use evidence revision to change a recorded assessment.");
+        }
+        const state = projectSessionState(db, kernel, {
+          profile,
+          sessionId: session.id,
+          knowledgeRoot,
+          expectedAttemptId: attempt.id,
+        });
+        const primaryObjectiveId = objectiveResults[0]?.objectiveId;
+        const primaryResult = objectiveResults[0]?.result ?? null;
+        const confidenceGuidance = deriveConfidenceFeedbackDirective(
+          input.learnerConfidence as LearnerConfidence | undefined,
+          primaryResult,
+        );
+        const ungradable = grades.some(g => g.result === "ungradable");
+        const replayFeedback = ungradable
+          ? {
+              attemptId: attempt.id,
+              nextAction: "review_ungradable" as const,
+              reason: "Some work could not be assessed. Explain the assessment limitation; do not infer a misconception from it.",
+              objectives: existingRows.map(event => {
+                const claimObservations = getClaimObservationsForEvidence(db, event.id);
+                return {
+                  objectiveId: event.objective_id,
+                  evidenceEventId: event.id,
+                  result: event.result,
+                  criteria: challenge.rubric.criteria
+                    .filter(criterion => criterion.objectiveId === event.objective_id)
+                    .map(criterion => ({
+                      ...criterion,
+                      status: event.criteria_json.met.includes(criterion.id)
+                        ? ("met" as const)
+                        : event.criteria_json.unmet.includes(criterion.id)
+                          ? ("unmet" as const)
+                          : ("unassessed" as const),
+                    })),
+                  rationale: event.rationale,
+                  claimObservations,
+                  observedErrors: claimObservations.filter(obs => obs.disposition === "observed").map(obs => obs.claimId),
+                  retrievalValid: event.retrieval_valid,
+                  hintLevel: event.hint_level,
+                  novelty: event.novelty,
+                };
+              }),
+            }
+          : undefined;
+        return {
+          receipt: {
+            profile,
+            goalId: session.goal_id,
+            sessionId: session.id,
+            attemptId: attempt.id,
+            ...(grades.length === 1 ? { result: grades[0]!.result } : {}),
+            objectiveGrades: grades,
+            evidenceEventIds: existingRows.map(e => e.id),
+            relianceSummary: computeRelianceSummary(db, primaryObjectiveId),
+            confidenceGuidance,
+            feedbackClosed: state.phase === "completion" || state.phase === "pending_attempt",
+            ...(ungradable ? { assessmentStatus: "ungradable" as const, feedback: replayFeedback } : {}),
+            replayed: true,
+          },
+          state,
+        };
+      }
+
+      // Fresh assessment path: enforce active session and committed answer BEFORE validating rubric criteria.
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      if (!["collect_response", "run_verification", "assess_response"].includes(ctx.feedback.nextAction)) {
+        fail("INVALID_PHASE", "This attempt is no longer awaiting assessment.");
+      }
+      const committedText = committedResponseForAttempt(db, ctx.attempt, ctx.feedback, ctx.presentation);
+      if (committedText === null && ctx.attempt.submitted_at === null) {
+        fail("COMMIT_REQUIRED", "Commit the learner's answer before assessing it.");
+      }
+      if (input.responseText !== undefined && input.responseText !== committedText) {
+        fail("RESPONSE_MISMATCH", "The supplied response differs from the saved answer.");
+      }
+      const { grades, objectiveResults } = normalizeAssessmentRequest(input, challenge);
+
+      const gradable = grades.some(g => g.result !== "ungradable");
+      const verificationOutput = gradable ? resolveVerificationOutput(knowledgeRoot, challenge, ctx.attempt) : null;
+      if (gradable && challengeNeedsVerification(challenge) && !verificationOutput) {
+        fail("VERIFICATION_REQUIRED", "Complete verification before recording a gradable assessment.");
+      }
+
+      if (ctx.attempt.submitted_at === null) {
+        kernel.submitAttempt(attempt.id, { responseText: committedText ?? undefined });
+      }
+      const assessed = kernel.recordAssessment(attempt.id, {
+        evaluatorType: "agent",
+        assessmentBasis: assessmentBasisForChallenge(challenge),
+        ...(verificationOutput ? { verificationOutput } : {}),
+        objectiveResults,
+      });
+
+      const postFeedback = getSessionFeedback(db, session.id);
+      let feedbackClosed = false;
+      if (closeIfComplete && (postFeedback.nextAction === "complete_feedback" || postFeedback.nextAction === "review_ungradable")) {
+        kernel.completeSessionFeedback(session.id);
+        feedbackClosed = true;
+      }
+
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: session.id,
+        knowledgeRoot,
+        expectedAttemptId: attempt.id,
+      });
+      const primaryObjectiveId = objectiveResults[0]?.objectiveId;
+      const primaryResult = objectiveResults[0]?.result ?? null;
+      const confidenceGuidance = deriveConfidenceFeedbackDirective(
+        input.learnerConfidence as LearnerConfidence | undefined,
+        primaryResult,
+      );
+      const ungradable = grades.some(g => g.result === "ungradable");
+      return {
+        receipt: {
+          profile,
+          goalId: session.goal_id,
+          sessionId: session.id,
+          attemptId: attempt.id,
+          ...(grades.length === 1 ? { result: grades[0]!.result } : {}),
+          objectiveGrades: grades,
+          evidenceEventIds: assessed.evidenceEvents.map(e => e.id),
+          relianceSummary: computeRelianceSummary(db, primaryObjectiveId),
+          confidenceGuidance,
+          feedbackClosed,
+          ...(ungradable ? { assessmentStatus: "ungradable" as const, feedback: postFeedback } : {}),
+          replayed: false,
+        },
+        state,
+      };
+    });
+  }
+
+  function clarify(raw: unknown) {
+    const input = parse(clarifySchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      assertCoachingAllowed(ctx.session.mode);
+      if (ctx.feedback.nextAction !== "collect_response" || ctx.attempt.submitted_at !== null) {
+        fail("INVALID_PHASE", "Clarification is only available while awaiting a response.");
+      }
+      if (ctx.presentation.kind !== "question" || ctx.presentation.purpose !== "response") {
+        fail("NO_PENDING_QUESTION", "No pending response question to clarify.");
+      }
+      const currentSeq = ctx.presentation.seq;
+      if (currentSeq !== input.expectedQuestionSeq) {
+        fail("STALE_QUESTION_SEQ", "Expected question sequence is stale.", { currentQuestionSeq: currentSeq });
+      }
+      const pending = getAttemptSubquestions(db, input.attemptId).find(q => q.seq === currentSeq && q.superseded_at === null);
+      if (!pending || pending.response_text !== null) {
+        fail("NO_PENDING_QUESTION", "No pending response question to clarify.");
+      }
+      const followUpQuestion = pending.question_chunking === "atomic" && pending.scope_criterion_id && pending.scope_note
+        ? {
+            promptText: input.followUpQuestion,
+            questionChunking: "atomic" as const,
+            scopeCriterionId: pending.scope_criterion_id,
+            scopeNote: pending.scope_note,
+          }
+        : {
+            promptText: input.followUpQuestion,
+            questionChunking: "default" as const,
+          };
+      const subquestion = answerAttemptSubquestion(db, input.attemptId, {
+        seq: pending.seq,
+        responseText: input.responseText,
+        followUpQuestion,
+      });
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          answeredSeq: pending.seq,
+          nextQuestionSeq: subquestion.seq,
+          followUpQuestion: input.followUpQuestion,
+        },
+        state,
+      };
+    });
+  }
+
+  function splitQuestion(raw: unknown) {
+    const input = parse(splitQuestionSchema, raw);
+    const criterionIndex = input.criterionIndex ?? 0;
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      assertCoachingAllowed(ctx.session.mode);
+      if (ctx.feedback.nextAction !== "collect_response" || ctx.attempt.submitted_at !== null) {
+        fail("INVALID_PHASE", "Splitting is only available while awaiting a response.");
+      }
+      if (ctx.presentation.kind !== "question" || ctx.presentation.purpose !== "response") {
+        fail("NO_PENDING_QUESTION", "No pending response question to split.");
+      }
+      if (ctx.presentation.seq !== input.expectedQuestionSeq) {
+        fail("STALE_QUESTION_SEQ", "Expected question sequence is stale.", { currentQuestionSeq: ctx.presentation.seq });
+      }
+      const criteria = ctx.challenge.rubric.criteria;
+      if (criteria.length === 0) {
+        fail("INVALID_PHASE", "This attempt has no frozen criteria to scope a split question.");
+      }
+      if (criterionIndex >= criteria.length) {
+        fail("INVALID_ARGUMENT", `criterionIndex must be between 0 and ${criteria.length - 1}.`);
+      }
+      const chosen = criteria[criterionIndex]!;
+      const subquestion = kernel.replaceAttemptSubquestion(input.attemptId, {
+        seq: ctx.presentation.seq,
+        promptText: input.promptText,
+        questionChunking: "atomic",
+        scopeCriterionId: chosen.id,
+        scopeNote: input.scopeNote,
+      });
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          replacedSeq: ctx.presentation.seq,
+          nextQuestionSeq: subquestion.seq,
+          scopeNote: input.scopeNote,
+        },
+        state,
+      };
+    });
+  }
+
+  function advanceStep(raw: unknown) {
+    const input = parse(advanceStepSchema, raw);
+    const designProbe = input.interactionKind === "design_probe";
+    if (designProbe && (input.criterionIndex !== undefined || input.scopeNote !== undefined)) {
+      fail("INVALID_ARGUMENT", "Design interview probes must not carry atomic criterion scope.");
+    }
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      if (ctx.feedback.nextAction !== "collect_response" || ctx.attempt.submitted_at !== null) {
+        fail("INVALID_PHASE", "Step advancement is only available while awaiting a response.");
+      }
+      if (designProbe) {
+        if (!allowsDesignInterviewProbe(db, input.attemptId)) {
+          fail("COACHING_DEFERRED", "Neutral design probes are only allowed in a designated design interview.");
+        }
+      } else {
+        assertCoachingAllowed(ctx.session.mode);
+      }
+      if (ctx.presentation.kind !== "question" || ctx.presentation.purpose !== "response") {
+        fail("NO_PENDING_QUESTION", "No pending response question to advance.");
+      }
+      const history = getAttemptSubquestions(db, input.attemptId).filter(q => q.purpose === "response");
+      const sourceIndex = history.findIndex(q => q.seq === input.expectedQuestionSeq);
+      const source = history[sourceIndex];
+      if (!source || source.superseded_at !== null) {
+        fail("STALE_QUESTION_SEQ", "Expected question sequence is stale.", { currentQuestionSeq: ctx.presentation.seq });
+      }
+
+      let explicitCriterionId: string | undefined;
+      if (input.criterionIndex !== undefined) {
+        const criteria = ctx.challenge.rubric.criteria;
+        if (criteria.length === 0) fail("INVALID_PHASE", "This attempt has no frozen criteria to scope a step.");
+        if (input.criterionIndex >= criteria.length) {
+          fail("INVALID_ARGUMENT", `criterionIndex must be between 0 and ${criteria.length - 1}.`);
+        }
+        explicitCriterionId = criteria[input.criterionIndex]!.id;
+      }
+
+      const successor = source.response_text !== null ? history[sourceIndex + 1] : null;
+      const progress = computeStepProgress(db, ctx.attempt);
+      const atomic = successor?.question_chunking === "atomic" || source.question_chunking === "atomic" ||
+        explicitCriterionId !== undefined || input.scopeNote !== undefined;
+      const scopeCriterionId = explicitCriterionId ??
+        (atomic ? (successor?.scope_criterion_id ?? progress.nextUncoveredCriterionId ?? source.scope_criterion_id ?? undefined) : undefined);
+      const scopeNote = input.scopeNote ??
+        (atomic ? (successor?.scope_note ?? "Next incremental step in split challenge.") : undefined);
+      if (atomic && (!scopeCriterionId || !scopeNote)) {
+        fail("INVALID_ARGUMENT", "Atomic step requires a valid criterion scope and scope note.");
+      }
+      const nextQuestion = atomic
+        ? { promptText: input.nextPromptText, questionChunking: "atomic" as const, scopeCriterionId: scopeCriterionId!, scopeNote: scopeNote! }
+        : { promptText: input.nextPromptText, questionChunking: "default" as const };
+
+      let result: ReturnType<typeof advanceAttemptSubquestion>;
+      try {
+        result = advanceAttemptSubquestion(db, input.attemptId, {
+          expectedQuestionSeq: input.expectedQuestionSeq,
+          responseText: input.responseText,
+          nextQuestion,
+          interactionKind: input.interactionKind,
+        });
+      } catch (error) {
+        if (error instanceof OperationError && ["STALE_QUESTION_SEQ", "STEP_CONFLICT", "COACHING_DEFERRED", "INVALID_ARGUMENT"].includes(error.code)) {
+          fail(error.code, error.message, { currentQuestionSeq: ctx.presentation.seq });
+        }
+        throw error;
+      }
+      const answeredStepCount = getAttemptSubquestions(db, input.attemptId)
+        .filter(q => q.purpose === "response" && q.superseded_at === null && q.response_text !== null).length;
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          ...result.operationReceipt,
+          answeredStepCount,
+        },
+        state,
+      };
+    });
+  }
+
+  function teachFirst(raw: unknown) {
+    const input = parse(teachFirstSchema, raw);
+    const exposureType = input.exposureType ?? "explanation_shown";
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      assertCoachingAllowed(ctx.session.mode);
+      if (ctx.feedback.nextAction !== "collect_response" || ctx.attempt.submitted_at !== null) {
+        fail("INVALID_PHASE", "Teaching before response is only available while awaiting a response.");
+      }
+      const objectiveIds = ctx.challenge.targets.map(t => t.objectiveId);
+      const recorded = kernel.recordTeachingRequest(ctx.session.id, {
+        attemptId: input.attemptId,
+        learnerRequestText: input.requestText,
+        objectiveIds,
+        exposureType,
+        teachingMaterial: {
+          content: `Learner request (JSON string): ${JSON.stringify(input.requestText)}\n\n${input.explanation}`,
+        },
+      });
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          saved: true,
+          exposureType,
+          exposureReceipts: recorded.exposures.map(e => ({
+            seq: e.seq,
+            attemptId: e.attempt_id,
+            exposureType: e.exposure_type,
+            teachingArtifactId: e.teaching_artifact_id,
+          })),
+        },
+        state,
+      };
+    });
+  }
+
+  function recordHint(raw: unknown) {
+    const input = parse(recordHintSchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      assertCoachingAllowed(ctx.session.mode);
+      if (ctx.feedback.nextAction !== "collect_response" || ctx.attempt.submitted_at !== null) {
+        fail("INVALID_PHASE", "Hints are only available while awaiting a response.");
+      }
+      const observation = kernel.recordHintUse(input.attemptId, {
+        level: input.level,
+        scope: { allTargets: true },
+      });
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          hintSaved: true,
+          level: input.level,
+          observation,
+        },
+        state,
+      };
+    });
+  }
+
+  function showScaffold(raw: unknown) {
+    const input = parse(showScaffoldSchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      assertCoachingAllowed(ctx.session.mode);
+      if (ctx.feedback.nextAction !== "collect_response" || ctx.attempt.submitted_at !== null) {
+        fail("INVALID_PHASE", "Scaffolds are only available while awaiting a response.");
+      }
+      const presented = kernel.prepareScaffoldPresentation(ctx.session.id, {
+        packId: input.packId,
+        stage: input.stage,
+      });
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          scaffoldSaved: true,
+          packId: input.packId,
+          stage: input.stage,
+          exposureReceipts: presented.exposureSeqs.map(seq => ({
+            seq,
+            attemptId: presented.attemptId,
+            exposureType: input.stage === "worked_example" ? "worked_example_shown" : "explanation_shown",
+            teachingArtifactId: presented.teachingArtifactId,
+          })),
+          markdown: presented.markdown,
+        },
+        state,
+      };
+    });
+  }
+
+  function recordRepair(raw: unknown) {
+    const input = parse(recordRepairSchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      if (ctx.feedback.attemptId !== input.attemptId || ctx.feedback.nextAction !== "review_gap") {
+        fail("INVALID_PHASE", "Repair is only available when the attempt has an assessed gap to review.");
+      }
+      const repairObjectiveIds = ctx.feedback.objectives
+        .filter(({ result }) => result === "incorrect" || result === "partially_correct")
+        .map(({ objectiveId }) => objectiveId);
+      if (repairObjectiveIds.length === 0) {
+        fail("INVALID_PHASE", "No incorrect or partially correct objectives require repair.");
+      }
+      kernel.recordExposure(ctx.session.id, {
+        attemptId: input.attemptId,
+        objectiveIds: repairObjectiveIds,
+        exposureType: "corrective_feedback_shown",
+        teachingMaterial: { content: input.explanation },
+        requireReconstruction: input.reconstructionQuestion !== undefined,
+        ...(input.reconstructionQuestion ? { reconstructionQuestion: { promptText: input.reconstructionQuestion } } : {}),
+      });
+      if (!input.reconstructionQuestion) {
+        kernel.completeSessionFeedback(ctx.session.id);
+      }
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          repairSaved: true,
+          feedbackClosed: !input.reconstructionQuestion,
+          ...(input.reconstructionQuestion ? { reconstructionQuestion: input.reconstructionQuestion } : {}),
+        },
+        state,
+      };
+    });
+  }
+
+  function recordReconstruction(raw: unknown) {
+    const input = parse(recordReconstructionSchema, raw);
+    if (input.outcome === "completed" && !input.responseText) {
+      fail("INVALID_ARGUMENT", "responseText is required when outcome='completed'.");
+    }
+    if (input.outcome === "opted_out" && input.responseText !== undefined) {
+      fail("INVALID_ARGUMENT", "Omit responseText when outcome='opted_out'.");
+    }
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      if (ctx.feedback.nextAction !== "reconstruct") {
+        fail("INVALID_PHASE", "Reconstruction is not currently pending for this attempt.");
+      }
+      if (input.outcome === "completed") {
+        if (ctx.presentation.kind !== "question" || ctx.presentation.purpose !== "reconstruction") {
+          fail("NO_PENDING_QUESTION", "No pending reconstruction question is saved.");
+        }
+        kernel.resolveSessionReconstruction(ctx.session.id, {
+          outcome: "completed",
+          responseText: input.responseText!,
+          questionSeq: ctx.presentation.seq,
+        });
+      } else {
+        kernel.resolveSessionReconstruction(ctx.session.id, {
+          outcome: "opted_out",
+        });
+      }
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: ctx.session.id,
+        knowledgeRoot,
+        expectedAttemptId: input.attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: ctx.session.goal_id,
+          sessionId: ctx.session.id,
+          attemptId: input.attemptId,
+          outcome: input.outcome,
+          feedbackClosed: true,
+        },
+        state,
+      };
+    });
+  }
+
+  function closeFeedback(raw: unknown) {
+    const input = parse(closeFeedbackSchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      let sessionId = input.sessionId;
+      let attemptId = input.attemptId ?? null;
+      if (sessionId === undefined && attemptId !== null) {
+        const attempt = getAttempt(db, attemptId);
+        if (!attempt || attempt.session_id === null) fail("ATTEMPT_MISMATCH");
+        sessionId = attempt.session_id;
+      }
+      const session = getSession(db, sessionId!);
+      if (!session || (input.goalId !== undefined && session.goal_id !== input.goalId)) {
+        fail("INVALID_ARGUMENT", "Session not found.");
+      }
+      kernel.completeSessionFeedback(session.id, {
+        ...(input.activeTimeSeconds !== undefined ? { activeTimeSeconds: input.activeTimeSeconds } : {}),
+      });
+      const state = projectSessionState(db, kernel, {
+        profile,
+        sessionId: session.id,
+        knowledgeRoot,
+        expectedAttemptId: attemptId,
+      });
+      return {
+        receipt: {
+          profile,
+          goalId: session.goal_id,
+          sessionId: session.id,
+          attemptId,
+          feedbackClosed: true,
+        },
+        state,
+      };
+    });
+  }
+
+  function reviseEvidence(raw: unknown) {
+    const input = parse(reviseEvidenceSchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      let revised: ReturnType<TeacherKernel["reviseEvidence"]>;
+      try {
+        revised = kernel.reviseEvidence(input.evidenceEventId, {
+          action: input.revisionAction,
+          reason: input.reason,
+          ...(input.correctedObjectiveResult ? { correctedObjectiveResult: input.correctedObjectiveResult } : {}),
+        });
+      } catch (error) {
+        const message = String((error as Error)?.message ?? "");
+        if (/Voided\/rejected attempt evidence/.test(message)) fail("EVIDENCE_VOIDED_ATTEMPT");
+        if (/already invalidated/.test(message)) fail("EVIDENCE_ALREADY_INVALIDATED");
+        if (/already effective/.test(message)) fail("EVIDENCE_ALREADY_EFFECTIVE");
+        if (/conflict with effective replacement/.test(message)) fail("EVIDENCE_RESTORE_CONFLICT");
+        if (/only allowed with invalidate/.test(message)) fail("INVALID_ARGUMENT");
+        fail("EVIDENCE_REVISION_REFUSED", "Evidence revision was refused.", {
+          recovery: "Resume tracked study and confirm the evidence belongs to an effective assessment of an active attempt.",
+        });
+      }
+      const event = db.prepare(`
+        SELECT e.attempt_id, e.objective_id, a.response_text, a.session_id
+        FROM evidence_events e LEFT JOIN attempts a ON a.id = e.attempt_id WHERE e.id = ?
+      `).get(input.evidenceEventId) as {
+        attempt_id: number | null;
+        objective_id: string;
+        response_text: string | null;
+        session_id: number | null;
+      } | undefined;
+      const state = event?.attempt_id && event.session_id
+        ? projectAttemptState(db, kernel, { profile, attemptId: event.attempt_id, knowledgeRoot })
+        : null;
+      return {
+        receipt: {
+          profile,
+          evidenceEventId: input.evidenceEventId,
+          revisionAction: input.revisionAction,
+          revision: revised.revision,
+          replacementEvent: revised.replacementEvent,
+          projection: revised.projection,
+          weaknesses: revised.weaknesses,
+          responseText: event?.response_text ?? null,
+        },
+        state,
+      };
+    });
+  }
+
+  function park(raw: unknown) {
+    const input = parse(parkSchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const goalId = resolveSingleGoalId(db, input.goalId);
+      let sessionId = input.sessionId ?? null;
+      if (sessionId === null) {
+        const open = kernel.listResumableSessions(goalId);
+        sessionId = open[0]?.session.id ?? null;
+      }
+      const bookmark = kernel.setGoalBookmark(goalId, {
+        parkedSessionId: sessionId,
+        note: input.note,
+        nextMove: input.nextMove,
+      });
+      return {
+        receipt: { profile, goalId, action: "park" as const, bookmark },
+        state: sessionId !== null
+          ? projectSessionState(db, kernel, { profile, sessionId, knowledgeRoot })
+          : null,
+      };
+    });
+  }
+
+  function unpark(raw: unknown) {
+    const input = parse(unparkSchema, raw);
+    return profileOperation(input.profile, true, (db, profile, kernel) => {
+      const goalId = resolveSingleGoalId(db, input.goalId);
+      const bookmark = kernel.setGoalBookmark(goalId, {
+        parkedSessionId: null,
+        note: input.note,
+        nextMove: input.nextMove,
+      });
+      return {
+        receipt: { profile, goalId, action: "unpark" as const, bookmark },
+        state: null,
+      };
+    });
+  }
+
+  function abandon(raw: unknown) {
+    const input = parse(abandonSchema, raw);
+    const profile = profileOperation(input.profile, false, (_db, selected) => selected);
+    recoverPending(profile);
+    return profileOperation(profile, true, (db, selected, kernel) => {
+      const goalId = resolveSingleGoalId(db, input.goalId);
+      let targetSessionId = input.sessionId ?? null;
+      if (targetSessionId === null) {
+        const active = kernel.getStudyContinuation({ goalId, resumeParked: false });
+        if (active.kind === "resume") {
+          targetSessionId = active.commitment.sessionId;
+        } else {
+          const parked = kernel.getStudyContinuation({ goalId, resumeParked: true });
+          if (parked.kind === "resume") targetSessionId = parked.commitment.sessionId;
+        }
+      }
+      if (targetSessionId === null) {
+        const cleared = store.clearReplacement(selected, goalId);
+        if (cleared.cleared) {
+          const state: TrackedSessionState = {
+            phase: "replacement_cleared",
+            profile: selected,
+            goalId,
+            sessionId: null,
+            attemptId: null,
+          };
+          return {
+            receipt: {
+              profile: selected,
+              goalId,
+              action: "abandon" as const,
+              replacementCleared: true,
+              bindingId: cleared.bindingId,
+            },
+            state,
+          };
+        }
+        fail("NO_ACTIVE_ATTEMPT", "No open unsubmitted session exists to abandon.");
+      }
+
+      const resumed = resumeSession(db, targetSessionId);
+      const attempt = resumed.activeAttempt;
+      if (attempt) {
+        const feedback = getSessionFeedback(db, targetSessionId);
+        const presentation = getSessionQuestionPresentation(db, targetSessionId);
+        if (committedResponseForAttempt(db, attempt, feedback, presentation) !== null) {
+          fail("INVALID_PHASE", "Cannot abandon a session after work has been submitted.");
+        }
+      }
+      const session = kernel.abandonUnsubmittedSession(targetSessionId);
+      const state: TrackedSessionState = {
+        phase: "abandoned",
+        profile: selected,
+        goalId: session.goal_id,
+        sessionId: session.id,
+        attemptId: attempt?.id ?? null,
+        practicalWork: getPracticalWorkPolicy(db, session.id),
+      };
+      return {
+        receipt: {
+          profile: selected,
+          goalId: session.goal_id,
+          sessionId: session.id,
+          action: "abandon" as const,
+          replacementCleared: false,
+        },
+        state,
+      };
+    });
+  }
+
+  function updateSettings(raw: unknown) {
+    const input = parse(updateSettingsSchema, raw);
+    const targetScope = input.scope ?? "profile";
+    if (targetScope === "session") {
+      if (
+        input.sessionId === undefined ||
+        input.questionChunking !== undefined ||
+        input.inputMode !== undefined ||
+        input.focusObjectiveIds !== undefined ||
+        input.focusLabel !== undefined ||
+        input.clearFocus !== undefined ||
+        (input.practicalWork === undefined && input.clearSessionPracticalWork !== true) ||
+        (input.practicalWork !== undefined && input.clearSessionPracticalWork === true)
+      ) {
+        fail("INVALID_ARGUMENT");
+      }
+      return profileOperation(input.profile, true, (db, selected, kernel) => {
+        const policy = setSessionPracticalWork(
+          db,
+          input.sessionId!,
+          input.clearSessionPracticalWork === true ? null : input.practicalWork!,
+        );
+        let recoveryGuidance: Record<string, unknown> | undefined;
+        if (input.clearSessionPracticalWork !== true && input.practicalWork === "conversation_only") {
+          const resumed = resumeSession(db, input.sessionId!);
+          const attempt = resumed.activeAttempt;
+          const challenge = attempt?.challenge_id && attempt.challenge_version
+            ? kernel.getChallenge(attempt.challenge_id, attempt.challenge_version)
+            : null;
+          const requiresPracticalWork = Boolean(
+            challenge && (challenge.taskForm === "implementation" || challenge.verification?.required),
+          );
+          const hasSubmittedWork = Boolean(
+            (attempt && attempt.submitted_at !== null) ||
+            resumed.unresolvedVerificationAttempts.length > 0 ||
+            resumed.unresolvedAssessmentAttempts.length > 0 ||
+            ["awaiting_verification", "awaiting_assessment", "feedback"].includes(resumed.phase),
+          );
+          if (hasSubmittedWork) {
+            recoveryGuidance = {
+              status: "finish_submitted_work",
+              activeAttemptId: attempt?.id ?? null,
+              submitted: true,
+              requiresPracticalWork,
+              recommendedActions: ["resume_tracked_study"],
+              message: "The active attempt already has submitted work. Preserve it and finish the assessment and feedback lifecycle; conversation_only will apply to subsequent challenges.",
+            };
+          } else if (attempt && requiresPracticalWork && challenge) {
+            recoveryGuidance = {
+              status: "practical_work_active",
+              activeAttemptId: attempt.id,
+              submitted: false,
+              requiresPracticalWork: true,
+              taskForm: challenge.taskForm,
+              verificationRequired: Boolean(challenge.verification?.required),
+              recommendedActions: ["reject_tracked_challenge", "park_tracked_study"],
+              message: "The active unsubmitted challenge requires practical work or verification. Offer a safe alternative: reject it for a conversational replacement or park/abandon the session without recording mastery evidence.",
+            };
+          } else {
+            recoveryGuidance = {
+              status: "continue_normally",
+              activeAttemptId: attempt?.id ?? null,
+              submitted: false,
+              requiresPracticalWork: false,
+              recommendedActions: [],
+              message: "The active challenge is already conversational. Continue the current attempt normally.",
+            };
+          }
+        }
+        return {
+          profile: selected,
+          scope: "session" as const,
+          sessionId: input.sessionId!,
+          sessionPracticalWork: policy,
+          practicalWork: policy,
+          interactionPreferences: getInteractionPreferences(db),
+          ...(recoveryGuidance ? { recoveryGuidance } : {}),
+        };
+      });
+    }
+
+    if (input.sessionId !== undefined || input.clearSessionPracticalWork !== undefined) {
+      fail("INVALID_ARGUMENT");
+    }
+    const hasPref = input.questionChunking !== undefined || input.practicalWork !== undefined || input.inputMode !== undefined;
+    const hasFocus = input.focusObjectiveIds !== undefined && input.focusObjectiveIds.length > 0;
+    const hasClear = input.clearFocus === true;
+    if ((!hasPref && !hasFocus && !hasClear) || (hasFocus && hasClear)) {
+      fail("INVALID_ARGUMENT");
+    }
+    return profileOperation(input.profile, true, (db, selected) => {
+      const targetGoalId = (hasFocus || hasClear) ? resolveSingleGoalId(db, input.goalId) : undefined;
+      let interactionPreferences = getInteractionPreferences(db);
+      if (hasPref) {
+        interactionPreferences = setInteractionPreferences(db, {
+          ...(input.questionChunking !== undefined ? { questionChunking: input.questionChunking } : {}),
+          ...(input.practicalWork !== undefined ? { practicalWork: input.practicalWork } : {}),
+          ...(input.inputMode !== undefined ? { inputMode: input.inputMode } : {}),
+        });
+      }
+      let studyFocus: unknown = undefined;
+      if (hasFocus || hasClear) {
+        studyFocus = hasClear
+          ? (clearGoalStudyFocus(db, targetGoalId!) ?? null)
+          : setGoalStudyFocus(db, {
+              goalId: targetGoalId!,
+              objectiveIds: input.focusObjectiveIds!,
+              ...(input.focusLabel ? { label: input.focusLabel } : {}),
+            });
+      }
+      return {
+        profile: selected,
+        scope: "profile" as const,
+        interactionPreferences,
+        practicalWork: {
+          preference: interactionPreferences.practicalWork,
+          source: interactionPreferences.source === "default" ? "default" : "profile",
+        },
+        ...(studyFocus !== undefined ? { studyFocus } : {}),
+      };
+    });
+  }
+
+  return {
+    resume,
+    open,
+    reject,
+    clearReplacement,
+    commitAnswer,
+    assess,
+    clarify,
+    splitQuestion,
+    advanceStep,
+    teachFirst,
+    recordHint,
+    showScaffold,
+    recordRepair,
+    recordReconstruction,
+    closeFeedback,
+    reviseEvidence,
+    park,
+    unpark,
+    abandon,
+    updateSettings,
+    recoverPending,
+    close: () => store.close(),
+  };
 }
+
+export type TrackedOperations = ReturnType<typeof createTrackedOperations>;

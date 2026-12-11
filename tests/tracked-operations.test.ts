@@ -6,12 +6,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createProfile, openProfileDatabase, selectProfile } from "../src/profile/index.js";
 import { createTrackedOperations, type TrackedOperationsOptions } from "../src/operations/tracked-operations.js";
 import { parseIntentJournal } from "../src/operations/intent-store.js";
-import { createKernelFixture } from "./helpers/kernel-fixture.js";
-import { commitAttemptResponse } from "../src/kernel/foundation.js";
+import { getObjectiveReviewCard } from "../src/scheduler/index.js";
+import { createKernelFixture, OBJECTIVE_ID } from "./helpers/kernel-fixture.js";
 
 const knowledgeRoot = resolve(fileURLToPath(new URL("../knowledge", import.meta.url)));
 const prompt = "Explain the underlying relationship.";
 const privateCriterion = "SYNTHETIC_PRIVATE_CRITERION: explain the mechanism in full.";
+const secondCriterion = "SYNTHETIC_PRIVATE_CRITERION_2: explain the trade-off.";
 
 describe("Core tracked operations without a transport or Lab runtime", () => {
   let root: string;
@@ -44,47 +45,251 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
   }
   function recommend() {
     const rec = service!.resume({ oneEpisode: true });
-    if (!("intentBinding" in rec) || !rec.intentBinding) throw new Error("Expected recommendation.");
-    return rec.intentBinding;
+    if (rec.state.phase !== "recommendation") throw new Error(`Expected recommendation, got ${rec.state.phase}`);
+    return rec.state.intentBinding;
   }
-  function request(intentBinding: string) {
-    return { intentBinding, promptText: prompt, criteria: [{ id: "mechanism", description: privateCriterion }] };
+  function request(intentBinding: string, twoCriteria = false) {
+    return {
+      intentBinding,
+      promptText: prompt,
+      criteria: twoCriteria
+        ? [
+            { id: "mechanism", description: privateCriterion },
+            { id: "tradeoff", description: secondCriterion },
+          ]
+        : [{ id: "mechanism", description: privateCriterion }],
+    };
   }
-  function count(table: "attempts" | "challenge_attempt_dispositions" | "evidence_events") {
+  function count(table: "attempts" | "challenge_attempt_dispositions" | "evidence_events" | "review_events" | "hint_observations" | "exposure_events") {
     const db = openProfileDatabase("learner", { dataDir });
     try { return (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n; }
     finally { db.close(); }
   }
+  function reviewCard() {
+    const db = openProfileDatabase("learner", { dataDir });
+    try { return getObjectiveReviewCard(db, OBJECTIVE_ID); }
+    finally { db.close(); }
+  }
 
-  it("opens and resumes a frozen attempt with no private rubric until submission, then replays the immutable receipt and current state", () => {
+  it("opens, commits, and resumes with phase privacy before submission, then replays immutable receipts", () => {
     start();
     const input = request(recommend());
     expect(() => service!.open({ ...input, profile: "other" })).toThrow("INTENT_MISMATCH");
     expect(() => service!.open({ ...input, criteria: [input.criteria[0], input.criteria[0]] })).toThrow("INVALID_ARGUMENT");
     expect(count("attempts")).toBe(0);
+
     const opened = service!.open(input);
     expect(opened.replayed).toBe(false);
     expect(opened.receipt).toMatchObject({ profile: "learner", publicPrompt: prompt });
-    expect(opened.state).toMatchObject({ status: "awaiting_response", presentation: { kind: "question", seq: 1 } });
+    expect(opened.state).toMatchObject({ phase: "awaiting_response", currentQuestionSeq: 1, totalCriteria: 1 });
     expect(JSON.stringify(opened)).not.toContain(privateCriterion);
+
     const saved = parseIntentJournal(readFileSync(journal));
     const operation = saved.operations[opened.receipt.operationId]!;
     expect(Object.keys(operation.receipt).sort()).toEqual(["attemptId", "challengeId", "challengeVersion", "goalId", "profile", "publicPrompt", "sessionId"].sort());
     expect(operation.completed).toBe(true);
+
     const resumed = start().resume({ oneEpisode: true });
-    expect(resumed).toMatchObject({ continuation: { kind: "resume", commitment: { attemptId: opened.receipt.attemptId, totalCriteria: 1 } } });
+    expect(resumed.state).toMatchObject({ phase: "awaiting_response", attemptId: opened.receipt.attemptId, totalCriteria: 1 });
     expect(JSON.stringify(resumed)).not.toContain(privateCriterion);
+
     const retry = service!.open(input);
     expect(retry).toEqual({ ...opened, replayed: true });
     expect(() => service!.open({ ...input, promptText: "Different question." })).toThrow("BINDING_CONFLICT");
-    const db = openProfileDatabase("learner", { dataDir });
-    try {
-      commitAttemptResponse(db, opened.receipt.attemptId, { questionSeq: 1, responseText: "Synthetic committed answer." });
-    } finally { db.close(); }
-    expect(service!.open(input)).toMatchObject({ replayed: true, receipt: opened.receipt, state: { status: "advanced", submitted: true } });
+
+    const committed = service!.commitAnswer({
+      attemptId: opened.receipt.attemptId,
+      responseText: "Synthetic committed answer.",
+      expectedQuestionSeq: 1,
+    });
+    expect(committed.receipt.alreadySubmitted).toBe(false);
+    expect(committed.state).toMatchObject({ phase: "awaiting_assessment", attemptId: opened.receipt.attemptId });
+    expect(JSON.stringify(committed.state)).toContain(privateCriterion);
+
+    // Identical commit replay returns alreadySubmitted=true; conflicting commit fails.
+    const commitReplay = service!.commitAnswer({
+      attemptId: opened.receipt.attemptId,
+      responseText: "Synthetic committed answer.",
+      expectedQuestionSeq: 1,
+    });
+    expect(commitReplay.receipt.alreadySubmitted).toBe(true);
+    expect(() => service!.commitAnswer({
+      attemptId: opened.receipt.attemptId,
+      responseText: "Different answer.",
+      expectedQuestionSeq: 1,
+    })).toThrowError(expect.objectContaining({ code: "RESPONSE_MISMATCH" }));
+
+    expect(service!.open(input)).toMatchObject({ replayed: true, receipt: opened.receipt, state: { phase: "awaiting_assessment" } });
     expect(JSON.stringify(service!.resume({ oneEpisode: true }))).toContain(privateCriterion);
     expect(count("attempts")).toBe(1);
     expect(count("evidence_events")).toBe(0);
+  });
+
+  it("enforces idempotent assessment retries without duplicate evidence/FSRS and rejects conflicting retries", () => {
+    start();
+    const opened = service!.open(request(recommend()));
+    const attemptId = opened.receipt.attemptId;
+    service!.commitAnswer({ attemptId, responseText: "Full causal answer.", expectedQuestionSeq: 1 });
+
+    const assessInput = {
+      attemptId,
+      result: "correct" as const,
+      metCriterionIds: ["mechanism"],
+      rationale: "Demonstrated full causal mechanism.",
+      learnerConfidence: "low" as const,
+    };
+    const first = service!.assess(assessInput);
+    expect(first.receipt.replayed).toBe(false);
+    expect(first.receipt.feedbackClosed).toBe(true);
+    expect(first.receipt.confidenceGuidance).toBe("confirm_uncertain_success");
+    expect(first.state.phase).toBe("completion");
+    expect(count("evidence_events")).toBe(1);
+    expect(count("review_events")).toBe(1);
+    const cardAfterFirst = reviewCard();
+
+    // Identical retry after lost response recovers the exact outcome with zero duplicate writes.
+    const replay = service!.assess(assessInput);
+    expect(replay.receipt.replayed).toBe(true);
+    expect(replay.receipt.evidenceEventIds).toEqual(first.receipt.evidenceEventIds);
+    expect(replay.receipt.feedbackClosed).toBe(true);
+    expect(replay.state.phase).toBe("completion");
+    expect(count("evidence_events")).toBe(1);
+    expect(count("review_events")).toBe(1);
+    expect(reviewCard()).toEqual(cardAfterFirst);
+
+    // Conflicting retries fail explicitly without mutating durable state.
+    expect(() => service!.assess({ ...assessInput, result: "incorrect", metCriterionIds: [] })).toThrowError(expect.objectContaining({ code: "ASSESSMENT_CONFLICT" }));
+    expect(() => service!.assess({ ...assessInput, rationale: "Changed rationale." })).toThrowError(expect.objectContaining({ code: "ASSESSMENT_CONFLICT" }));
+    expect(() => service!.assess({ ...assessInput, responseText: "Wrong answer." })).toThrowError(expect.objectContaining({ code: "RESPONSE_MISMATCH" }));
+    expect(count("evidence_events")).toBe(1);
+    expect(count("review_events")).toBe(1);
+    expect(reviewCard()).toEqual(cardAfterFirst);
+
+    // Evidence revision remains a separate intentional operation; retrying assess after revision fails explicitly.
+    const evidenceEventId = first.receipt.evidenceEventIds[0]!;
+    const revised = service!.reviseEvidence({
+      evidenceEventId,
+      revisionAction: "invalidate",
+      reason: "Grading review found an error.",
+    });
+    expect(revised.receipt.revision.action).toBe("invalidate");
+    expect(() => service!.assess(assessInput)).toThrowError(expect.objectContaining({ code: "EVIDENCE_REVISION_REQUIRED" }));
+  });
+
+  it("runs the full repair, reconstruction, clarification, split, step, assistance, parking, and settings lifecycle directly in Core", () => {
+    start();
+    const opened = service!.open(request(recommend(), true));
+    const attemptId = opened.receipt.attemptId;
+
+    // Clarify vague reply
+    const clarified = service!.clarify({
+      attemptId,
+      responseText: "It just balances out.",
+      followUpQuestion: "What specific mechanism causes that balance?",
+      expectedQuestionSeq: 1,
+    });
+    expect(clarified.state.phase).toBe("awaiting_response");
+    expect(clarified.receipt.nextQuestionSeq).toBe(2);
+    expect(JSON.stringify(clarified)).not.toContain(privateCriterion);
+
+    // Split into atomic step
+    const split = service!.splitQuestion({
+      attemptId,
+      promptText: "First, state the primary mechanism.",
+      scopeNote: "Primary mechanism only.",
+      expectedQuestionSeq: 2,
+      criterionIndex: 0,
+    });
+    expect(split.receipt.nextQuestionSeq).toBe(3);
+
+    // Record hint + teach-first assistance (preserves assisted evidence semantics)
+    const hint = service!.recordHint({ attemptId, level: 2 });
+    expect(hint.receipt.hintSaved).toBe(true);
+    expect(count("hint_observations")).toBe(1);
+
+    const taught = service!.teachFirst({
+      attemptId,
+      requestText: "Explain how this works first.",
+      explanation: "Here is the core mechanism.",
+      exposureType: "explanation_shown",
+    });
+    expect(taught.receipt.saved).toBe(true);
+    expect(count("exposure_events")).toBe(1);
+    expect(taught.state).toMatchObject({ phase: "awaiting_response", hasAssistance: true, hintCount: 1, exposureCount: 1 });
+
+    // Advance step to second criterion
+    const advanced = service!.advanceStep({
+      attemptId,
+      responseText: "Step 1 answer.",
+      nextPromptText: "Now explain the trade-off.",
+      expectedQuestionSeq: 3,
+      criterionIndex: 1,
+      scopeNote: "Trade-off criterion.",
+    });
+    expect(advanced.receipt.openedSeq).toBe(4);
+    expect(advanced.receipt.answeredStepCount).toBe(2);
+
+    // Commit final answer
+    const committed = service!.commitAnswer({
+      attemptId,
+      responseText: "Step 2 answer with trade-off.",
+      expectedQuestionSeq: 4,
+    });
+    expect(committed.state.phase).toBe("awaiting_assessment");
+
+    // Assess as incorrect -> enters feedback_repair
+    const assessed = service!.assess({
+      attemptId,
+      result: "incorrect",
+      metCriterionIds: [],
+      rationale: "Missed causal mechanism.",
+      claimObservations: [{ claimId: "causal-inversion", criterionId: "mechanism", disposition: "observed", description: "Inverted cause and effect." }],
+    });
+    expect(assessed.state.phase).toBe("feedback_repair");
+    expect(assessed.receipt.feedbackClosed).toBe(false);
+    // Assisted evidence must not count as clean independent mastery.
+    expect(assessed.receipt.relianceSummary.cleanIndependentCorrect).toBe(0);
+    expect(assessed.receipt.relianceSummary.assistedOrHinted).toBe(1);
+
+    // Identical retry in feedback_repair phase replays cleanly
+    const replayGap = service!.assess({
+      attemptId,
+      result: "incorrect",
+      metCriterionIds: [],
+      rationale: "Missed causal mechanism.",
+      claimObservations: [{ claimId: "causal-inversion", criterionId: "mechanism", disposition: "observed", description: "Inverted cause and effect." }],
+    });
+    expect(replayGap.receipt.replayed).toBe(true);
+    expect(replayGap.state.phase).toBe("feedback_repair");
+
+    // Record repair with reconstruction question -> enters reconstruction
+    const repaired = service!.recordRepair({
+      attemptId,
+      explanation: "Cause precedes effect in this mechanism.",
+      reconstructionQuestion: "In your own words, why does A cause B rather than B causing A?",
+    });
+    expect(repaired.state.phase).toBe("reconstruction");
+
+    // Complete reconstruction -> enters completion
+    const reconstructed = service!.recordReconstruction({
+      attemptId,
+      outcome: "completed",
+      responseText: "A triggers B because of the state invariant.",
+    });
+    expect(reconstructed.state.phase).toBe("completion");
+
+    // Settings, parking, and abandonment
+    const settings = service!.updateSettings({ questionChunking: "atomic", practicalWork: "conversation_only" });
+    expect(settings.interactionPreferences.questionChunking).toBe("atomic");
+    expect(settings.practicalWork.preference).toBe("conversation_only");
+
+    const opened2 = service!.open(request(recommend()));
+    const parked = service!.park({ note: "Paused mid-way", nextMove: "Finish later" });
+    expect(parked.receipt.bookmark?.parkedSessionId).toBe(opened2.receipt.sessionId);
+    const unparked = service!.unpark({ note: "Ready again" });
+    expect(unparked.receipt.bookmark?.parkedSessionId).toBeNull();
+    const abandoned = service!.abandon({});
+    expect(abandoned.state.phase).toBe("abandoned");
   });
 
   it("records a rejection once and never resurrects an explicitly cancelled replacement", () => {

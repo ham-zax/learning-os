@@ -754,44 +754,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-export interface RelianceSummary {
-  totalGradableEvidence: number;
-  cleanIndependentCorrect: number;
-  assistedOrHinted: number;
-  independentSuccessRate: number | null;
-}
-
-function computeRelianceSummary(db: Database.Database, objectiveId?: string): RelianceSummary {
-  const whereObjective = objectiveId ? "AND evidence.objective_id = ?" : "";
-  const sql = `
-    SELECT
-      COUNT(*) AS total,
-      COALESCE(SUM(CASE WHEN evidence.retrieval_valid = 1 AND evidence.hint_level = 0 AND evidence.result = 'correct' THEN 1 ELSE 0 END), 0) AS clean_independent,
-      COALESCE(SUM(CASE WHEN evidence.retrieval_valid = 0 OR evidence.hint_level > 0 THEN 1 ELSE 0 END), 0) AS assisted
-    FROM evidence_events evidence
-    WHERE evidence.result <> 'ungradable'
-      ${whereObjective}
-      AND COALESCE((
-        SELECT revision.action
-        FROM evidence_revisions revision
-        WHERE revision.evidence_event_id = evidence.id
-        ORDER BY revision.seq DESC
-        LIMIT 1
-      ), 'restore') <> 'invalidate'
-  `;
-  const row = (objectiveId ? db.prepare(sql).get(objectiveId) : db.prepare(sql).get()) as {
-    total: number;
-    clean_independent: number;
-    assisted: number;
-  };
-  return {
-    totalGradableEvidence: row.total,
-    cleanIndependentCorrect: row.clean_independent,
-    assistedOrHinted: row.assisted,
-    independentSuccessRate:
-      row.total === 0 ? null : Number((row.clean_independent / row.total).toFixed(2)),
-  };
-}
+import { computeRelianceSummary, type RelianceSummary } from "../operations/tracked-projection.js";
+export type { RelianceSummary };
 
 function openTargetDatabase(
   selector: { profile?: string; dbPath?: string },
