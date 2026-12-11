@@ -3,18 +3,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTopic, listTopics } from "../src/db/database.js";
+import { hashPayload } from "../src/operations/intent-store.js";
 import { backupLearnerStore, createProfile, inspectLearnerStore, openProfileDatabase, restoreLearnerStore, selectProfile } from "../src/profile/index.js";
 
 describe("coordinated learner store recovery", () => {
   let root: string;
   let dataDir: string;
-  const binding = { bindingId: "b", profile: "economics", goalId: "goal", expiresAt: "2099-01-01T00:00:00.000Z", consumedBy: null };
+  const binding = {
+    bindingId: "b", profile: "economics", goalId: "goal", source: "recommendation",
+    createdAt: "2026-01-01T00:00:00.000Z", expiresAt: "2099-01-01T00:00:00.000Z", consumedBy: null,
+    coreRevision: "frozen", contractVersion: 2, intent: { objectiveId: "synthetic" }, effective: {}, anchor: { state: "a" },
+  };
+  const operationId = hashPayload(["open", "economics", "b"]);
   const pending = {
-    operationId: "op", kind: "open", completed: false, profile: "economics", bindingId: "b",
+    operationId, kind: "open", completed: false, profile: "economics", bindingId: "b",
+    createdAt: binding.createdAt, payloadHash: hashPayload({ promptText: "synthetic" }),
     receipt: { profile: "economics", attemptId: 1, sessionId: 1, challengeId: "synthetic", challengeVersion: 1 },
   };
   const journal = JSON.stringify({
-    version: 2, bindings: { b: binding }, operations: { op: pending }, replacements: {},
+    version: 2, bindings: { b: binding }, operations: { [operationId]: pending }, replacements: {},
   });
 
   beforeEach(() => {
@@ -119,7 +126,7 @@ describe("coordinated learner store recovery", () => {
     const snapshot = join(root, "snapshot");
     for (const [operations, bindings, replacements] of [
       [{ op: { completed: false } }, { b: binding }, {}],
-      [{ op: pending }, {}, {}],
+      [{ [operationId]: pending }, {}, {}],
       [{}, { b: { ...binding, profile: "unregistered" } }, {}],
       [{}, { b: binding }, { '["economics","goal"]': "missing" }],
     ]) {

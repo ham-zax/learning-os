@@ -20,6 +20,7 @@ import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import { CURRENT_SCHEMA_VERSION } from "../db/schema.js";
 import { createDatabase } from "../db/database.js";
+import { parseIntentJournal, summarizeIntentJournal } from "../operations/intent-store.js";
 import { isPathInsideGitRepo, resolveProspectivePath, resolveRuntimeDataDir } from "../runtime-config.js";
 import type {
   CreateProfileInput,
@@ -660,57 +661,8 @@ function readJournal(dataDir: string, registry: ProfileRegistry) {
   }
   requireRegularFile(path);
   const bytes = readFileSync(path);
-  const invalid = new Error("Unsupported or corrupt operation journal.");
-  let raw: unknown;
-  try {
-    raw = JSON.parse(bytes.toString("utf8"));
-  } catch {
-    throw invalid;
-  }
-  if (!isRecord(raw) || raw.version !== 2 || !isRecord(raw.bindings) ||
-      !isRecord(raw.operations) || !isRecord(raw.replacements)) throw invalid;
-  const { bindings, operations, replacements } = raw;
-  const ids = new Set(registry.profiles.map(profile => profile.id));
-  // Check the fields that frozen Lab uses to replay operations. Leave the
-  // intent, receipt payload and commit decision to Lab's reconciler.
-  function isBinding(binding: unknown): binding is Record<string, unknown> & { expiresAt: string } {
-    return isRecord(binding) && typeof binding.bindingId === "string" &&
-      typeof binding.profile === "string" && ids.has(binding.profile) &&
-      typeof binding.goalId === "string" && typeof binding.expiresAt === "string" &&
-      Number.isFinite(Date.parse(binding.expiresAt));
-  }
-  let activeBindingCount = 0;
-  const now = Date.now();
-  for (const [id, binding] of Object.entries(bindings)) {
-    if (!isBinding(binding) || binding.bindingId !== id) throw invalid;
-    if (!binding.consumedBy && Date.parse(binding.expiresAt) > now) activeBindingCount++;
-  }
-  let pendingOperationCount = 0;
-  for (const [id, op] of Object.entries(operations)) {
-    if (!isRecord(op) || op.operationId !== id || typeof op.completed !== "boolean" ||
-        typeof op.profile !== "string" || !ids.has(op.profile) || !isRecord(op.receipt) ||
-        op.receipt.profile !== op.profile || !Number.isSafeInteger(op.receipt.attemptId) ||
-        !Number.isSafeInteger(op.receipt.sessionId)) throw invalid;
-    if (op.kind === "open") {
-      const binding = typeof op.bindingId === "string" && Object.hasOwn(bindings, op.bindingId)
-        ? bindings[op.bindingId] : undefined;
-      if (!isBinding(binding) || binding.profile !== op.profile ||
-          typeof op.receipt.challengeId !== "string" || !Number.isSafeInteger(op.receipt.challengeVersion)) throw invalid;
-    } else if (op.kind === "reject") {
-      if (!isBinding(op.replacement) || op.replacement.profile !== op.profile ||
-          op.replacement.bindingId !== op.receipt.intentBinding || !isRecord(op.receipt.disposition)) throw invalid;
-    } else {
-      throw invalid;
-    }
-    if (!op.completed) pendingOperationCount++;
-  }
-  for (const [key, id] of Object.entries(replacements)) {
-    const binding = typeof id === "string" && Object.hasOwn(bindings, id) ? bindings[id] : undefined;
-    if (!isBinding(binding) || binding.consumedBy || key !== JSON.stringify([binding.profile, binding.goalId])) throw invalid;
-  }
-  return {
-    bytes, present: true, locked, pendingOperationCount, activeBindingCount,
-  };
+  const state = parseIntentJournal(bytes, new Set(registry.profiles.map(profile => profile.id)));
+  return { bytes, present: true, locked, ...summarizeIntentJournal(state) };
 }
 
 function checkedRegistry(paths: ProfilePaths): ProfileRegistry {

@@ -1507,15 +1507,23 @@ function handleStudyStatus(
       ? contexts.find((c) => c.goalId === input.goalId) ?? kernel.getPreparationContext(input.goalId)
       : contexts[0] ?? null;
 
-    const openSessions = kernel.listResumableSessions(activeGoal?.goalId).map((entry) => ({
-      sessionId: entry.session.id,
-      goalId: entry.session.goal_id,
-      mode: entry.session.mode,
-      phase: entry.phase,
-      pendingAction: entry.pendingAction,
-      reconstructionRequired: entry.reconstructionRequired,
-      activeAttemptId: entry.activeAttempt?.id ?? null,
-    }));
+    const parkedByGoal = new Map<string, number | null>();
+    const openSessions = kernel.listResumableSessions(activeGoal?.goalId).map((entry) => {
+      const goalId = entry.session.goal_id;
+      if (goalId !== null && !parkedByGoal.has(goalId)) {
+        parkedByGoal.set(goalId, getGoalBookmark(db, goalId).parkedSessionId);
+      }
+      return {
+        sessionId: entry.session.id,
+        goalId,
+        mode: entry.session.mode,
+        phase: entry.phase,
+        pendingAction: entry.pendingAction,
+        reconstructionRequired: entry.reconstructionRequired,
+        activeAttemptId: entry.activeAttempt?.id ?? null,
+        isParked: goalId !== null && parkedByGoal.get(goalId) === entry.session.id,
+      };
+    });
 
     const activeObjectives = activeGoal?.objectives.filter((obj) => obj.isActive) ?? [];
     const byReadiness: Record<string, number> = {

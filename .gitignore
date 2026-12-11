@@ -36,6 +36,7 @@ data/profiles/registry.json.lock.db
 data/profiles/registry.json.lock.db-*
 data/intent-bindings.json
 data/intent-bindings.json.lock
+data/intent-bindings.json.guard.db*
 data/intent-bindings.json.tmp-*
 # Profile snapshots contain private learner state; publish only canonical managed state.
 backups/

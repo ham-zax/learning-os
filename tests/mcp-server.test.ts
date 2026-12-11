@@ -10,6 +10,7 @@ import {
   createTopic,
   setGoalObjective,
   setGoalPreparation,
+  setGoalBookmark,
 } from "../src/db/database.js";
 import { createLearningObjective } from "../src/kernel/foundation.js";
 import { handleJsonRpcMessage } from "../src/mcp-server.js";
@@ -67,6 +68,24 @@ describe("Learning OS 5-tool MCP server", () => {
 
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
+  });
+
+  it("reports parked state per resumable session without changing learner state", () => {
+    const otherPath = join(root, "parked.db");
+    const fixture = createKernelFixture(otherPath);
+    let parkedId: number;
+    let activeId: number;
+    try {
+      parkedId = fixture.openPracticeAttempt().sessionId;
+      activeId = fixture.openPracticeAttempt().sessionId;
+      setGoalBookmark(fixture.db, GOAL_ID, { parkedSessionId: parkedId });
+    } finally { fixture.db.close(); }
+    const result = callLearningOsTool("study_status", { dbPath: otherPath, goalId: GOAL_ID });
+    expect(result.openSessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionId: parkedId, isParked: true }),
+      expect.objectContaining({ sessionId: activeId, isParked: false }),
+    ]));
+    expect(result.goal).toMatchObject({ bookmark: { parkedSessionId: parkedId } });
   });
 
   it("exposes 5 coarse-grained tools and speaks valid MCP JSON-RPC 2.0", () => {
