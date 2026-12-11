@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-11  
 **Status:** Ready for parallel provisioning (opening/running the sealed holdout remains **gated on a passing development gate**)  
-**Release Status:** **HELD** — Live `v0.5.0` services (`:3093`, `:3094`, `:3095`) remain untouched.
+**Release Status:** **Live for personal use on `v0.6.0-1138c20c`** — formal qualification was not completed (custodian holdout brief preserved for any future formal qualification run).
 
 ---
 

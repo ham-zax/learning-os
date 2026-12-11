@@ -1,7 +1,7 @@
 # Learning OS v0.6.0 — Bounded Diagnostic, Coverage Closure & Qualification Plan (v2)
 
 **Date:** 2026-12-10 *(updated 2026-12-11)*  
-**Status:** **Block 4 CLOSED — `STOP_TUNING_KEEP_FROZEN_CANDIDATE`** (Blocks 1–2 **COMPLETE — PASS**; Cells B, C, and D **CLOSED**; Evaluator vNext `95c16197...` frozen in Lab commit `847d0b9`; Release **HELD** — live `v0.5.0` services `:3093`, `:3094`, `:3095` untouched)  
+**Status:** **Live for personal use on `v0.6.0-1138c20c`** (formal qualification was not completed; Block 4 closed as `STOP_TUNING_KEEP_FROZEN_CANDIDATE`; Blocks 1–2 **COMPLETE — PASS**; Cells B, C, and D **CLOSED**; Evaluator vNext `95c16197...` frozen in Lab commit `847d0b9`)  
 **Companion docs:**
 - [12-Behavior Coverage Matrix](2026-12-10-v060-coverage-matrix.md)
 - [Block 3 — Cell B Diagnostic Spec & Closure Record (Tasks 164–165)](2026-12-10-v060-cell-b-diagnostic-spec.md)
@@ -25,7 +25,7 @@ Keep the redesign. Hold the release. Do not spend model calls on another full 12
 | **Core artifact** | `/home/ubuntu/.local/share/learning-os-mcp-lab/releases/c7727329dfdbfa8ccd0c3d273aefeb440248f34c-3415c7dc259fa83eb10f5c390139dd538ba68ca22d430443ea58417a5c6f0dca-node24` |
 | **Lab candidate pin (`baseGitRevision`)** | `eb58a7ac31e8b3d25af787b98becf85f93e5c7d0` (recorded in `v0.6.0-1138c20c...` `MANIFEST.json`; Lab checkout HEAD `847d0b971149b1484cbd38c55a427a987a42fa2f` adds evaluator-only changes excluded from release builds) |
 | **Lab immutable artifact** | `/home/ubuntu/.local/share/learning-os-mcp-lab/lab-releases/v0.6.0-1138c20c749271f866171cfe7a014e1ff2b79de8280b3ca089d110413291595f` (`toolCount: 20`, `toolCatalogHash: 7b81760c7817`, `47/47` packaged tests) |
-| **Baseline production artifact** | `v0.5.0-bdbc67a4066dfad5f436bf3b825915a93c8c1bf8073e5bbe8b4e179980194ce9` · Core `afaa172cb5c10ba1f3160ffb2158009629788d84` (live on `:3093`, `:3094`, `:3095`) |
+| **Baseline production artifact** | `v0.5.0-bdbc67a4066dfad5f436bf3b825915a93c8c1bf8073e5bbe8b4e179980194ce9` · Core `afaa172cb5c10ba1f3160ffb2158009629788d84` (prior baseline before personal `v0.6.0-1138c20c` cutover) |
 | **Evaluator / rubric** | Historical Task 162: `49725ea05e4c0c4c662fbbcc0d059ef60484d2773ecd6fc37df8a74eba2a7eda` · Frozen vNext (Lab `847d0b9`): `95c1619738d902b508d3dfd0a5b0eb7807042edcf555abe5725bc2b7b5501e28` · `v0.6.0-eval-v4` (`whole_release_comparison`) |
 | **Recorded development gate** | Pueue Task 162 (`2026-12-09-v060-1138c20c-v06_development-r1`) — preserved as a **failed development gate** (Candidate `8/12` pass, `49/53` dimensions, `25/25` tracked dimensions; Baseline `5/12`, `45/53`). Zero-concern release rule remains in force. |
 
