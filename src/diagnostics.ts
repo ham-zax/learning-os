@@ -2,12 +2,13 @@ import Database from "better-sqlite3";
 import { resolve } from "node:path";
 import { CURRENT_SCHEMA_VERSION } from "./db/schema.js";
 import { resolveProfile } from "./profile/index.js";
+import { resolveRuntimeDataDir } from "./runtime-config.js";
 import type { ProfileStoreOptions } from "./profile/types.js";
 
 /** Read-only operator diagnostics. Deliberately excludes responses and evidence contents. */
 export function inspectProfileHealth(profileId?: string, options: ProfileStoreOptions = {}) {
   const profile = resolveProfile(profileId, options);
-  const databasePath = resolve(options.dataDir ?? "data", "profiles", profile.id, "tutor.db");
+  const databasePath = resolve(resolveRuntimeDataDir(options), "profiles", profile.id, "tutor.db");
   const db = new Database(databasePath, { readonly: true, fileMustExist: true });
   try {
     const schemaVersion = db.pragma("user_version", { simple: true });

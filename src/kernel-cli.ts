@@ -2,7 +2,7 @@
  * JSON command surface over the teacher kernel, for agents that reach Learning OS
  * through a shell instead of importing TypeScript:
  *
- *   npm run -s kernel -- [--profile <id> | --db <path>] <method> [json-arg ...]
+ *   npm run -s kernel -- [--data-dir <path>] [--profile <id> | --db <path>] <method> [json-arg ...]
  *   npm run -s kernel -- methods
  *
  * Each JSON argument is passed positionally to the `createTeacherKernel(db)` method of
@@ -13,7 +13,6 @@
  *
  * This adds no behavior: every rule is still enforced by the kernel method it calls.
  */
-import { fileURLToPath } from "node:url";
 import { createDatabase } from "./db/database.js";
 import {
   buildCalibratedPredictionChallenge,
@@ -22,9 +21,12 @@ import {
 import { openProfileDatabase } from "./profile/index.js";
 import { createTeacherKernel } from "./teacher.js";
 import { OperationError, serializeOperationError } from "./errors.js";
-
-const knowledgeRoot = fileURLToPath(new URL("../knowledge", import.meta.url));
-const dataDir = fileURLToPath(new URL("../data", import.meta.url));
+import {
+  PACKAGED_DATA_DIR,
+  PACKAGED_KNOWLEDGE_DIR,
+  resolveRuntimeDataDir,
+  resolveRuntimeKnowledgeRoot,
+} from "./runtime-config.js";
 
 type Kernel = ReturnType<typeof createTeacherKernel>;
 type Handler = (...args: unknown[]) => unknown;
@@ -32,21 +34,23 @@ type Handler = (...args: unknown[]) => unknown;
 function parseArgs(argv: string[]) {
   let profileId: string | undefined;
   let dbPath: string | undefined;
+  let explicitDataDir: string | undefined;
   const rest: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
-    if (arg === "--profile" || arg === "--db") {
+    if (arg === "--profile" || arg === "--db" || arg === "--data-dir") {
       const value = argv[++index];
       if (!value || value.startsWith("--")) throw new OperationError("INVALID_ARGUMENT", `${arg} needs a value`);
       if (arg === "--profile") profileId = value;
-      else dbPath = value;
+      else if (arg === "--db") dbPath = value;
+      else explicitDataDir = value;
     } else rest.push(arg);
   }
   const [method, ...jsonArgs] = rest;
-  return { profileId, dbPath, method, jsonArgs };
+  return { profileId, dbPath, explicitDataDir, method, jsonArgs };
 }
 
-function extraMethods(kernel: Kernel): Record<string, Handler> {
+function extraMethods(kernel: Kernel, knowledgeRoot: string): Record<string, Handler> {
   return {
     findCalibratedCase: (intent) =>
       findCalibratedPredictionCase(knowledgeRoot, intent as never, kernel.getChallenge),
@@ -56,18 +60,26 @@ function extraMethods(kernel: Kernel): Record<string, Handler> {
 }
 
 function main(): void {
-  const { profileId, dbPath, method, jsonArgs } = parseArgs(process.argv.slice(2));
+  const { profileId, dbPath, explicitDataDir, method, jsonArgs } = parseArgs(process.argv.slice(2));
   if (!method) {
-    throw new Error("Usage: npm run -s kernel -- [--profile <id> | --db <path>] <method> [json-arg ...]");
+    throw new Error("Usage: npm run -s kernel -- [--data-dir <path>] [--profile <id> | --db <path>] <method> [json-arg ...]");
   }
   if (profileId && dbPath) throw new Error("Use either --profile or --db, not both");
+
+  const dataDir = resolveRuntimeDataDir({
+    dataDir: explicitDataDir,
+    fallbackDataDir: PACKAGED_DATA_DIR,
+  });
+  const knowledgeRoot = resolveRuntimeKnowledgeRoot({
+    fallbackKnowledgeRoot: PACKAGED_KNOWLEDGE_DIR,
+  });
 
   const db = dbPath ? createDatabase(dbPath) : openProfileDatabase(profileId, { dataDir });
   try {
     const kernel = createTeacherKernel(db, { knowledgeRoot });
     const methods: Record<string, Handler> = {
       ...(kernel as unknown as Record<string, Handler>),
-      ...extraMethods(kernel),
+      ...extraMethods(kernel, knowledgeRoot),
     };
     if (method === "methods") {
       console.log(JSON.stringify(Object.keys(methods).sort()));

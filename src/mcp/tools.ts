@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
 import { z } from "zod";
@@ -34,6 +33,12 @@ import {
   type LearnerConfidence,
 } from "../teacher-pedagogy.js";
 import { createTeacherKernel } from "../teacher.js";
+import {
+  PACKAGED_DATA_DIR,
+  PACKAGED_KNOWLEDGE_DIR,
+  resolveRuntimeDataDir,
+  resolveRuntimeKnowledgeRoot,
+} from "../runtime-config.js";
 
 export interface McpToolDefinition {
   name: string;
@@ -48,8 +53,19 @@ export interface McpToolRuntimeContext {
   allowDbPath?: boolean;
 }
 
-const DEFAULT_KNOWLEDGE_ROOT = fileURLToPath(new URL("../../knowledge", import.meta.url));
-const DEFAULT_DATA_DIR = fileURLToPath(new URL("../../data", import.meta.url));
+function resolveContextDataDir(context: McpToolRuntimeContext): string {
+  return resolveRuntimeDataDir({
+    dataDir: context.dataDir,
+    fallbackDataDir: PACKAGED_DATA_DIR,
+  });
+}
+
+function resolveContextKnowledgeRoot(context: McpToolRuntimeContext): string {
+  return resolveRuntimeKnowledgeRoot({
+    knowledgeRoot: context.knowledgeRoot,
+    fallbackKnowledgeRoot: PACKAGED_KNOWLEDGE_DIR,
+  });
+}
 
 const DbSelectorFields = {
   profile: z.string().min(1).optional(),
@@ -792,7 +808,7 @@ function openTargetDatabase(
       "Direct dbPath access is disabled on this remote MCP endpoint; specify a managed profile ID instead.",
     );
   }
-  const dataDir = context.dataDir ?? DEFAULT_DATA_DIR;
+  const dataDir = resolveContextDataDir(context);
   if (selector.dbPath) {
     return { db: createDatabase(selector.dbPath), resolvedProfileId: null };
   }
@@ -861,7 +877,7 @@ function handleStudyNext(
       );
     }
   }
-  const knowledgeRoot = context.knowledgeRoot ?? DEFAULT_KNOWLEDGE_ROOT;
+  const knowledgeRoot = resolveContextKnowledgeRoot(context);
   const { db, resolvedProfileId } = openTargetDatabase(input, context);
   try {
     const kernel = createTeacherKernel(db, { knowledgeRoot });
@@ -1083,7 +1099,7 @@ function handleStudySubmit(
     actionKey: "action",
     allowedActions: STUDY_SUBMIT_ACTIONS,
   });
-  const knowledgeRoot = context.knowledgeRoot ?? DEFAULT_KNOWLEDGE_ROOT;
+  const knowledgeRoot = resolveContextKnowledgeRoot(context);
   const { db, resolvedProfileId } = openTargetDatabase(input, context);
   try {
     const kernel = createTeacherKernel(db, { knowledgeRoot });
@@ -1403,7 +1419,7 @@ function handleStudyHelp(
     actionKey: "kind",
     allowedActions: STUDY_HELP_KINDS,
   });
-  const knowledgeRoot = context.knowledgeRoot ?? DEFAULT_KNOWLEDGE_ROOT;
+  const knowledgeRoot = resolveContextKnowledgeRoot(context);
   const { db, resolvedProfileId } = openTargetDatabase(input, context);
   try {
     const kernel = createTeacherKernel(db, { knowledgeRoot });
@@ -1463,8 +1479,8 @@ function handleStudyStatus(
   context: McpToolRuntimeContext,
 ): Record<string, unknown> {
   const input = parseRequestInput(StudyStatusInputSchema, rawArgs ?? {}, { label: "study_status" });
-  const knowledgeRoot = context.knowledgeRoot ?? DEFAULT_KNOWLEDGE_ROOT;
-  const dataDir = context.dataDir ?? DEFAULT_DATA_DIR;
+  const knowledgeRoot = resolveContextKnowledgeRoot(context);
+  const dataDir = resolveContextDataDir(context);
   const now = input.now ?? new Date().toISOString();
 
   let profiles: Array<{ id: string; displayName: string; isActive: boolean }> = [];
@@ -1583,7 +1599,7 @@ function handleStudyNotes(
     actionKey: "action",
     allowedActions: STUDY_NOTES_ACTIONS,
   });
-  const knowledgeRoot = context.knowledgeRoot ?? DEFAULT_KNOWLEDGE_ROOT;
+  const knowledgeRoot = resolveContextKnowledgeRoot(context);
   const { db, resolvedProfileId } = openTargetDatabase(input, context);
   try {
     const kernel = createTeacherKernel(db, { knowledgeRoot });

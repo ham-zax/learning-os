@@ -1,5 +1,8 @@
 import { relative, resolve, sep } from "node:path";
 import {
+  backupLearnerStore,
+  inspectLearnerStore,
+  restoreLearnerStore,
   getActiveProfile,
   getProfile,
   listProfiles,
@@ -7,6 +10,7 @@ import {
   resolveProfile,
 } from "./profile/index.js";
 import type { ProfileStoreOptions } from "./profile/types.js";
+import { resolveRuntimeDataDir, resolveRuntimeKnowledgeRoot } from "./runtime-config.js";
 import { loadKnowledgeCatalog, resolveCatalogArea } from "./onboarding/catalog.js";
 import { planInformationNeeds } from "./onboarding/questions.js";
 import { buildOnboardingProposal } from "./onboarding/planner.js";
@@ -65,10 +69,8 @@ export type WorkspaceApplyConfirmedInput = Omit<
  * a profile database has been selected.
  */
 export function createTeacherWorkspace(options: TeacherWorkspaceOptions = {}) {
-  const profileStore: ProfileStoreOptions = {
-    ...(options.dataDir ? { dataDir: resolve(options.dataDir) } : {}),
-  };
-  const knowledgeRoot = resolve(options.knowledgeRoot ?? "knowledge");
+  const profileStore: ProfileStoreOptions = { dataDir: resolveRuntimeDataDir(options) };
+  const knowledgeRoot = resolveRuntimeKnowledgeRoot(options);
   const catalog = () => loadKnowledgeCatalog(knowledgeRoot);
   const courses = () => loadCodingCourses(knowledgeRoot, catalog());
   const course = (id: string) => findCodingCourse(courses(), id);
@@ -109,6 +111,9 @@ export function createTeacherWorkspace(options: TeacherWorkspaceOptions = {}) {
         }),
       };
     },
+    inspectStore: () => inspectLearnerStore(profileStore),
+    backupStore: (snapshotDir: string) => backupLearnerStore(snapshotDir, profileStore),
+    restoreStore: (snapshotDir: string, targetDataDir: string) => restoreLearnerStore(snapshotDir, targetDataDir),
     listProfiles: () => listProfiles(profileStore),
     getProfile: (profileId: string) => getProfile(profileId, profileStore),
     getActiveProfile: () => getActiveProfile(profileStore),

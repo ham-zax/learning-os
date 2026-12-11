@@ -11,12 +11,16 @@ import {
   mkdtempSync,
   openSync,
   writeFileSync,
+  lstatSync,
+  readdirSync,
+  realpathSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import { CURRENT_SCHEMA_VERSION } from "../db/schema.js";
 import { createDatabase } from "../db/database.js";
+import { isPathInsideGitRepo, resolveProspectivePath, resolveRuntimeDataDir } from "../runtime-config.js";
 import type {
   CreateProfileInput,
   LearnerProfile,
@@ -70,7 +74,7 @@ export interface ProfileCheckpoint {
 }
 
 function profilePaths(options: ProfileStoreOptions = {}): ProfilePaths {
-  const dataDir = resolve(options.dataDir ?? "data");
+  const dataDir = resolveRuntimeDataDir(options);
   const profilesDir = join(dataDir, "profiles");
   return {
     profilesDir,
@@ -615,4 +619,344 @@ export function restoreProfile(
       rmSync(temporary, { recursive: true, force: true });
     }
   });
+}
+
+export interface LearnerStoreManifest {
+  version: 1;
+  schemaVersion: number;
+  createdAt: string;
+  registry: { sha256: string };
+  profiles: Array<{ id: string; sha256: string }>;
+  operationJournal: { present: boolean; sha256: string | null };
+}
+
+function pathEntryExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function requireRegularFile(path: string): void {
+  if (!lstatSync(path).isFile()) throw new Error(`Expected regular file: ${path}`);
+}
+
+function requireDirectory(path: string): void {
+  if (!lstatSync(path).isDirectory()) throw new Error(`Expected directory: ${path}`);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function readJournal(dataDir: string, registry: ProfileRegistry) {
+  const path = join(dataDir, "intent-bindings.json");
+  const locked = pathEntryExists(`${path}.lock`);
+  if (!pathEntryExists(path)) {
+    return { bytes: null, present: false, locked, pendingOperationCount: 0, activeBindingCount: 0 };
+  }
+  requireRegularFile(path);
+  const bytes = readFileSync(path);
+  const invalid = new Error("Unsupported or corrupt operation journal.");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw invalid;
+  }
+  if (!isRecord(raw) || raw.version !== 2 || !isRecord(raw.bindings) ||
+      !isRecord(raw.operations) || !isRecord(raw.replacements)) throw invalid;
+  const { bindings, operations, replacements } = raw;
+  const ids = new Set(registry.profiles.map(profile => profile.id));
+  // Check the fields that frozen Lab uses to replay operations. Leave the
+  // intent, receipt payload and commit decision to Lab's reconciler.
+  function isBinding(binding: unknown): binding is Record<string, unknown> & { expiresAt: string } {
+    return isRecord(binding) && typeof binding.bindingId === "string" &&
+      typeof binding.profile === "string" && ids.has(binding.profile) &&
+      typeof binding.goalId === "string" && typeof binding.expiresAt === "string" &&
+      Number.isFinite(Date.parse(binding.expiresAt));
+  }
+  let activeBindingCount = 0;
+  const now = Date.now();
+  for (const [id, binding] of Object.entries(bindings)) {
+    if (!isBinding(binding) || binding.bindingId !== id) throw invalid;
+    if (!binding.consumedBy && Date.parse(binding.expiresAt) > now) activeBindingCount++;
+  }
+  let pendingOperationCount = 0;
+  for (const [id, op] of Object.entries(operations)) {
+    if (!isRecord(op) || op.operationId !== id || typeof op.completed !== "boolean" ||
+        typeof op.profile !== "string" || !ids.has(op.profile) || !isRecord(op.receipt) ||
+        op.receipt.profile !== op.profile || !Number.isSafeInteger(op.receipt.attemptId) ||
+        !Number.isSafeInteger(op.receipt.sessionId)) throw invalid;
+    if (op.kind === "open") {
+      const binding = typeof op.bindingId === "string" && Object.hasOwn(bindings, op.bindingId)
+        ? bindings[op.bindingId] : undefined;
+      if (!isBinding(binding) || binding.profile !== op.profile ||
+          typeof op.receipt.challengeId !== "string" || !Number.isSafeInteger(op.receipt.challengeVersion)) throw invalid;
+    } else if (op.kind === "reject") {
+      if (!isBinding(op.replacement) || op.replacement.profile !== op.profile ||
+          op.replacement.bindingId !== op.receipt.intentBinding || !isRecord(op.receipt.disposition)) throw invalid;
+    } else {
+      throw invalid;
+    }
+    if (!op.completed) pendingOperationCount++;
+  }
+  for (const [key, id] of Object.entries(replacements)) {
+    const binding = typeof id === "string" && Object.hasOwn(bindings, id) ? bindings[id] : undefined;
+    if (!isBinding(binding) || binding.consumedBy || key !== JSON.stringify([binding.profile, binding.goalId])) throw invalid;
+  }
+  return {
+    bytes, present: true, locked, pendingOperationCount, activeBindingCount,
+  };
+}
+
+function checkedRegistry(paths: ProfilePaths): ProfileRegistry {
+  requireDirectory(paths.profilesDir);
+  requireRegularFile(paths.registryPath);
+  const registry = loadRegistry(paths);
+  if (registry.activeProfileId !== null && !registry.profiles.some(p => p.id === registry.activeProfileId)) {
+    throw new Error("Registry active profile is not registered.");
+  }
+  return registry;
+}
+
+/** Read-only store inventory. Journal payloads and learner responses are not returned. */
+export function inspectLearnerStore(options: ProfileStoreOptions = {}) {
+  const dataDir = resolveRuntimeDataDir(options);
+  const paths = profilePaths({ dataDir });
+  const registryPresent = pathEntryExists(paths.registryPath);
+  const registry = registryPresent ? checkedRegistry(paths) : emptyRegistry();
+  const { bytes: _bytes, ...operationJournal } = readJournal(dataDir, registry);
+  return {
+    dataDir,
+    insideGitRepo: isPathInsideGitRepo(dataDir),
+    registryPresent,
+    activeProfileId: registry.activeProfileId,
+    profiles: registry.profiles.map(profile => {
+      const directory = managedProfileDirectory(paths, profile.id);
+      if (pathEntryExists(directory)) requireDirectory(directory);
+      const databasePath = managedDatabasePath(paths, profile.id);
+      const databasePresent = pathEntryExists(databasePath);
+      if (databasePresent) requireRegularFile(databasePath);
+      return { id: profile.id, displayName: profile.displayName, databasePresent };
+    }),
+    unregisteredProfileDirectories: unregisteredDirectories(paths, registry),
+    operationJournal,
+  };
+}
+
+function writePrivateFile(path: string, bytes: Buffer | string): void {
+  writeFileSync(path, bytes, { mode: 0o600, flag: "wx" });
+  syncFile(path);
+}
+
+function hashBytes(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function isWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function unregisteredDirectories(paths: ProfilePaths, registry: ProfileRegistry): string[] {
+  if (!pathEntryExists(paths.profilesDir)) return [];
+  requireDirectory(paths.profilesDir);
+  const registered = new Set(registry.profiles.map(p => p.id));
+  return readdirSync(paths.profilesDir, { withFileTypes: true })
+    .filter(entry => (entry.isDirectory() || entry.isSymbolicLink()) && !registered.has(entry.name))
+    .map(entry => entry.name).sort();
+}
+
+function rejectUnregisteredDirectories(paths: ProfilePaths, registry: ProfileRegistry): void {
+  const [unregistered] = unregisteredDirectories(paths, registry);
+  if (unregistered !== undefined) {
+    throw new Error(`Unregistered profile directory or symlink: ${unregistered}; preserve and inspect it before backup.`);
+  }
+}
+
+/**
+ * Capture a whole managed learner store. The operator MUST stop all store
+ * writers first: registry locking alone does not coordinate SQLite and Lab's
+ * separate intent journal. Refuse journal ownership and detect committed
+ * changes during capture as additional guards, not as a quiescence proof.
+ */
+export async function backupLearnerStore(snapshotDir: string, options: ProfileStoreOptions = {}) {
+  const dataDir = realpathSync(resolveRuntimeDataDir(options));
+  const paths = profilePaths({ dataDir });
+  checkedRegistry(paths);
+  const requestedDestination = resolve(snapshotDir);
+  if (pathEntryExists(requestedDestination)) throw new Error("Store backup destination already exists.");
+  const destination = resolveProspectivePath(requestedDestination);
+  if (isWithin(dataDir, destination)) throw new Error("Store backup destination must be outside the source store.");
+  if (pathEntryExists(join(dataDir, "intent-bindings.json.lock"))) {
+    throw new Error("Operation journal is locked; stop the backend and resolve any stale lock before backup.");
+  }
+  const lockPath = `${paths.registryPath}.lock.db`;
+  if (pathEntryExists(lockPath)) requireRegularFile(lockPath);
+  const lock = new Database(lockPath, { timeout: REGISTRY_LOCK_TIMEOUT_MS });
+  const sources: Array<{ id: string; db: Database.Database; dataVersion: unknown }> = [];
+  let temporary: string | undefined;
+  try {
+    chmodSync(lockPath, 0o600);
+    lock.pragma(`busy_timeout = ${REGISTRY_LOCK_TIMEOUT_MS}`);
+    lock.exec("BEGIN IMMEDIATE");
+    const registry = checkedRegistry(paths);
+    rejectUnregisteredDirectories(paths, registry);
+    const registryBytes = readFileSync(paths.registryPath);
+    const journal = readJournal(dataDir, registry);
+    if (journal.locked) throw new Error("Operation journal is locked; stop the backend before backup.");
+    // Open all read connections before copying any DB, so data_version detects
+    // commits to an earlier profile while a later one is being backed up.
+    for (const profile of registry.profiles) {
+      requireDirectory(managedProfileDirectory(paths, profile.id));
+      const path = managedDatabasePath(paths, profile.id);
+      requireRegularFile(path);
+      for (const suffix of ["-wal", "-shm", "-journal"]) {
+        const sidecar = path + suffix;
+        if (pathEntryExists(sidecar)) requireRegularFile(sidecar);
+      }
+      const db = new Database(path, { readonly: true, fileMustExist: true });
+      sources.push({ id: profile.id, db, dataVersion: db.pragma("data_version", { simple: true }) });
+    }
+    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+    temporary = mkdtempSync(join(dirname(destination), ".store-backup-"));
+    chmodSync(temporary, 0o700);
+    const targetPaths = profilePaths({ dataDir: temporary });
+    mkdirSync(targetPaths.profilesDir, { mode: 0o700 });
+    writePrivateFile(targetPaths.registryPath, registryBytes);
+    const profiles: LearnerStoreManifest["profiles"] = [];
+    for (const source of sources) {
+      const dir = managedProfileDirectory(targetPaths, source.id);
+      mkdirSync(dir, { mode: 0o700 });
+      const path = managedDatabasePath(targetPaths, source.id);
+      await source.db.backup(path);
+      chmodSync(path, 0o600);
+      validateSnapshotDatabase(path);
+      syncFile(path);
+      syncFile(dir);
+      profiles.push({ id: source.id, sha256: databaseChecksum(path) });
+    }
+    if (journal.bytes !== null) writePrivateFile(join(temporary, "intent-bindings.json"), journal.bytes);
+    const after = readJournal(dataDir, registry);
+    if (after.locked ||
+        !readFileSync(paths.registryPath).equals(registryBytes) ||
+        (journal.bytes === null ? after.bytes !== null : after.bytes === null || !journal.bytes.equals(after.bytes)) ||
+        sources.some(source => source.db.pragma("data_version", { simple: true }) !== source.dataVersion)) {
+      throw new Error("Learner store changed during backup; quiesce all writers and retry.");
+    }
+    const manifest: LearnerStoreManifest = {
+      version: 1, schemaVersion: CURRENT_SCHEMA_VERSION, createdAt: new Date().toISOString(),
+      registry: { sha256: hashBytes(registryBytes) },
+      profiles,
+      operationJournal: { present: journal.present, sha256: journal.bytes === null ? null : hashBytes(journal.bytes) },
+    };
+    writePrivateFile(join(temporary, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    syncFile(targetPaths.profilesDir);
+    syncFile(temporary);
+    if (pathEntryExists(destination)) throw new Error("Store backup destination already exists.");
+    renameSync(temporary, destination);
+    temporary = undefined;
+    syncFile(dirname(destination));
+    lock.exec("COMMIT");
+    return { snapshotDir: destination, manifest };
+  } finally {
+    for (const source of sources) source.db.close();
+    lock.close(); // Releases the registry lock even on error.
+    if (temporary !== undefined) rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+function checkedChecksum(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)) throw new Error("Invalid store snapshot checksum.");
+  return value;
+}
+
+function readStoreManifest(snapshotDir: string): LearnerStoreManifest {
+  const path = join(snapshotDir, "manifest.json");
+  requireRegularFile(path);
+  const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (!isRecord(raw) || raw.version !== 1 || raw.schemaVersion !== CURRENT_SCHEMA_VERSION ||
+      !isRecord(raw.registry) || !Array.isArray(raw.profiles) || !isRecord(raw.operationJournal) ||
+      typeof raw.operationJournal.present !== "boolean") {
+    throw new Error("Unsupported store snapshot manifest or schema version.");
+  }
+  const profiles = raw.profiles.map(profile => {
+    if (!isRecord(profile) || typeof profile.id !== "string") throw new Error("Invalid store snapshot profile.");
+    return { id: assertProfileId(profile.id), sha256: checkedChecksum(profile.sha256) };
+  });
+  if (new Set(profiles.map(profile => profile.id)).size !== profiles.length) throw new Error("Duplicate store snapshot profile IDs.");
+  const present = raw.operationJournal.present;
+  if (!present && raw.operationJournal.sha256 !== null) throw new Error("Unexpected store snapshot journal checksum.");
+  return {
+    version: 1, schemaVersion: CURRENT_SCHEMA_VERSION, createdAt: requireTimestamp(raw.createdAt, "Store backup createdAt"),
+    registry: { sha256: checkedChecksum(raw.registry.sha256) },
+    profiles,
+    operationJournal: { present, sha256: present ? checkedChecksum(raw.operationJournal.sha256) : null },
+  };
+}
+
+function requireEmptyTarget(path: string): void {
+  if (pathEntryExists(path)) {
+    requireDirectory(path);
+    if (readdirSync(path).length !== 0) throw new Error("Store restore target is not empty; refusing to overwrite or merge.");
+  }
+}
+
+/** Restore only into a fresh/empty quiescent directory, preserving profile IDs and journal bytes. */
+export function restoreLearnerStore(snapshotDir: string, targetDataDir: string) {
+  const snapshot = realpathSync(snapshotDir);
+  const requestedTarget = resolveRuntimeDataDir({ dataDir: targetDataDir });
+  requireEmptyTarget(requestedTarget);
+  const target = resolveProspectivePath(requestedTarget);
+  if (isWithin(snapshot, target) || isWithin(target, snapshot)) throw new Error("Snapshot and restore target must be separate directories.");
+  const manifest = readStoreManifest(snapshot);
+  const sourcePaths = profilePaths({ dataDir: snapshot });
+  const registry = checkedRegistry(sourcePaths);
+  rejectUnregisteredDirectories(sourcePaths, registry);
+  const registryBytes = readFileSync(sourcePaths.registryPath);
+  if (hashBytes(registryBytes) !== manifest.registry.sha256) throw new Error("Store snapshot registry checksum mismatch.");
+  const ids = registry.profiles.map(profile => profile.id).sort();
+  if (JSON.stringify(ids) !== JSON.stringify(manifest.profiles.map(profile => profile.id).sort())) {
+    throw new Error("Store snapshot registry and manifest profile IDs differ.");
+  }
+  const journal = readJournal(snapshot, registry);
+  if (journal.locked || journal.present !== manifest.operationJournal.present ||
+      (journal.bytes !== null && hashBytes(journal.bytes) !== manifest.operationJournal.sha256)) {
+    throw new Error("Store snapshot operation journal checksum or presence mismatch.");
+  }
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  const temporary = mkdtempSync(join(dirname(target), ".store-restore-"));
+  try {
+    chmodSync(temporary, 0o700);
+    const targetPaths = profilePaths({ dataDir: temporary });
+    mkdirSync(targetPaths.profilesDir, { mode: 0o700 });
+    writePrivateFile(targetPaths.registryPath, registryBytes);
+    for (const profile of manifest.profiles) {
+      requireDirectory(managedProfileDirectory(sourcePaths, profile.id));
+      const source = managedDatabasePath(sourcePaths, profile.id);
+      requireRegularFile(source);
+      const dir = managedProfileDirectory(targetPaths, profile.id);
+      mkdirSync(dir, { mode: 0o700 });
+      const databasePath = managedDatabasePath(targetPaths, profile.id);
+      copyFileSync(source, databasePath);
+      chmodSync(databasePath, 0o600);
+      if (databaseChecksum(databasePath) !== profile.sha256) throw new Error(`Store snapshot database checksum mismatch: ${profile.id}`);
+      validateSnapshotDatabase(databasePath);
+      syncFile(databasePath);
+      syncFile(dir);
+    }
+    if (journal.bytes !== null) writePrivateFile(join(temporary, "intent-bindings.json"), journal.bytes);
+    syncFile(targetPaths.profilesDir);
+    syncFile(temporary);
+    requireEmptyTarget(target);
+    renameSync(temporary, target);
+    syncFile(dirname(target));
+    return { targetDataDir: target, restoredProfiles: ids, activeProfileId: registry.activeProfileId, journalRestored: journal.present };
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
 }

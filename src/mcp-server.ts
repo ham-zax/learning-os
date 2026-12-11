@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { OperationError, serializeOperationError } from "./errors.js";
 import { callLearningOsTool, MCP_TOOLS } from "./mcp/tools.js";
 import type { McpToolRuntimeContext } from "./mcp/tools.js";
+import { resolveMcpRuntimeContextFromEnv } from "./runtime-config.js";
 
 const SERVER_INFO = {
   name: "learning-os",
@@ -205,5 +206,5 @@ function isDirectEntrypoint(): boolean {
 }
 
 if (isDirectEntrypoint()) {
-  startStdioServer();
+  startStdioServer(resolveMcpRuntimeContextFromEnv());
 }

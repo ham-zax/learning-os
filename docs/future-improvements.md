@@ -44,3 +44,11 @@ Propose a small optional input builder that attaches selected current instructio
 excerpts, source hashes, public state, and ordered action evidence. Preserve scope,
 privacy, and missing-evidence disclosure. Do not infer that hashes prove execution,
 or make Jev a delivery gate. The observed result covers a small development set.
+
+## Reuse the frozen Lab crash tests for store recovery
+
+The store tests checked journal bytes. The Layer 1 review had to adapt the frozen
+Lab crash tests to check replay after restore. Propose a disposable recovery
+check that reuses those tests with a supplied pinned Core artifact. Use the same
+package fixture for CLI checks so required teaching resources come from the
+package manifest.

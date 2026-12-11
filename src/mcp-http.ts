@@ -15,6 +15,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { handleJsonRpcMessage } from "./mcp-server.js";
 import type { McpToolRuntimeContext } from "./mcp/tools.js";
+import { resolveMcpRuntimeContextFromEnv } from "./runtime-config.js";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 3090;
@@ -299,13 +300,9 @@ function startFromEnv(): void {
   const bearerToken = process.env.LEARNING_OS_MCP_BEARER_TOKEN?.trim() || undefined;
   const allowDbPath = process.env.LEARNING_OS_MCP_ALLOW_DB_PATH === "1";
 
-  const context: McpToolRuntimeContext = {
+  const context: McpToolRuntimeContext = resolveMcpRuntimeContextFromEnv(process.env, {
     allowDbPath,
-    ...(process.env.LEARNING_OS_DATA_DIR ? { dataDir: resolve(process.env.LEARNING_OS_DATA_DIR) } : {}),
-    ...(process.env.LEARNING_OS_KNOWLEDGE_ROOT
-      ? { knowledgeRoot: resolve(process.env.LEARNING_OS_KNOWLEDGE_ROOT) }
-      : {}),
-  };
+  });
 
   const server = createLearningOsHttpServer({
     host,

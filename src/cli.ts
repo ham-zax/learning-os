@@ -27,16 +27,24 @@ import chalk from "chalk";
 
 import type { createDatabase } from "./db/database.js";
 import {
-  checkpointProfileDatabase,
+  backupLearnerStore,
   backupProfile,
-  restoreProfile,
+  checkpointProfileDatabase,
   createProfile,
   getActiveProfile,
   getProfile,
+  inspectLearnerStore,
   listProfiles,
   openProfileDatabase,
+  restoreLearnerStore,
+  restoreProfile,
   selectProfile,
 } from "./profile/index.js";
+import {
+  resolveRuntimeConfig,
+  resolveRuntimeDataDir,
+  resolveRuntimeKnowledgeRoot,
+} from "./runtime-config.js";
 import {
   getGoalSummary,
   getTopicSummary,
@@ -119,10 +127,8 @@ import { callLearningOsTool, MCP_TOOLS } from "./mcp/tools.js";
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
-const PROFILE_DATA_DIR = resolve("./data");
 const JOB_HUNTER_DB_PATH = resolve("../job-hunter/data/job_hunter.db");
 const AI_FEEDS_DB_PATH = resolve("../ai-feeds/db/ai-feeds.sqlite");
-const WORKSPACE_KNOWLEDGE_DIR = resolve("./knowledge");
 
 interface TutorConfig {
   daily_minutes: number;
@@ -191,8 +197,22 @@ function error(text: string): void {
   console.error(chalk.red(text));
 }
 
-function profileStoreOptions() {
-  return { dataDir: PROFILE_DATA_DIR } as const;
+function cliDataDirOverride(localDataDir?: string): string | undefined {
+  return localDataDir ?? program.opts<{ dataDir?: string }>().dataDir;
+}
+
+function resolveCliDataDir(localDataDir?: string): string {
+  return resolveRuntimeDataDir({ dataDir: cliDataDirOverride(localDataDir) });
+}
+
+function resolveCliKnowledgeRoot(): string {
+  return resolveRuntimeKnowledgeRoot({
+    fallbackKnowledgeRoot: resolveKnowledgeDir(loadConfig().knowledge_dir),
+  });
+}
+
+function profileStoreOptions(localDataDir?: string) {
+  return { dataDir: resolveCliDataDir(localDataDir) } as const;
 }
 
 function cliProfileOverride(): string | undefined {
@@ -434,8 +454,7 @@ async function runSession(
       chalk.bold(`\nSession started — ${mode} context, ${sessionState.concepts.length} concepts\n`),
     );
 
-    const config = loadConfig();
-    const knowledgeDir = resolveKnowledgeDir(config.knowledge_dir);
+    const knowledgeDir = resolveCliKnowledgeRoot();
     let missingFiles = 0;
 
     for (const concept of sessionState.concepts) {
@@ -641,7 +660,7 @@ async function runIngestion(
       info("LLM enrichment enabled — generating rich content...");
     }
 
-    const outputKnowledgeDir = resolve(loadConfig().knowledge_dir || WORKSPACE_KNOWLEDGE_DIR);
+    const outputKnowledgeDir = resolveRuntimeKnowledgeRoot({ fallbackKnowledgeRoot: loadConfig().knowledge_dir });
     const files = await generateConceptFiles(db, topicId, conceptMap, outputKnowledgeDir, llm);
     success(`Generated ${files.length} concept file(s).`);
 
@@ -819,7 +838,11 @@ program
   .name("tutor")
   .description("AI tutor with spaced repetition, interview prep, and ecosystem integration")
   .version("0.1.0")
-  .option("--profile <id>", "Use a learner profile for this command");
+  .option("--profile <id>", "Use a learner profile for this command")
+  .option(
+    "--data-dir <path>",
+    "Explicit learner data directory (overrides LEARNING_OS_DATA_DIR and local ./data)",
+  );
 
 const profileCommand = program.command("profile").description("Manage learner profiles");
 
@@ -974,14 +997,90 @@ profileCommand
     }
   });
 
+const storeCommand = program
+  .command("store")
+  .description("Inspect, back up, and restore an authoritative learner data store");
+
+storeCommand
+  .command("info")
+  .description("Show resolved runtime configuration, store ownership, profiles, and journal state")
+  .option("--json", "Emit machine-readable JSON")
+  .action((opts: { json?: boolean }) => {
+    try {
+      const runtime = resolveRuntimeConfig({
+        dataDir: cliDataDirOverride(),
+        fallbackKnowledgeRoot: resolveKnowledgeDir(loadConfig().knowledge_dir),
+      });
+      const store = inspectLearnerStore({ dataDir: runtime.dataDir });
+      const payload = { runtime, store };
+      if (opts.json) {
+        console.log(JSON.stringify(payload, null, 2));
+        return;
+      }
+      header("Learner Store");
+      console.log(`  Data dir:       ${runtime.dataDir} (${runtime.dataDirSource})`);
+      console.log(`  Knowledge root: ${runtime.knowledgeRoot} (${runtime.knowledgeRootSource})`);
+      console.log(`  Default XDG:    ${runtime.defaultUserDataDir}`);
+      console.log(`  Inside Git:     ${store.insideGitRepo ? "yes (prefer external LEARNING_OS_DATA_DIR for personal state)" : "no"}`);
+      console.log(`  Active profile: ${store.activeProfileId ?? "(none)"}`);
+      console.log(`  Profiles:       ${store.profiles.length}`);
+      console.log(`  Missing DBs:    ${store.profiles.filter(profile => !profile.databasePresent).length}`);
+      console.log(`  Unregistered:   ${store.unregisteredProfileDirectories.length}`);
+      console.log(
+        `  Journal:        ${store.operationJournal.present ? `present (pending ops: ${store.operationJournal.pendingOperationCount}, active bindings: ${store.operationJournal.activeBindingCount})` : "none"}`,
+      );
+      console.log(`  Journal lock:   ${store.operationJournal.locked ? "present" : "none"}`);
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+  });
+
+storeCommand
+  .command("backup")
+  .description("Create a coordinated snapshot of registry, all profile databases, and operation journal")
+  .argument("<destination>", "New snapshot directory; never overwrites an existing destination")
+  .action(async (destination: string) => {
+    try {
+      const snapshot = await backupLearnerStore(destination, profileStoreOptions());
+      success(
+        `Backed up learner store (${snapshot.manifest.profiles.length} profile(s), journal=${snapshot.manifest.operationJournal.present ? "included" : "none"}) to ${snapshot.snapshotDir}.`,
+      );
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+  });
+
+storeCommand
+  .command("restore")
+  .description("Validate and restore a coordinated store snapshot into a fresh, empty target data directory")
+  .argument("<snapshot>", "Coordinated store snapshot directory")
+  .argument("<target-data-dir>", "New or empty target learner data directory")
+  .action((snapshot: string, targetDataDir: string) => {
+    try {
+      const restored = restoreLearnerStore(snapshot, targetDataDir);
+      success(
+        `Restored ${restored.restoredProfiles.length} profile(s) to ${restored.targetDataDir} (active=${restored.activeProfileId ?? "none"}, journal=${restored.journalRestored ? "restored" : "none"}).`,
+      );
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+  });
+
 program
   .command("onboard")
   .description("Run structured offline onboarding and create a profile only after confirmation")
-  .action(async () => {
+  .option(
+    "--data-dir <path>",
+    "Explicit learner data directory (overrides LEARNING_OS_DATA_DIR and local ./data)",
+  )
+  .action(async (opts: { dataDir?: string }) => {
     try {
       await runOfflineOnboarding({
-        dataDir: PROFILE_DATA_DIR,
-        knowledgeRoot: resolveKnowledgeDir(loadConfig().knowledge_dir),
+        dataDir: resolveCliDataDir(opts.dataDir),
+        knowledgeRoot: resolveCliKnowledgeRoot(),
       });
     } catch (err) {
       error(err instanceof Error ? err.message : String(err));
@@ -1723,8 +1822,8 @@ for (const toolDef of MCP_TOOLS) {
       try {
         const parsed = rawJson ? (JSON.parse(rawJson) as unknown) : {};
         const result = callLearningOsTool(toolDef.name, parsed, {
-          dataDir: PROFILE_DATA_DIR,
-          knowledgeRoot: WORKSPACE_KNOWLEDGE_DIR,
+          dataDir: resolveCliDataDir(),
+          knowledgeRoot: resolveCliKnowledgeRoot(),
         });
         console.log(JSON.stringify(result));
       } catch (err) {
