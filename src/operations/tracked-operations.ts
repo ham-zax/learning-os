@@ -40,6 +40,7 @@ import {
   getClaim,
   getClaimObservationsForEvidence,
   getEffectiveClaimObservations,
+  resolveObjectiveClaimObservations,
 } from "../kernel/evidence.js";
 import { getSessionFeedback } from "../kernel/feedback.js";
 import {
@@ -1033,7 +1034,23 @@ export function createTrackedOperations({
           criteriaUnmet: event.criteria_json.unmet,
           claimObservations: getClaimObservationsForEvidence(db, event.id),
         })));
-        const incomingCanonical = canonicalizeAssessmentObjectives(objectiveResults);
+        const incomingCanonical = canonicalizeAssessmentObjectives(
+          objectiveResults.map(item => ({
+            objectiveId: item.objectiveId,
+            result: item.result,
+            rationale: item.rationale,
+            criteriaMet: item.criteriaMet,
+            criteriaUnmet: item.criteriaUnmet,
+            claimObservations: resolveObjectiveClaimObservations(challenge, {
+              objectiveId: item.objectiveId,
+              criteriaMet: item.criteriaMet,
+              criteriaUnmet: item.criteriaUnmet,
+              claimObservations: item.claimObservations ?? [],
+              misconceptionsObserved: [],
+              misconceptionsCleared: [],
+            }),
+          })),
+        );
         if (hashPayload(committedCanonical) !== hashPayload(incomingCanonical)) {
           fail("ASSESSMENT_CONFLICT", "Attempt was already assessed with different results. Use evidence revision to change a recorded assessment.");
         }

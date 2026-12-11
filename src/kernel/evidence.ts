@@ -834,53 +834,42 @@ function criterionForLegacyMisconception(
   return targetCriteria[0]!.id;
 }
 
-function appendClaimObservations(
-  db: Database.Database,
-  challenge: ChallengeSpec,
-  evidence: EvidenceEvent,
-  result: ObjectiveAssessmentResult,
-): void {
-  const objective = db
-    .prepare(`SELECT concept_id FROM learning_objectives WHERE id = ?`)
-    .get(result.objectiveId) as { concept_id: string };
-  const insert = db.prepare(
-    `INSERT INTO claim_observations (
-       claim_id,
-       objective_id,
-       evidence_event_id,
-       criterion_id,
-       disposition,
-       created_at
-     ) VALUES (?, ?, ?, ?, ?, ?)`,
-  );
+export interface ResolvedClaimObservation {
+  claimId: string;
+  criterionId: string;
+  disposition: "observed" | "cleared";
+  definition?: {
+    kind: ClaimKind;
+    description: string;
+    correctionStrategy?: string;
+    isBlocking: boolean;
+  };
+}
 
-  // Compute exactly ONE order-independent disposition per claim for this evidence event.
-  // If any criterion linked to a claim failed ("observed"), the claim stays "observed"
-  // regardless of rubric ordering.
-  const perClaim = new Map<
-    string,
-    {
-      disposition: "observed" | "cleared";
-      criterionId: string;
-      definition?: {
-        kind: ClaimKind;
-        description: string;
-        correctionStrategy?: string;
-        isBlocking: boolean;
-      };
-    }
-  >();
+/**
+ * Authoritative order-independent per-claim resolution for an objective
+ * assessment, combining explicit claimObservations, legacy misconception lists,
+ * and frozen rubric criterion -> claimIds propagation.
+ */
+export function resolveObjectiveClaimObservations(
+  challenge: ChallengeSpec,
+  result: Pick<
+    ObjectiveAssessmentResult,
+    | "objectiveId"
+    | "criteriaMet"
+    | "criteriaUnmet"
+    | "claimObservations"
+    | "misconceptionsObserved"
+    | "misconceptionsCleared"
+  >,
+): ResolvedClaimObservation[] {
+  const perClaim = new Map<string, Omit<ResolvedClaimObservation, "claimId">>();
 
   const mergeClaim = (
     claimId: string,
     criterionId: string,
     disposition: "observed" | "cleared",
-    definition?: {
-      kind: ClaimKind;
-      description: string;
-      correctionStrategy?: string;
-      isBlocking: boolean;
-    },
+    definition?: ResolvedClaimObservation["definition"],
   ) => {
     const existing = perClaim.get(claimId);
     if (!existing) {
@@ -898,7 +887,7 @@ function appendClaimObservations(
     }
   };
 
-  for (const obs of result.claimObservations) {
+  for (const obs of result.claimObservations ?? []) {
     mergeClaim(obs.claimId, obs.criterionId, obs.disposition, {
       kind: obs.kind ?? "error_claim",
       description: obs.description ?? obs.claimId,
@@ -907,19 +896,19 @@ function appendClaimObservations(
     });
   }
 
-  for (const misconceptionId of result.misconceptionsObserved) {
+  for (const misconceptionId of result.misconceptionsObserved ?? []) {
     const criterionId = criterionForLegacyMisconception(
       challenge,
-      result,
+      result as ObjectiveAssessmentResult,
       misconceptionId,
       "observed",
     );
     mergeClaim(misconceptionId, criterionId, "observed");
   }
-  for (const misconceptionId of result.misconceptionsCleared) {
+  for (const misconceptionId of result.misconceptionsCleared ?? []) {
     const criterionId = criterionForLegacyMisconception(
       challenge,
-      result,
+      result as ObjectiveAssessmentResult,
       misconceptionId,
       "cleared",
     );
@@ -942,19 +931,45 @@ function appendClaimObservations(
     }
   }
 
-  for (const [claimId, entry] of perClaim) {
-    if (!getClaim(db, claimId)) {
+  return [...perClaim.entries()].map(([claimId, entry]) => ({
+    claimId,
+    ...entry,
+  }));
+}
+
+function appendClaimObservations(
+  db: Database.Database,
+  challenge: ChallengeSpec,
+  evidence: EvidenceEvent,
+  result: ObjectiveAssessmentResult,
+): void {
+  const objective = db
+    .prepare(`SELECT concept_id FROM learning_objectives WHERE id = ?`)
+    .get(result.objectiveId) as { concept_id: string };
+  const insert = db.prepare(
+    `INSERT INTO claim_observations (
+       claim_id,
+       objective_id,
+       evidence_event_id,
+       criterion_id,
+       disposition,
+       created_at
+     ) VALUES (?, ?, ?, ?, ?, ?)`,
+  );
+
+  for (const entry of resolveObjectiveClaimObservations(challenge, result)) {
+    if (!getClaim(db, entry.claimId)) {
       createClaim(db, {
-        id: claimId,
+        id: entry.claimId,
         conceptId: objective.concept_id,
         kind: entry.definition?.kind ?? "error_claim",
-        description: entry.definition?.description ?? claimId,
+        description: entry.definition?.description ?? entry.claimId,
         correctionStrategy: entry.definition?.correctionStrategy,
         isBlocking: entry.definition?.isBlocking ?? false,
       });
     }
     insert.run(
-      claimId,
+      entry.claimId,
       result.objectiveId,
       evidence.id,
       entry.criterionId,

@@ -7,7 +7,8 @@ import { createProfile, openProfileDatabase, selectProfile } from "../src/profil
 import { createTrackedOperations, type TrackedOperationsOptions } from "../src/operations/tracked-operations.js";
 import { parseIntentJournal } from "../src/operations/intent-store.js";
 import { getObjectiveReviewCard } from "../src/scheduler/index.js";
-import { createKernelFixture, OBJECTIVE_ID } from "./helpers/kernel-fixture.js";
+import { createClaim } from "../src/kernel/evidence.js";
+import { CONCEPT_ID, createKernelFixture, OBJECTIVE_ID } from "./helpers/kernel-fixture.js";
 
 const knowledgeRoot = resolve(fileURLToPath(new URL("../knowledge", import.meta.url)));
 const prompt = "Explain the underlying relationship.";
@@ -43,8 +44,8 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     service.recoverPending();
     return service;
   }
-  function recommend() {
-    const rec = service!.resume({ oneEpisode: true });
+  function recommend(now?: string) {
+    const rec = service!.resume({ oneEpisode: true, ...(now ? { now } : {}) });
     if (rec.state.phase !== "recommendation") throw new Error(`Expected recommendation, got ${rec.state.phase}`);
     return rec.state.intentBinding;
   }
@@ -69,6 +70,17 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     const db = openProfileDatabase("learner", { dataDir });
     try { return getObjectiveReviewCard(db, OBJECTIVE_ID); }
     finally { db.close(); }
+  }
+  function projection() {
+    const db = openProfileDatabase("learner", { dataDir });
+    try { return db.prepare("SELECT * FROM objective_projections WHERE objective_id = ?").get(OBJECTIVE_ID); }
+    finally { db.close(); }
+  }
+  function seedClaim(id: string) {
+    const db = openProfileDatabase("learner", { dataDir });
+    try {
+      createClaim(db, { id, conceptId: CONCEPT_ID, kind: "misconception", description: `Claim ${id}` });
+    } finally { db.close(); }
   }
 
   it("opens, commits, and resumes with phase privacy before submission, then replays immutable receipts", () => {
@@ -174,6 +186,116 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     });
     expect(revised.receipt.revision.action).toBe("invalidate");
     expect(() => service!.assess(assessInput)).toThrowError(expect.objectContaining({ code: "EVIDENCE_REVISION_REQUIRED" }));
+  });
+
+  it("handles assessment retries with auto-cleared, auto-observed, explicit, and multi-criterion linked claims across restarts", () => {
+    seedClaim("claim-auto-clear");
+    seedClaim("claim-auto-observe");
+    seedClaim("claim-shared");
+
+    // 1. Automatically cleared claim (linked criterion met without explicit claimObservations) + restart replay + presentation-only variation
+    start();
+    const open1 = service!.open({
+      intentBinding: recommend(),
+      promptText: prompt,
+      criteria: [{ id: "mechanism", description: privateCriterion, claimIds: ["claim-auto-clear"] }],
+    });
+    service!.commitAnswer({ attemptId: open1.receipt.attemptId, responseText: "Correct answer.", expectedQuestionSeq: 1 });
+    const req1 = {
+      attemptId: open1.receipt.attemptId,
+      result: "correct" as const,
+      metCriterionIds: ["mechanism"],
+      rationale: "Met linked criterion.",
+    };
+    const res1 = service!.assess(req1);
+    expect(res1.receipt.replayed).toBe(false);
+    expect(res1.state.phase).toBe("completion");
+    const proj1 = projection();
+    const card1 = reviewCard();
+
+    // Retry after process restart with presentation-only preference difference (learnerConfidence, closeIfComplete)
+    const replay1 = start().assess({ ...req1, learnerConfidence: "low", closeIfComplete: false });
+    expect(replay1.receipt.replayed).toBe(true);
+    expect(replay1.receipt.evidenceEventIds).toEqual(res1.receipt.evidenceEventIds);
+    expect(replay1.receipt.confidenceGuidance).toBe("confirm_uncertain_success");
+    expect(count("evidence_events")).toBe(1);
+    expect(count("review_events")).toBe(1);
+    expect(projection()).toEqual(proj1);
+    expect(reviewCard()).toEqual(card1);
+
+    // 2. Automatically observed claim (linked criterion unmet without explicit claimObservations) + conflicting retry
+    const open2 = service!.open({
+      intentBinding: recommend("2027-01-15T00:00:00Z"),
+      promptText: "Second question.",
+      criteria: [{ id: "mechanism", description: privateCriterion, claimIds: ["claim-auto-observe"] }],
+    });
+    if (open2.state.phase !== "awaiting_response") throw new Error("Expected awaiting_response");
+    service!.commitAnswer({ attemptId: open2.receipt.attemptId, responseText: "Wrong answer.", expectedQuestionSeq: open2.state.currentQuestionSeq! });
+    const req2 = {
+      attemptId: open2.receipt.attemptId,
+      result: "incorrect" as const,
+      metCriterionIds: [],
+      rationale: "Missed linked criterion.",
+    };
+    const res2 = service!.assess(req2);
+    expect(res2.receipt.replayed).toBe(false);
+    expect(res2.state.phase).toBe("feedback_repair");
+    const proj2 = projection();
+    const card2 = reviewCard();
+
+    const replay2 = start().assess(req2);
+    expect(replay2.receipt.replayed).toBe(true);
+    expect(replay2.receipt.evidenceEventIds).toEqual(res2.receipt.evidenceEventIds);
+    expect(replay2.state.phase).toBe("feedback_repair");
+    expect(projection()).toEqual(proj2);
+    expect(reviewCard()).toEqual(card2);
+
+    expect(() => service!.assess({
+      ...req2,
+      claimObservations: [{ claimId: "claim-different", criterionId: "mechanism", disposition: "observed" }],
+    })).toThrowError(expect.objectContaining({ code: "ASSESSMENT_CONFLICT" }));
+
+    // Close feedback on attempt 2 so attempt 3 can open
+    service!.recordRepair({ attemptId: open2.receipt.attemptId, explanation: "Corrected explanation." });
+
+    // 3. Multiple criteria referencing the same claim (one met, one unmet -> observed wins) + explicit claim observation
+    const open3 = service!.open({
+      intentBinding: recommend("2027-02-01T00:00:00Z"),
+      promptText: "Third question with shared claim.",
+      criteria: [
+        { id: "mechanism", description: privateCriterion, claimIds: ["claim-shared"] },
+        { id: "tradeoff", description: secondCriterion, claimIds: ["claim-shared"] },
+      ],
+    });
+    if (open3.state.phase !== "awaiting_response") throw new Error("Expected awaiting_response");
+    service!.commitAnswer({ attemptId: open3.receipt.attemptId, responseText: "Partial answer.", expectedQuestionSeq: open3.state.currentQuestionSeq! });
+    const req3 = {
+      attemptId: open3.receipt.attemptId,
+      result: "partially_correct" as const,
+      metCriterionIds: ["mechanism"],
+      rationale: "Met mechanism but missed tradeoff.",
+      claimObservations: [{ claimId: "explicit-extra", criterionId: "tradeoff", disposition: "observed" as const }],
+    };
+    const res3 = service!.assess(req3);
+    expect(res3.receipt.replayed).toBe(false);
+    const proj3 = projection();
+    const card3 = reviewCard();
+
+    const replay3 = start().assess(req3);
+    expect(replay3.receipt.replayed).toBe(true);
+    expect(replay3.receipt.evidenceEventIds).toEqual(res3.receipt.evidenceEventIds);
+    expect(count("evidence_events")).toBe(3);
+    expect(count("review_events")).toBe(3);
+    expect(projection()).toEqual(proj3);
+    expect(reviewCard()).toEqual(card3);
+
+    // After revision on attempt 3, retrying assess must fail with EVIDENCE_REVISION_REQUIRED
+    service!.reviseEvidence({
+      evidenceEventId: res3.receipt.evidenceEventIds[0]!,
+      revisionAction: "invalidate",
+      reason: "Re-grading required.",
+    });
+    expect(() => service!.assess(req3)).toThrowError(expect.objectContaining({ code: "EVIDENCE_REVISION_REQUIRED" }));
   });
 
   it("runs the full repair, reconstruction, clarification, split, step, assistance, parking, and settings lifecycle directly in Core", () => {
