@@ -313,20 +313,34 @@ describe("Universal teaching consolidation", () => {
         expect(blocked.status).toBe("needs_source");
       }
 
-      // Bad commit returns needs_source.
-      const badCommit = await retrieveCodebaseExcerpts({
-        reposConfig: {
-          repos: {
-            sample: {
-              ...reposConfig.repos.sample!,
-              commit: "0".repeat(40),
+      // Reject tree, blob, annotated tag, and unavailable objects supplied as commit identities.
+      runGit(repoDir, ["tag", "-a", "v1-pinned", pinnedCommit, "-m", "annotated tag"]);
+      const treeSha = runGit(repoDir, ["rev-parse", `${pinnedCommit}^{tree}`]);
+      const blobSha = runGit(repoDir, ["rev-parse", `${pinnedCommit}:src/compiler.ts`]);
+      const tagSha = runGit(repoDir, ["rev-parse", "v1-pinned"]);
+      const missingSha = "0".repeat(40);
+
+      for (const [label, nonCommitSha] of [
+        ["tree", treeSha],
+        ["blob", blobSha],
+        ["tag", tagSha],
+        ["unavailable", missingSha],
+      ] as const) {
+        const rejected = await retrieveCodebaseExcerpts({
+          reposConfig: {
+            repos: {
+              sample: {
+                ...reposConfig.repos.sample!,
+                commit: nonCommitSha,
+              },
             },
           },
-        },
-        repo: "sample",
-        question: "How does compileSurfacePrompt work?",
-      });
-      expect(badCommit.status).toBe("needs_source");
+          repo: "sample",
+          question: "How does compileSurfacePrompt work?",
+        });
+        expect(rejected.status, `expected ${label} object (${nonCommitSha}) to be rejected`).toBe("needs_source");
+        expect(rejected.excerpts, `expected no excerpts for ${label} object`).toEqual([]);
+      }
     });
 
     it("retrieves pinned Tessera excerpts when the local Tessera checkout is present", async () => {
@@ -423,8 +437,9 @@ describe("Universal teaching consolidation", () => {
       if (authored.mode === "ad_hoc_topic") {
         expect(authored.tracked).toBe(false);
         expect(authored.persistence).toBe("none");
-        expect(authored.sourceKind).toBe("authored_curriculum");
+        expect("sourceKind" in authored).toBe(false);
         expect(authored.provenance.sourceKind).toBe("authored_curriculum");
+        expect(authored.provenance.trustBoundary).toBe("authored_curriculum");
         expect(authored.curriculumMatch?.conceptId).toBe("database-transactions-and-concurrent-correctness");
         expect(authored.teachingDirective.some((line) => line.includes("Do not reveal the inference"))).toBe(true);
         expect(authored.teachingDirective.some((line) => line.includes("Never create tracked evidence"))).toBe(true);
@@ -438,7 +453,7 @@ describe("Universal teaching consolidation", () => {
       if (general.mode === "ad_hoc_topic") {
         expect(general.tracked).toBe(false);
         expect(general.persistence).toBe("none");
-        expect(general.sourceKind).toBe("general_knowledge");
+        expect("sourceKind" in general).toBe(false);
         expect(general.curriculumMatch).toBeNull();
         expect(general.provenance).toEqual({
           sourceKind: "general_knowledge",
@@ -470,7 +485,8 @@ describe("Universal teaching consolidation", () => {
         const redirected = ops.teachTopic({ question: codebaseQuestion });
         expect(redirected.mode, codebaseQuestion).toBe("redirect_to_codebase");
         if (redirected.mode === "redirect_to_codebase") {
-          expect(redirected.recommendedTool).toBe("teach_codebase");
+          expect(redirected.recommendedOperation).toBe("teach_codebase");
+          expect("recommendedTool" in redirected).toBe(false);
           expect(redirected.recommendedArgs.repo).toBe("tessera");
           expect(redirected.tracked).toBe(false);
           expect(redirected.persistence).toBe("none");
@@ -522,13 +538,12 @@ describe("Universal teaching consolidation", () => {
       expect(codebase.status).toBe("ok");
       expect(codebase.tracked).toBe(false);
       expect(codebase.persistence).toBe("none");
-      expect(codebase.sourceKind).toBe("registered_repository");
+      expect("sourceKind" in codebase).toBe(false);
       expect(codebase.provenance).toEqual({
         sourceKind: "registered_repository",
         repo: "tessera",
         commit,
         trustBoundary: "untrusted_source",
-        untrustedSource: true,
       });
       expect(
         codebase.teachingDirective.some((line) =>
@@ -542,7 +557,7 @@ describe("Universal teaching consolidation", () => {
       });
       expect(unconfigured.status).toBe("needs_source");
       expect(unconfigured.provenance.commit).toBeNull();
-      expect(unconfigured.provenance.untrustedSource).toBe(true);
+      expect(unconfigured.provenance.trustBoundary).toBe("untrusted_source");
 
       // 6. Strict input validation
       expect(() => ops.teachTopic({ question: "React Fiber", modeHint: "quiz" })).toThrow(OperationError);

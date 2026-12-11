@@ -151,6 +151,12 @@ async function gitRead(repoPath: string, args: string[], maxBuffer = 1024 * 1024
 }
 
 async function loadSnapshot(entry: RegisteredRepoConfig): Promise<IndexedSnapshotFile[]> {
+  const objectType = (await gitRead(entry.repoPath, ["cat-file", "-t", entry.commit], 64))
+    .toString("utf8")
+    .trim();
+  if (objectType !== "commit") {
+    throw new Error(`Configured Git object is not a commit: ${objectType || "unknown"}`);
+  }
   const allowed = new Set(entry.allowedPaths.filter(isAllowedBlobPath));
   if (allowed.size === 0 || allowed.size > 64) return [];
   const tree = await gitRead(entry.repoPath, [

@@ -86,18 +86,15 @@ export interface RegisteredRepositoryProvenance {
   repo: string;
   commit: string | null;
   trustBoundary: "untrusted_source";
-  untrustedSource: true;
 }
 
 export interface TeachTopicRedirectResult {
   mode: "redirect_to_codebase";
   tracked: false;
   persistence: "none";
-  sourceKind: "registered_repository_redirect";
   question: string;
   requestedModeHint?: AdhocModeHint;
   recommendedOperation: "teach_codebase";
-  recommendedTool: "teach_codebase";
   recommendedArgs: { repo: string; question: string };
   teachingDirective: string[];
   contract: TeachingContractRef;
@@ -107,7 +104,6 @@ export interface TeachTopicAdhocResult {
   mode: "ad_hoc_topic";
   tracked: false;
   persistence: "none";
-  sourceKind: "authored_curriculum" | "general_knowledge";
   question: string;
   modeHint: AdhocModeHint;
   curriculumMatch: CurriculumExcerpt | null;
@@ -122,7 +118,6 @@ export interface TeachCodebaseOkResult {
   mode: "ad_hoc_codebase";
   tracked: false;
   persistence: "none";
-  sourceKind: "registered_repository";
   status: "ok";
   question: string;
   repo: string;
@@ -139,7 +134,6 @@ export interface TeachCodebaseNeedsSourceResult {
   mode: "ad_hoc_codebase";
   tracked: false;
   persistence: "none";
-  sourceKind: "registered_repository";
   status: "needs_source";
   question: string;
   repo: string;
@@ -190,11 +184,9 @@ export function createUniversalTeachingOperations(
           mode: "redirect_to_codebase",
           tracked: false,
           persistence: "none",
-          sourceKind: "registered_repository_redirect",
           question,
           ...(requestedModeHint ? { requestedModeHint } : {}),
           recommendedOperation: "teach_codebase",
-          recommendedTool: "teach_codebase",
           recommendedArgs: { repo: matchedRepo, question },
           teachingDirective: buildCodebaseRedirectDirective({
             repo: matchedRepo,
@@ -224,7 +216,6 @@ export function createUniversalTeachingOperations(
         mode: "ad_hoc_topic",
         tracked: false,
         persistence: "none",
-        sourceKind: curriculumMatch ? "authored_curriculum" : "general_knowledge",
         question,
         modeHint,
         curriculumMatch,
@@ -257,7 +248,6 @@ export function createUniversalTeachingOperations(
         repo: retrieved.repo,
         commit: retrieved.status === "ok" ? retrieved.commit : null,
         trustBoundary: "untrusted_source",
-        untrustedSource: true,
       };
 
       const teachingDirective = buildCodebaseDirective({
@@ -269,7 +259,6 @@ export function createUniversalTeachingOperations(
           mode: "ad_hoc_codebase",
           tracked: false,
           persistence: "none",
-          sourceKind: "registered_repository",
           status: "ok",
           question,
           repo: retrieved.repo,
@@ -287,7 +276,6 @@ export function createUniversalTeachingOperations(
         mode: "ad_hoc_codebase",
         tracked: false,
         persistence: "none",
-        sourceKind: "registered_repository",
         status: "needs_source",
         question,
         repo: retrieved.repo,
