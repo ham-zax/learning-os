@@ -1,33 +1,29 @@
 #!/usr/bin/env node
 /**
- * Thin stdio Model Context Protocol (MCP) server for Learning OS.
+ * Canonical stdio Model Context Protocol (MCP) server for Learning OS.
  *
- * Exposes 5 coarse-grained tools (`study_next`, `study_submit`, `study_help`,
- * `study_status`, `study_notes`) over newline-delimited JSON-RPC 2.0 stdio with
- * zero additional runtime dependencies.
+ * Uses the single LearningOsRuntime composition root and async JSON-RPC 2.0
+ * dispatcher shared with Streamable HTTP MCP.
  */
 import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { OperationError, serializeOperationError } from "./errors.js";
-import { callLearningOsTool, MCP_TOOLS } from "./mcp/tools.js";
-import type { McpToolRuntimeContext } from "./mcp/tools.js";
-import { resolveMcpRuntimeContextFromEnv } from "./runtime-config.js";
+import {
+  createLearningOsRuntime,
+  type LearningOsRuntime,
+  type LearningOsRuntimeOptions,
+} from "./runtime.js";
 
-const SERVER_INFO = {
-  name: "learning-os",
-  version: "0.1.0",
-};
-
-const SUPPORTED_PROTOCOL_VERSIONS = new Set([
+export const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   "2026-07-28",
   "2025-11-25",
   "2025-06-18",
   "2025-03-26",
   "2024-11-05",
 ]);
-const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
+export const DEFAULT_PROTOCOL_VERSION = "2025-11-25";
 
 export function loadPackagedSkillInstructions(): string {
   const skillPath = fileURLToPath(new URL("../skills/learning-os-teacher/SKILL.md", import.meta.url));
@@ -63,10 +59,10 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function handleJsonRpcMessage(
+export async function handleJsonRpcMessage(
   raw: unknown,
-  context: McpToolRuntimeContext = {},
-): JsonRpcResponse | null {
+  runtime: LearningOsRuntime,
+): Promise<JsonRpcResponse | null> {
   if (!isObject(raw) || raw.jsonrpc !== "2.0" || typeof raw.method !== "string") {
     return {
       jsonrpc: "2.0",
@@ -77,6 +73,21 @@ export function handleJsonRpcMessage(
 
   const hasId = Object.hasOwn(raw, "id") && raw.id !== undefined;
   const id = hasId ? (raw.id as string | number | null) : null;
+  if (hasId && typeof id !== "string" && !(typeof id === "number" && Number.isSafeInteger(id))) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id." },
+    };
+  }
+  if ("params" in raw && raw.params !== undefined && !isObject(raw.params)) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 params." },
+    };
+  }
+
   const method = raw.method;
   const params = isObject(raw.params) ? raw.params : {};
 
@@ -99,7 +110,10 @@ export function handleJsonRpcMessage(
           capabilities: {
             tools: {},
           },
-          serverInfo: SERVER_INFO,
+          serverInfo: {
+            name: "learning-os",
+            version: runtime.version,
+          },
           instructions: SERVER_INSTRUCTIONS,
         },
       };
@@ -113,7 +127,7 @@ export function handleJsonRpcMessage(
         jsonrpc: "2.0",
         id,
         result: {
-          tools: MCP_TOOLS,
+          tools: runtime.getTools(),
         },
       };
 
@@ -128,7 +142,7 @@ export function handleJsonRpcMessage(
       }
       const toolArgs = params.arguments ?? {};
       try {
-        const output = callLearningOsTool(toolName, toolArgs, context);
+        const output = await runtime.callTool(toolName, toolArgs);
         return {
           jsonrpc: "2.0",
           id,
@@ -165,33 +179,56 @@ export function handleJsonRpcMessage(
   }
 }
 
-export function startStdioServer(context: McpToolRuntimeContext = {}): void {
+export function startStdioServer(options: LearningOsRuntimeOptions = {}): { close: () => void } {
+  const runtime = createLearningOsRuntime(options);
   const rl = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
   });
 
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      const errResp: JsonRpcResponse = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error: invalid JSON." },
-      };
-      process.stdout.write(`${JSON.stringify(errResp)}\n`);
-      return;
-    }
+  // Serialize stdin line processing so writes remain ordered and safe.
+  let queue: Promise<void> = Promise.resolve();
+  let closed = false;
 
-    const response = handleJsonRpcMessage(parsed, context);
-    if (response !== null) {
-      process.stdout.write(`${JSON.stringify(response)}\n`);
-    }
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    rl.close();
+    runtime.close();
+  };
+
+  rl.on("line", (line) => {
+    queue = queue.then(async () => {
+      if (closed) return;
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        const errResp: JsonRpcResponse = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: invalid JSON." },
+        };
+        process.stdout.write(`${JSON.stringify(errResp)}\n`);
+        return;
+      }
+
+      const response = await handleJsonRpcMessage(parsed, runtime);
+      if (response !== null) {
+        process.stdout.write(`${JSON.stringify(response)}\n`);
+      }
+    });
   });
+
+  rl.once("close", () => {
+    void queue.finally(close);
+  });
+  process.once("SIGINT", close);
+  process.once("SIGTERM", close);
+
+  return { close };
 }
 
 function isDirectEntrypoint(): boolean {
@@ -206,5 +243,5 @@ function isDirectEntrypoint(): boolean {
 }
 
 if (isDirectEntrypoint()) {
-  startStdioServer(resolveMcpRuntimeContextFromEnv());
+  startStdioServer();
 }

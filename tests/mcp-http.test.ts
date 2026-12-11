@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { createConcept, createDatabase, createGoal, createTopic, setGoalObjective } from "../src/db/database.js";
 import { createLearningObjective } from "../src/kernel/foundation.js";
-import { createLearningOsHttpServer } from "../src/mcp-http.js";
+import { createLearningOsHttpServer, parseHostedHttpConfigFromEnv } from "../src/mcp-http.js";
 import { createProfile, selectProfile } from "../src/profile/index.js";
 
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -52,23 +52,44 @@ function seedManagedDataDir(): string {
   return dataDir;
 }
 
-describe("Learning OS Streamable HTTP MCP server", () => {
-  it("handles initialize, notification 202, tools/list, tools/call, SSE-only Accept, GET 405, DELETE 204, and blocks raw dbPath by default", async () => {
+describe("Learning OS canonical Streamable HTTP MCP server", () => {
+  it("handles initialize, notification 202, tools/list, tools/call, SSE-only Accept, Origin validation, and blocks raw dbPath", async () => {
     const dataDir = seedManagedDataDir();
-    const secretPath = "/secret-token-xyz/mcp";
+    const secretPath = "/secret-token-xyz-0123456789/mcp";
     const { baseUrl } = await startTestServer({
       endpointPath: secretPath,
-      context: { dataDir, knowledgeRoot },
+      allowedOrigins: ["https://allowed.example"],
+      runtimeOptions: { dataDir, knowledgeRoot },
     });
 
     // Wrong path returns 404; health returns 200
     expect((await fetch(`${baseUrl}/mcp`, { method: "POST", body: "{}" })).status).toBe(404);
-    expect((await fetch(`${baseUrl}/health`)).status).toBe(200);
+    const healthRes = await fetch(`${baseUrl}/health`);
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toMatchObject({ status: "ok", ready: true, service: "learning-os-mcp" });
 
-    // GET on MCP endpoint returns 405
+    // Origin checks: disallowed origin -> 403, allowed origin -> passes
+    expect(
+      (await fetch(`${baseUrl}${secretPath}`, {
+        method: "POST",
+        headers: { Origin: "https://evil.example", "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      })).status,
+    ).toBe(403);
+    expect(
+      (await fetch(`${baseUrl}${secretPath}`, {
+        method: "POST",
+        headers: { Origin: "https://allowed.example", "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      })).status,
+    ).toBe(200);
+
+    // GET on MCP endpoint returns 405; non-JSON content-type returns 415; unsupported Accept returns 406
     expect((await fetch(`${baseUrl}${secretPath}`, { method: "GET" })).status).toBe(405);
+    expect((await fetch(`${baseUrl}${secretPath}`, { method: "POST", headers: { "Content-Type": "text/plain" }, body: "{}" })).status).toBe(415);
+    expect((await fetch(`${baseUrl}${secretPath}`, { method: "POST", headers: { "Content-Type": "application/json", Accept: "text/plain" }, body: "{}" })).status).toBe(406);
 
-    // Initialize negotiates protocol version and sets Mcp-Session-Id + packaged instructions
+    // Initialize negotiates protocol version and sets MCP-Protocol-Version header
     const initRes = await fetch(`${baseUrl}${secretPath}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
@@ -76,57 +97,63 @@ describe("Learning OS Streamable HTTP MCP server", () => {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { protocolVersion: "2025-06-18" },
+        params: { protocolVersion: "2025-11-25" },
       }),
     });
     expect(initRes.status).toBe(200);
-    const sessionId = initRes.headers.get("mcp-session-id");
-    expect(sessionId).toBeTruthy();
+    expect(initRes.headers.get("mcp-protocol-version")).toBe("2025-11-25");
     const initBody = (await initRes.json()) as { result: { protocolVersion: string; instructions: string } };
-    expect(initBody.result.protocolVersion).toBe("2025-06-18");
-    expect(initBody.result.instructions).toContain("study_next");
+    expect(initBody.result.protocolVersion).toBe("2025-11-25");
+    expect(initBody.result.instructions.length).toBeGreaterThan(50);
 
-    // Notification returns 202 Accepted with empty body
+    // Notification returns 202 Accepted
     const notifRes = await fetch(`${baseUrl}${secretPath}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Mcp-Session-Id": sessionId! },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
     });
     expect(notifRes.status).toBe(202);
 
-    // tools/list returns all 5 tools
+    // tools/list returns the canonical unified public contract
     const listRes = await fetch(`${baseUrl}${secretPath}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Mcp-Session-Id": sessionId! },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
     });
     const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
     expect(listBody.result.tools.map((t) => t.name)).toEqual([
-      "study_next",
-      "study_submit",
-      "study_help",
+      "teach_topic",
+      "teach_codebase",
+      "study_resume",
+      "study_open",
+      "study_respond",
+      "study_assess",
+      "study_assist",
+      "study_repair",
+      "study_lifecycle",
       "study_status",
+      "study_settings",
       "study_notes",
     ]);
 
-    // Managed profile study_next works
+    // Managed profile study_resume works through the canonical runtime
     const nextRes = await fetch(`${baseUrl}${secretPath}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Mcp-Session-Id": sessionId! },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 3,
         method: "tools/call",
-        params: { name: "study_next", arguments: { profile: "demo", oneEpisode: true } },
+        params: { name: "study_resume", arguments: { profile: "demo", oneEpisode: true } },
       }),
     });
     const nextBody = (await nextRes.json()) as { result: { content: Array<{ text: string }> } };
     expect(JSON.parse(nextBody.result.content[0]!.text)).toMatchObject({
       profile: "demo",
-      continuation: { kind: "recommend", item: { objectiveId: "js-closures:explain" } },
+      state: { phase: "recommendation", intent: { objectiveId: "js-closures:explain" } },
     });
 
-    // Direct dbPath is rejected over HTTP by default
+    // Direct dbPath is rejected strictly by schema validation
     const rawDbRes = await fetch(`${baseUrl}${secretPath}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -139,7 +166,7 @@ describe("Learning OS Streamable HTTP MCP server", () => {
     });
     const rawDbBody = (await rawDbRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
     expect(rawDbBody.result.isError).toBe(true);
-    expect(rawDbBody.result.content[0]!.text).toContain("Direct dbPath access is disabled");
+    expect(JSON.parse(rawDbBody.result.content[0]!.text)).toMatchObject({ code: "INVALID_ARGUMENT" });
 
     // SSE-only Accept wraps JSON-RPC response in text/event-stream
     const sseRes = await fetch(`${baseUrl}${secretPath}`, {
@@ -149,18 +176,17 @@ describe("Learning OS Streamable HTTP MCP server", () => {
     });
     expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
     expect(await sseRes.text()).toContain('data: {"jsonrpc":"2.0","id":5,"result":{}}');
-
-    // DELETE closes session with 204
-    expect((await fetch(`${baseUrl}${secretPath}`, { method: "DELETE", headers: { "Mcp-Session-Id": sessionId! } })).status).toBe(204);
   });
 
-  it("enforces Bearer auth when configured and rejects invalid JSON with 400", async () => {
+  it("enforces Bearer auth, rejects invalid JSON with 400, and enforces strong hosted env config", async () => {
+    const dataDir = seedManagedDataDir();
     const { baseUrl } = await startTestServer({
       endpointPath: "/mcp",
-      bearerToken: "top-secret-bearer",
+      bearerToken: "top-secret-bearer-token-1234567890",
+      runtimeOptions: { dataDir, knowledgeRoot },
     });
 
-    expect((await fetch(`${baseUrl}/mcp`, { method: "POST", body: "{}" })).status).toBe(401);
+    expect((await fetch(`${baseUrl}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status).toBe(401);
     expect(
       (
         await fetch(`${baseUrl}/mcp`, {
@@ -173,17 +199,36 @@ describe("Learning OS Streamable HTTP MCP server", () => {
 
     const badJson = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
-      headers: { Authorization: "Bearer top-secret-bearer", "Content-Type": "application/json" },
+      headers: { Authorization: "Bearer top-secret-bearer-token-1234567890", "Content-Type": "application/json" },
       body: "{not-json",
     });
     expect(badJson.status).toBe(400);
 
     const okPing = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
-      headers: { Authorization: "Bearer top-secret-bearer", "Content-Type": "application/json" },
+      headers: { Authorization: "Bearer top-secret-bearer-token-1234567890", "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
     });
     expect(okPing.status).toBe(200);
     expect(await okPing.json()).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+
+    // Hosted env config requires strong bearer token or path secret and exact HTTPS origins
+    expect(() => parseHostedHttpConfigFromEnv({})).toThrow(/BEARER_TOKEN|PATH_SECRET/);
+    expect(() => parseHostedHttpConfigFromEnv({ LEARNING_OS_MCP_BEARER_TOKEN: "short" })).toThrow(/24/);
+    expect(() => parseHostedHttpConfigFromEnv({
+      LEARNING_OS_MCP_BEARER_TOKEN: "top-secret-bearer-token-1234567890",
+      LEARNING_OS_MCP_ALLOWED_ORIGINS: "http://insecure.example",
+    })).toThrow(/HTTPS/);
+    expect(() => parseHostedHttpConfigFromEnv({
+      LEARNING_OS_MCP_PATH_SECRET: "secret-path-segment-0123456789",
+      LEARNING_OS_MCP_PATH: "/mcp",
+    })).toThrow(/configured path secret/);
+    expect(parseHostedHttpConfigFromEnv({
+      LEARNING_OS_MCP_PATH_SECRET: "secret-path-segment-0123456789",
+      LEARNING_OS_MCP_ALLOWED_ORIGINS: "https://chat.example",
+    })).toMatchObject({
+      endpointPath: "/secret-path-segment-0123456789/mcp",
+      allowedOrigins: ["https://chat.example"],
+    });
   });
 });

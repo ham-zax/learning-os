@@ -4,18 +4,17 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { createTeacherWorkspace } from "../src/workspace.js";
-import { callLearningOsTool } from "../src/mcp/tools.js";
+import { createLearningOsRuntime, type LearningOsRuntime } from "../src/runtime.js";
 import { openProfileDatabase } from "../src/profile/index.js";
-import { createTrackedOperations } from "../src/operations/tracked-operations.js";
 import type { OnboardingIntake } from "../src/onboarding/types.js";
 
 const knowledgeRoot = resolve(fileURLToPath(new URL("../knowledge", import.meta.url)));
 let root: string;
-let operations: ReturnType<typeof createTrackedOperations> | undefined;
+let runtime: LearningOsRuntime | undefined;
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), "learning-os-economics-")); });
-afterEach(() => { operations?.close(); operations = undefined; rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { runtime?.close(); runtime = undefined; rmSync(root, { recursive: true, force: true }); });
 
-it("provisions a custom non-technical subject and preserves assistance, commitment, review and continuation semantics", () => {
+it("provisions a custom non-technical subject and preserves assistance, commitment, review and continuation semantics", async () => {
   const dataDir = join(root, "data");
   const context = { dataDir, knowledgeRoot };
   const workspace = createTeacherWorkspace(context);
@@ -36,9 +35,10 @@ it("provisions a custom non-technical subject and preserves assistance, commitme
   expect(workspace.listProfiles()).toEqual([]);
   workspace.applyConfirmedOnboarding(apply);
   const profile = "economics";
-  operations = createTrackedOperations({ ...context, coreRevision: "economics-fixture", bindingStorePath: join(dataDir, "intent-bindings.json") });
-  const tool = (name: string, args: Record<string, unknown> = {}) => callLearningOsTool(name, { profile, ...args }, context);
-  expect(tool("study_status")).toMatchObject({ profile, goal: { totalActiveObjectives: 4, byReadiness: { unknown: 4 } }, dueCount: 0 });
+  runtime = createLearningOsRuntime({ ...context, coreRevision: "economics-fixture", bindingStorePath: join(dataDir, "intent-bindings.json") });
+  const operations = runtime.tracked;
+  const tool = (name: string, args: Record<string, unknown> = {}) => runtime!.callTool(name, { profile, ...args });
+  expect(await tool("study_status")).toMatchObject({ profile, goal: { totalActiveObjectives: 4, byReadiness: { unknown: 4 } }, dueCount: 0 });
   const prompts: Record<string, [string, string]> = {
     "inflation-and-purchasing-power": ["What happens to purchasing power when prices rise but income stays fixed?", "The same nominal income buys fewer goods as prices rise."],
     "price-elasticity": ["What does elastic demand mean?", "Quantity demanded changes proportionally more than price."],
@@ -66,7 +66,7 @@ it("provisions a custom non-technical subject and preserves assistance, commitme
     if (assistance === "exposed") operations.teachFirst({ profile, attemptId, requestText: "Explain the answer first (synthetic fixture).", exposureType: "solution_walkthrough", explanation: response });
     if (assistance === "hinted") operations.recordHint({ profile, attemptId, level: 3 });
     const answer = { profile, attemptId, expectedQuestionSeq: questionSeq, responseText: response };
-    expect(() => operations!.commitAnswer({ ...answer, expectedQuestionSeq: 999 })).toThrow();
+    expect(() => operations.commitAnswer({ ...answer, expectedQuestionSeq: 999 })).toThrow();
     const committed = operations.commitAnswer(answer);
     expect(committed.state.phase).toBe("awaiting_assessment");
     expect(operations.commitAnswer(answer).receipt.alreadySubmitted).toBe(true);
@@ -92,6 +92,6 @@ it("provisions a custom non-technical subject and preserves assistance, commitme
     expect(db.prepare("SELECT objective_id FROM review_cards").get()).toEqual({ objective_id: results[2]!.objectiveId });
     expect(db.pragma("foreign_key_check")).toEqual([]);
   } finally { db.close(); }
-  expect(tool("study_status")).toMatchObject({ goal: { byReadiness: { unknown: 1, exposed: 1, guided: 2, independent: 0 } } });
+  expect(await tool("study_status")).toMatchObject({ goal: { byReadiness: { unknown: 1, exposed: 1, guided: 2, independent: 0 } } });
   expect(operations.resume({ profile, oneEpisode: true }).state).toMatchObject({ phase: "recommendation" });
 });

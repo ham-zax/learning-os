@@ -6,7 +6,8 @@ import { createDatabase, createProblem, createSession } from "../src/db/database
 import { getAttempt, getChallenge, openAttempt, registerChallenge } from "../src/kernel/foundation.js";
 import { advanceAttemptSubquestion, answerAttemptSubquestion, getAttemptSubquestions, getSessionQuestionPresentation, openAttemptSubquestion } from "../src/kernel/questions.js";
 import { assessDesignDrill, resumeDesignDrill, startDesignDrill, submitDesignResponse } from "../src/interview/system-design.js";
-import { callLearningOsTool } from "../src/mcp/tools.js";
+import { createProfile, openProfileDatabase, selectProfile } from "../src/profile/index.js";
+import { createLearningOsRuntime } from "../src/runtime.js";
 import { getStudyContinuation } from "../src/study/continuation.js";
 import { CONCEPT_ID, GOAL_ID, createKernelFixture } from "./helpers/kernel-fixture.js";
 
@@ -123,21 +124,40 @@ describe("adaptive durable design interview", () => {
     } finally { db.close(); }
   });
 
-  it("exposes explicit probes through the existing Repo tool and continuation, not through a new tool", () => {
+  it("exposes explicit probes through the canonical runtime, not through a new tool", async () => {
     const root = mkdtempSync(join(tmpdir(), "learning-os-design-tool-"));
-    const path = join(root, "tutor.db");
+    const dataDir = join(root, "data");
+    createProfile({ id: "design", displayName: "Design" }, { dataDir });
+    selectProfile("design", { dataDir });
+    const path = join(dataDir, "profiles", "design", "tutor.db");
     const { db } = createKernelFixture(path);
+    addProblem(db);
+    const state = startDesignDrill(db, { problemId: "design-problem" });
+    db.close();
+    const runtime = createLearningOsRuntime({ dataDir });
     try {
-      addProblem(db);
-      const state = startDesignDrill(db, { problemId: "design-problem" });
-      const resume = callLearningOsTool("study_next", { dbPath: path, goalId: GOAL_ID }) as { continuation: { commitment: { designInterviewProbes?: boolean }; allowedActions: string[] }; teachingGuidance: { situations: string[] } };
-      expect(resume.continuation.commitment.designInterviewProbes).toBe(true);
-      expect(resume.continuation.allowedActions).toContain("advance_step");
-      expect(resume.teachingGuidance.situations).toContain("design_interview");
-      const reply = callLearningOsTool("study_submit", { dbPath: path, action: "advance_step", attemptId: state.attemptId, expectedQuestionSeq: state.pendingQuestion!.seq, responseText: "Log with workers.", interactionKind: "design_probe", nextQuestion: { promptText: "What happens when workers cannot keep up?" } });
-      expect(reply).toMatchObject({ operationReceipt: { alreadyAdvanced: false }, presentation: { promptText: "What happens when workers cannot keep up?" } });
-      expect(evidenceCount(db)).toEqual({ count: 0 });
-    } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+      const resume = await runtime.callTool("study_resume", { profile: "design", goalId: GOAL_ID }) as { state: { phase: string; designInterviewProbes?: boolean }; teachingGuidance?: { situations: string[] } };
+      expect(resume.state.phase).toBe("awaiting_response");
+      expect(resume.state.designInterviewProbes).toBe(true);
+      expect(resume.teachingGuidance?.situations).toContain("design_interview");
+      const reply = await runtime.callTool("study_respond", {
+        profile: "design",
+        action: "advance_step",
+        attemptId: state.attemptId,
+        expectedQuestionSeq: state.pendingQuestion!.seq,
+        responseText: "Log with workers.",
+        interactionKind: "design_probe",
+        nextPromptText: "What happens when workers cannot keep up?",
+      });
+      expect(reply).toMatchObject({
+        receipt: { alreadyAdvanced: false },
+        state: { phase: "awaiting_response", prompt: { question: "What happens when workers cannot keep up?" } },
+      });
+      const checkDb = openProfileDatabase("design", { dataDir });
+      try {
+        expect(evidenceCount(checkDb)).toEqual({ count: 0 });
+      } finally { checkDb.close(); }
+    } finally { runtime.close(); rmSync(root, { recursive: true, force: true }); }
   });
 
   it("strict design mocks still forbid design_probe and ordinary stepwise decomposition", () => {

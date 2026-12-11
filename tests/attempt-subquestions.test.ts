@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDatabase, createSession } from "../src/db/database.js";
-import { callLearningOsTool } from "../src/mcp/tools.js";
+import { commitAttemptResponse } from "../src/kernel/foundation.js";
 import { createTeacherKernel } from "../src/teacher.js";
 import { createKernelFixture, GOAL_ID, OBJECTIVE_ID } from "./helpers/kernel-fixture.js";
 
@@ -96,26 +96,27 @@ describe("durable attempt subquestions", () => {
       evaluatorType: "agent", assessmentBasis: "frozen_rubric",
       objectiveResults: [{ objectiveId: OBJECTIVE_ID, result: "partially_correct", criteriaMet: ["binding"], criteriaUnmet: ["prediction"], rationale: "Missing prediction." }],
     };
-    expect(() => callLearningOsTool("study_submit", { dbPath, action: "assess", attemptId: id, questionSeq: first.seq, responseText: partial, assessment }))
+    expect(() => kernel.submitAndAssess(id, { response: { questionSeq: first.seq, responseText: partial }, assessment: assessment as Parameters<typeof kernel.recordAssessment>[1] }))
       .toThrow(/unattempted frozen criteria/);
     expect(db.prepare("SELECT response_text, submitted_at FROM attempts WHERE id = ?").get(id)).toEqual({ response_text: null, submitted_at: null });
     expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(first.seq)).toEqual({ response_text: null });
-    const advanceArgs = { dbPath, action: "advance_step", attemptId: id, expectedQuestionSeq: first.seq, responseText: partial,
-      nextQuestion: { questionChunking: "atomic", scopeCriterionId: "prediction", scopeNote: "Predict the value", promptText: "What count is returned?" } };
-    const advanced = callLearningOsTool("study_submit", advanceArgs) as { presentation: { seq: number } };
+    const advanceArgs = { expectedQuestionSeq: first.seq, responseText: partial,
+      nextQuestion: { questionChunking: "atomic" as const, scopeCriterionId: "prediction", scopeNote: "Predict the value", promptText: "What count is returned?" } };
+    const advanced = kernel.advanceAttemptSubquestion(id, advanceArgs);
+    if (advanced.presentation.kind !== "question") throw new Error("Expected question presentation");
     const secondSeq = advanced.presentation.seq;
     expect(advanced).toMatchObject({ operationReceipt: { answeredSeq: first.seq, openedSeq: secondSeq, alreadyAdvanced: false } });
-    expect(() => callLearningOsTool("study_submit", { ...advanceArgs, responseText: "different" })).toThrow(/different transition/);
-    const replay = callLearningOsTool("study_submit", advanceArgs);
+    expect(() => kernel.advanceAttemptSubquestion(id, { ...advanceArgs, responseText: "different" })).toThrow(/different transition/);
+    const replay = kernel.advanceAttemptSubquestion(id, advanceArgs);
     expect(replay).toMatchObject({ operationReceipt: { answeredSeq: first.seq, openedSeq: secondSeq, alreadyAdvanced: true }, presentation: { seq: secondSeq } });
     expect(db.prepare("SELECT COUNT(*) AS n FROM evidence_events WHERE attempt_id = ?").get(id)).toEqual({ n: 0 });
-    const commitArgs = { dbPath, action: "commit", attemptId: id, questionSeq: secondSeq, responseText: "1" };
-    expect(() => callLearningOsTool("study_submit", { ...commitArgs, questionSeq: first.seq })).toThrow(/exact pending/);
-    expect(() => callLearningOsTool("study_submit", { ...commitArgs, questionSeq: undefined })).toThrow(/exact pending/);
-    expect(callLearningOsTool("study_submit", commitArgs)).toMatchObject({ alreadySubmitted: false });
-    expect(callLearningOsTool("study_submit", commitArgs)).toMatchObject({ alreadySubmitted: true });
-    expect(() => callLearningOsTool("study_submit", { ...commitArgs, responseText: "2" })).toThrow(/different response/);
-    expect(() => callLearningOsTool("study_submit", { ...commitArgs, questionSeq: undefined })).toThrow(/exact final/);
+    const commitArgs = { questionSeq: secondSeq, responseText: "1" };
+    expect(() => commitAttemptResponse(db, id, { ...commitArgs, questionSeq: first.seq })).toThrow(/exact pending/);
+    expect(() => commitAttemptResponse(db, id, { ...commitArgs, questionSeq: undefined })).toThrow(/exact pending/);
+    expect(commitAttemptResponse(db, id, commitArgs)).toMatchObject({ alreadySubmitted: false });
+    expect(commitAttemptResponse(db, id, commitArgs)).toMatchObject({ alreadySubmitted: true });
+    expect(() => commitAttemptResponse(db, id, { ...commitArgs, responseText: "2" })).toThrow(/different response/);
+    expect(() => commitAttemptResponse(db, id, { ...commitArgs, questionSeq: undefined })).toThrow(/exact final/);
     expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(first.seq)).toEqual({ response_text: partial });
     expect(db.prepare("SELECT response_text FROM attempt_subquestions WHERE seq = ?").get(secondSeq)).toEqual({ response_text: "1" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM evidence_events WHERE attempt_id = ?").get(id)).toEqual({ n: 0 });

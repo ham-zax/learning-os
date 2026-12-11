@@ -10,8 +10,8 @@ import { resolveConceptFile } from "../src/knowledge/resolve-concept-file.js";
 import { resolveContainedPath } from "../src/knowledge/safe-path.js";
 import { getScaffoldMaterial, listScaffoldPacks } from "../src/knowledge/scaffolds.js";
 import { validateManifest } from "../src/knowledge/validator.js";
-import { callLearningOsTool } from "../src/mcp/tools.js";
 import { loadKnowledgeCatalog } from "../src/onboarding/catalog.js";
+import { createTeacherKernel } from "../src/teacher.js";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const knowledgeRoot = join(repoRoot, "knowledge");
@@ -67,15 +67,17 @@ async function verifyManagedProfilePaths(): Promise<number> {
       try {
         const smokeDbPath = join(smokeDir, "tutor.db");
         await db.backup(smokeDbPath);
-        for (const goal of goals) {
-          const next = callLearningOsTool(
-            "study_next",
-            { dbPath: smokeDbPath, goalId: goal.id, oneEpisode: true },
-            { knowledgeRoot },
-          ) as { continuation?: { kind?: string } };
-          if (!next.continuation || !["resume", "recommend", "no_action"].includes(String(next.continuation.kind))) {
-            throw new Error(`Profile ${entry.name} goal ${goal.id} study_next returned unexpected state.`);
+        const smokeDb = new Database(smokeDbPath);
+        try {
+          const kernel = createTeacherKernel(smokeDb, { knowledgeRoot });
+          for (const goal of goals) {
+            const continuation = kernel.getStudyContinuation({ goalId: goal.id, oneEpisode: true });
+            if (!["resume", "recommend", "no_action"].includes(String(continuation.kind))) {
+              throw new Error(`Profile ${entry.name} goal ${goal.id} getStudyContinuation returned unexpected state.`);
+            }
           }
+        } finally {
+          smokeDb.close();
         }
       } finally {
         rmSync(smokeDir, { recursive: true, force: true });

@@ -1,21 +1,27 @@
 #!/usr/bin/env node
 /**
- * Streamable HTTP Model Context Protocol (MCP) server for Learning OS.
+ * Canonical Streamable HTTP Model Context Protocol (MCP) server for Learning OS.
  *
- * Wraps the shared 5-tool JSON-RPC handler (`handleJsonRpcMessage`) over Node's
- * built-in `node:http` server with zero runtime dependencies so remote clients
- * (Gemini custom Connected Apps, ChatGPT, MCP Inspector, etc.) can connect over
- * HTTPS via a reverse proxy such as Caddy.
+ * Uses the shared LearningOsRuntime composition root and async JSON-RPC 2.0
+ * dispatcher (`handleJsonRpcMessage`) with strict hosted transport safeguards:
+ * mandatory strong auth (bearer token or secret path), Origin validation,
+ * Content-Type/Accept/MCP-Protocol-Version negotiation, 1 MiB body limit,
+ * safe error serialization, and coordinated runtime/journal shutdown.
  */
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { handleJsonRpcMessage } from "./mcp-server.js";
-import type { McpToolRuntimeContext } from "./mcp/tools.js";
-import { resolveMcpRuntimeContextFromEnv } from "./runtime-config.js";
+import {
+  handleJsonRpcMessage,
+  SUPPORTED_PROTOCOL_VERSIONS,
+} from "./mcp-server.js";
+import {
+  createLearningOsRuntime,
+  type LearningOsRuntime,
+  type LearningOsRuntimeOptions,
+} from "./runtime.js";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 3090;
@@ -27,16 +33,93 @@ export interface McpHttpServerOptions {
   port?: number;
   endpointPath?: string;
   bearerToken?: string;
-  context?: McpToolRuntimeContext;
+  allowedOrigins?: readonly string[];
+  /** Provide an existing runtime (caller owns lifecycle) or runtime options (server owns lifecycle). */
+  runtime?: LearningOsRuntime;
+  runtimeOptions?: LearningOsRuntimeOptions;
 }
 
-function normalizeEndpointPath(rawPath: string): string {
+export interface HostedHttpEnvConfig {
+  host: string;
+  port: number;
+  endpointPath: string;
+  bearerToken?: string;
+  allowedOrigins: string[];
+  runtimeOptions: LearningOsRuntimeOptions;
+}
+
+export function normalizeEndpointPath(rawPath = DEFAULT_ENDPOINT_PATH): string {
   const trimmed = rawPath.trim();
   if (!trimmed) return DEFAULT_ENDPOINT_PATH;
   const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  return withLeading.length > 1 && withLeading.endsWith("/")
+  const normalized = withLeading.length > 1 && withLeading.endsWith("/")
     ? withLeading.slice(0, -1)
     : withLeading;
+  if (!/^\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/iu.test(normalized) || normalized === "/health") {
+    throw new Error("Invalid MCP endpoint path.");
+  }
+  return normalized;
+}
+
+export function parseHostedHttpConfigFromEnv(env: NodeJS.ProcessEnv = process.env): HostedHttpEnvConfig {
+  const host = env.LEARNING_OS_MCP_HOST?.trim() || DEFAULT_HOST;
+  const rawPort = env.LEARNING_OS_MCP_PORT?.trim();
+  const port = rawPort ? Number(rawPort) : DEFAULT_PORT;
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid LEARNING_OS_MCP_PORT: ${String(rawPort)}`);
+  }
+
+  const bearerToken = env.LEARNING_OS_MCP_BEARER_TOKEN?.trim() || undefined;
+  const pathSecret = env.LEARNING_OS_MCP_PATH_SECRET?.trim() || undefined;
+  if (bearerToken && !/^[A-Za-z0-9_~.+/=-]{24,}$/u.test(bearerToken)) {
+    throw new Error("LEARNING_OS_MCP_BEARER_TOKEN must be at least 24 safe characters.");
+  }
+  if (pathSecret && !/^[A-Za-z0-9_-]{24,}$/u.test(pathSecret)) {
+    throw new Error("LEARNING_OS_MCP_PATH_SECRET must be at least 24 URL-safe characters.");
+  }
+  if (!bearerToken && !pathSecret) {
+    throw new Error("Set a strong LEARNING_OS_MCP_BEARER_TOKEN or LEARNING_OS_MCP_PATH_SECRET before starting the HTTP MCP server.");
+  }
+
+  const allowedOrigins = (env.LEARNING_OS_MCP_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  for (const value of allowedOrigins) {
+    let parsedOrigin: string;
+    try {
+      parsedOrigin = new URL(value).origin;
+    } catch {
+      throw new Error("LEARNING_OS_MCP_ALLOWED_ORIGINS must contain valid exact HTTPS origins.");
+    }
+    if (!value.startsWith("https://") || parsedOrigin !== value) {
+      throw new Error("LEARNING_OS_MCP_ALLOWED_ORIGINS must contain exact HTTPS origins.");
+    }
+  }
+
+  const rawEndpointPath = env.LEARNING_OS_MCP_PATH?.trim()
+    ? env.LEARNING_OS_MCP_PATH.trim()
+    : pathSecret
+      ? `/${pathSecret}/mcp`
+      : DEFAULT_ENDPOINT_PATH;
+
+  const endpointPath = normalizeEndpointPath(rawEndpointPath);
+  if (!bearerToken && endpointPath !== `/${pathSecret}/mcp`) {
+    throw new Error("Without a bearer token the MCP path must be /<configured path secret>/mcp.");
+  }
+
+  return {
+    host,
+    port,
+    endpointPath,
+    bearerToken,
+    allowedOrigins,
+    runtimeOptions: { env },
+  };
+}
+
+function rpcError(code: number, message: string, id: string | number | null = null) {
+  return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
 function constantTimeEquals(left: string, right: string): boolean {
@@ -50,9 +133,27 @@ function isAuthorized(req: IncomingMessage, bearerToken?: string): boolean {
   if (!bearerToken) return true;
   const header = req.headers.authorization;
   if (typeof header !== "string") return false;
-  const match = header.match(/^Bearer\s+(.+)$/iu);
+  const match = /^Bearer ([^\s,]+)$/iu.exec(header);
   if (!match) return false;
-  return constantTimeEquals(match[1]!.trim(), bearerToken);
+  return constantTimeEquals(match[1]!, bearerToken);
+}
+
+function acceptsMediaType(header: string | undefined, mediaType: string): boolean {
+  if (header === undefined) return true;
+  const [family] = mediaType.split("/");
+  const ranks = [mediaType, `${family}/*`, "*/*"];
+  let rank = ranks.length;
+  let quality = 0;
+  for (const range of header.toLowerCase().split(",")) {
+    const [media, ...params] = range.trim().split(";").map((part) => part.trim());
+    const index = ranks.indexOf(media ?? "");
+    if (index < 0 || index > rank) continue;
+    const q = Number(params.find((part) => part.startsWith("q="))?.slice(2) ?? "1");
+    if (index < rank) quality = 0;
+    rank = index;
+    if (Number.isFinite(q) && q > 0 && q <= 1) quality = Math.max(quality, q);
+  }
+  return quality > 0;
 }
 
 function readBody(req: IncomingMessage, limitBytes: number): Promise<string> {
@@ -73,251 +174,232 @@ function readBody(req: IncomingMessage, limitBytes: number): Promise<string> {
       chunks.push(chunk);
     });
 
-    req.on("end", () => {
+    req.once("end", () => {
       if (settled) return;
       settled = true;
-      resolveBody(Buffer.concat(chunks).toString("utf8"));
+      try {
+        resolveBody(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+      } catch {
+        rejectBody(Object.assign(new Error("Invalid UTF-8 request body."), { statusCode: 400 }));
+      }
     });
 
-    req.on("error", (err) => {
+    req.once("error", (err) => {
       if (settled) return;
       settled = true;
       rejectBody(err);
     });
+
+    req.once("aborted", () => {
+      if (settled) return;
+      settled = true;
+      rejectBody(Object.assign(new Error("Request disconnected."), { statusCode: 400 }));
+    });
   });
 }
 
-function sendJson(
+function sendResponse(
   res: ServerResponse,
   statusCode: number,
-  payload: unknown,
+  body?: string,
   extraHeaders: Record<string, string> = {},
 ): void {
-  const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
-    "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Robots-Tag": "noindex, nofollow",
+    ...(body === undefined ? {} : { "Content-Type": "application/json; charset=utf-8" }),
     ...extraHeaders,
   });
   res.end(body);
 }
 
-function wantsSseOnly(req: IncomingMessage): boolean {
-  const accept = typeof req.headers.accept === "string" ? req.headers.accept.toLowerCase() : "";
-  return accept.includes("text/event-stream") && !accept.includes("application/json") && !accept.includes("*/*");
-}
-
-function sendMcpPayload(
-  req: IncomingMessage,
-  res: ServerResponse,
-  payload: unknown,
-  extraHeaders: Record<string, string> = {},
-): void {
-  if (wantsSseOnly(req)) {
-    const body = `event: message\ndata: ${JSON.stringify(payload)}\n\n`;
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Robots-Tag": "noindex, nofollow",
-      ...extraHeaders,
-    });
-    res.end(body);
-    return;
-  }
-  sendJson(res, 200, payload, extraHeaders);
-}
-
 export function createLearningOsHttpServer(options: McpHttpServerOptions = {}): Server {
   const endpointPath = normalizeEndpointPath(options.endpointPath ?? DEFAULT_ENDPOINT_PATH);
   const bearerToken = options.bearerToken?.trim() || undefined;
-  const runtimeContext: McpToolRuntimeContext = {
-    allowDbPath: false,
-    ...options.context,
-  };
-  const activeSessions = new Set<string>();
+  const allowedOrigins = new Set(options.allowedOrigins ?? []);
+  const ownsRuntime = !options.runtime;
+  const runtime = options.runtime ?? createLearningOsRuntime(options.runtimeOptions);
 
-  return createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const pathname =
-      url.pathname.length > 1 && url.pathname.endsWith("/")
-        ? url.pathname.slice(0, -1)
-        : url.pathname;
-
-    if (req.method === "GET" && pathname === "/health") {
-      sendJson(res, 200, { status: "ok", service: "learning-os-mcp" });
-      return;
-    }
-
-    if (pathname !== endpointPath) {
-      sendJson(res, 404, { error: "Not found" });
-      return;
-    }
-
-    if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        Allow: "POST, DELETE, OPTIONS",
-        "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
-        "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version",
-      });
-      res.end();
-      return;
-    }
-
-    if (!isAuthorized(req, bearerToken)) {
-      sendJson(res, 401, { error: "Unauthorized" }, { "WWW-Authenticate": 'Bearer realm="learning-os-mcp"' });
-      return;
-    }
-
-    if (req.method === "GET") {
-      res.writeHead(405, {
-        Allow: "POST, DELETE, OPTIONS",
-        "Content-Type": "application/json; charset=utf-8",
-      });
-      res.end(JSON.stringify({ error: "Method Not Allowed: server does not open standalone SSE streams." }));
-      return;
-    }
-
-    if (req.method === "DELETE") {
-      const sessionId = req.headers["mcp-session-id"];
-      if (typeof sessionId === "string") {
-        activeSessions.delete(sessionId);
+  const server = createServer(async (req, res) => {
+    try {
+      const rawUrl = req.url ?? "/";
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+        sendResponse(res, 400, JSON.stringify(rpcError(-32600, "Invalid request target.")));
+        return;
       }
-      res.writeHead(204, { "Cache-Control": "no-store" });
-      res.end();
-      return;
-    }
+      const pathname = rawUrl.split("?", 1)[0]!.replace(/\/$/u, "") || "/";
 
-    if (req.method !== "POST") {
-      res.writeHead(405, {
-        Allow: "POST, DELETE, OPTIONS",
-        "Content-Type": "application/json; charset=utf-8",
-      });
-      res.end(JSON.stringify({ error: "Method Not Allowed" }));
-      return;
-    }
+      const origin = req.headers.origin;
+      if (typeof origin === "string" && !allowedOrigins.has(origin)) {
+        sendResponse(res, 403, JSON.stringify(rpcError(-32600, "Origin is not allowed.")));
+        return;
+      }
 
-    let rawBody: string;
-    try {
-      rawBody = await readBody(req, MAX_BODY_BYTES);
-    } catch (err) {
-      const statusCode =
-        typeof err === "object" && err !== null && "statusCode" in err
-          ? Number((err as { statusCode: unknown }).statusCode)
-          : 400;
-      sendJson(res, statusCode, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32600, message: err instanceof Error ? err.message : "Failed to read request body." },
-      });
-      return;
-    }
+      if (req.method === "GET" && pathname === "/health") {
+        sendResponse(res, 200, JSON.stringify({
+          status: "ok",
+          ready: true,
+          service: "learning-os-mcp",
+          version: runtime.version,
+          coreRevision: runtime.coreRevision,
+          contractVersion: runtime.contract.version,
+        }));
+        return;
+      }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawBody);
+      if (pathname !== endpointPath) {
+        sendResponse(res, 404, JSON.stringify(rpcError(-32600, "MCP endpoint not found.")));
+        return;
+      }
+
+      if (!isAuthorized(req, bearerToken)) {
+        sendResponse(
+          res,
+          401,
+          JSON.stringify(rpcError(-32600, "Authorization required.")),
+          { "WWW-Authenticate": 'Bearer realm="learning-os-mcp"' },
+        );
+        return;
+      }
+
+      if (req.method !== "POST") {
+        sendResponse(res, 405, undefined, { Allow: "POST" });
+        return;
+      }
+
+      const protocolHeader = req.headers["mcp-protocol-version"];
+      const protocolVersionHeader = typeof protocolHeader === "string" ? protocolHeader : undefined;
+      if (protocolVersionHeader !== undefined && !SUPPORTED_PROTOCOL_VERSIONS.has(protocolVersionHeader)) {
+        sendResponse(res, 400, JSON.stringify(rpcError(-32600, "Unsupported MCP-Protocol-Version header.")));
+        return;
+      }
+
+      if (req.headers["mcp-session-id"] !== undefined) {
+        sendResponse(res, 404, JSON.stringify(rpcError(-32600, "No MCP session exists. Initialize without a session ID.")));
+        return;
+      }
+
+      const contentType = req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+      if (contentType !== "application/json") {
+        sendResponse(res, 415, JSON.stringify(rpcError(-32600, "Use Content-Type application/json.")));
+        return;
+      }
+
+      const acceptHeader = typeof req.headers.accept === "string" ? req.headers.accept : undefined;
+      const acceptsJson = acceptsMediaType(acceptHeader, "application/json");
+      const acceptsSse = acceptsMediaType(acceptHeader, "text/event-stream");
+      if (!acceptsJson && !acceptsSse) {
+        sendResponse(res, 406, JSON.stringify(rpcError(-32600, "Accept application/json or text/event-stream.")));
+        return;
+      }
+
+      let rawBody: string;
+      try {
+        rawBody = await readBody(req, MAX_BODY_BYTES);
+      } catch (err) {
+        const statusCode =
+          typeof err === "object" && err !== null && "statusCode" in err
+            ? Number((err as { statusCode: unknown }).statusCode)
+            : 400;
+        sendResponse(
+          res,
+          statusCode,
+          JSON.stringify(rpcError(statusCode === 413 ? -32600 : -32700, err instanceof Error ? err.message : "Failed to read request body.")),
+        );
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        sendResponse(res, 400, JSON.stringify(rpcError(-32700, "Parse error: invalid JSON.")));
+        return;
+      }
+
+      const sendPayload = (payload: unknown, extraHeaders: Record<string, string> = {}) => {
+        if (acceptsJson) {
+          sendResponse(res, 200, JSON.stringify(payload), extraHeaders);
+        } else {
+          sendResponse(res, 200, `event: message\ndata: ${JSON.stringify(payload)}\n\n`, {
+            ...extraHeaders,
+            "Content-Type": "text/event-stream; charset=utf-8",
+          });
+        }
+      };
+
+      if (Array.isArray(parsed)) {
+        if (parsed.length === 0) {
+          sendResponse(res, 400, JSON.stringify(rpcError(-32600, "Invalid JSON-RPC batch: empty array.")));
+          return;
+        }
+        const responses = [];
+        for (const msg of parsed) {
+          const resp = await handleJsonRpcMessage(msg, runtime);
+          if (resp !== null) responses.push(resp);
+        }
+        if (responses.length === 0) {
+          sendResponse(res, 202);
+          return;
+        }
+        sendPayload(responses, protocolVersionHeader ? { "MCP-Protocol-Version": protocolVersionHeader } : {});
+        return;
+      }
+
+      const response = await handleJsonRpcMessage(parsed, runtime);
+      if (response === null) {
+        sendResponse(res, 202);
+        return;
+      }
+
+      const negotiated =
+        typeof parsed === "object" &&
+        parsed !== null &&
+        (parsed as { method?: unknown }).method === "initialize" &&
+        typeof (response.result as { protocolVersion?: unknown } | undefined)?.protocolVersion === "string"
+          ? (response.result as { protocolVersion: string }).protocolVersion
+          : protocolVersionHeader;
+
+      sendPayload(response, negotiated ? { "MCP-Protocol-Version": negotiated } : {});
     } catch {
-      sendJson(res, 400, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error: invalid JSON." },
-      });
-      return;
-    }
-
-    const extraHeaders: Record<string, string> = {};
-    const existingSessionId =
-      typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"] : undefined;
-    if (existingSessionId) {
-      extraHeaders["Mcp-Session-Id"] = existingSessionId;
-    }
-
-    if (Array.isArray(parsed)) {
-      if (parsed.length === 0) {
-        sendJson(res, 400, {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32600, message: "Invalid JSON-RPC batch: empty array." },
-        });
+      if (res.destroyed || res.headersSent) {
+        res.destroy();
         return;
       }
-      const responses = parsed
-        .map((msg) => handleJsonRpcMessage(msg, runtimeContext))
-        .filter((resp): resp is NonNullable<typeof resp> => resp !== null);
-      if (responses.length === 0) {
-        res.writeHead(202, { "Cache-Control": "no-store", ...extraHeaders });
-        res.end();
-        return;
-      }
-      sendMcpPayload(req, res, responses, extraHeaders);
-      return;
+      sendResponse(res, 500, JSON.stringify(rpcError(-32603, "Internal server error.")));
     }
-
-    const response = handleJsonRpcMessage(parsed, runtimeContext);
-    if (response === null) {
-      res.writeHead(202, { "Cache-Control": "no-store", ...extraHeaders });
-      res.end();
-      return;
-    }
-
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      "method" in parsed &&
-      (parsed as { method?: unknown }).method === "initialize" &&
-      response.result &&
-      typeof response.result === "object"
-    ) {
-      const newSessionId = existingSessionId ?? randomUUID();
-      activeSessions.add(newSessionId);
-      extraHeaders["Mcp-Session-Id"] = newSessionId;
-      const negotiated = (response.result as { protocolVersion?: unknown }).protocolVersion;
-      if (typeof negotiated === "string") {
-        extraHeaders["MCP-Protocol-Version"] = negotiated;
-      }
-    }
-
-    sendMcpPayload(req, res, response, extraHeaders);
   });
+
+  if (ownsRuntime) {
+    server.once("close", () => runtime.close());
+  }
+  return server;
 }
 
-function startFromEnv(): void {
-  const host = process.env.LEARNING_OS_MCP_HOST?.trim() || DEFAULT_HOST;
-  const rawPort = process.env.LEARNING_OS_MCP_PORT?.trim();
-  const port = rawPort ? Number.parseInt(rawPort, 10) : DEFAULT_PORT;
-  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-    throw new Error(`Invalid LEARNING_OS_MCP_PORT: ${String(rawPort)}`);
-  }
-
-  const secretSegment = process.env.LEARNING_OS_MCP_PATH_SECRET?.trim();
-  const endpointPath = process.env.LEARNING_OS_MCP_PATH?.trim()
-    ? process.env.LEARNING_OS_MCP_PATH.trim()
-    : secretSegment
-      ? `/${secretSegment}/mcp`
-      : DEFAULT_ENDPOINT_PATH;
-
-  const bearerToken = process.env.LEARNING_OS_MCP_BEARER_TOKEN?.trim() || undefined;
-  const allowDbPath = process.env.LEARNING_OS_MCP_ALLOW_DB_PATH === "1";
-
-  const context: McpToolRuntimeContext = resolveMcpRuntimeContextFromEnv(process.env, {
-    allowDbPath,
-  });
-
+export function startFromEnv(env: NodeJS.ProcessEnv = process.env): Server {
+  const config = parseHostedHttpConfigFromEnv(env);
   const server = createLearningOsHttpServer({
-    host,
-    port,
-    endpointPath,
-    bearerToken,
-    context,
+    host: config.host,
+    port: config.port,
+    endpointPath: config.endpointPath,
+    bearerToken: config.bearerToken,
+    allowedOrigins: config.allowedOrigins,
+    runtimeOptions: config.runtimeOptions,
   });
 
-  server.listen(port, host, () => {
-    const authMode = bearerToken ? "bearer" : secretSegment ? "secret-path" : "open";
+  const shutdown = () => {
+    server.close();
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
+  server.listen(config.port, config.host, () => {
+    const authMode = config.bearerToken ? "bearer" : "secret-path";
     process.stderr.write(
-      `learning-os Streamable HTTP MCP listening on http://${host}:${port} (auth=${authMode}, allowDbPath=${allowDbPath})\n`,
+      `learning-os Streamable HTTP MCP listening on http://${config.host}:${config.port} (auth=${authMode})\n`,
     );
   });
+  return server;
 }
 
 const isDirectEntry =

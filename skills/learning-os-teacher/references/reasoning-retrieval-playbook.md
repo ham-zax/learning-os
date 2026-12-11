@@ -16,7 +16,7 @@ Use only when the learner asks to build a concept step by step or accepts that o
 Use on `:explain` objectives, foundation-bridge concepts, learner-requested teach-back, or when an answer leans on buzzwords or slogans (*"it handles it automatically"*, *"BEGIN/COMMIT makes it safe"*) that may hide a missing causal link.
 
 1. **Ask for plain mechanism, not recitation:** frame the prompt around explaining *how and why* the mechanism works using a concrete scenario.
-2. **Probe vague jargon neutrally (max 1–2 follow-ups):** target the single hand-wavy phrase. In tracked mode, preserve the verbatim initial answer and open one neutral clarification subquestion via `answerAttemptSubquestion` / `study_submit(action="clarify")` without hinting or failing ambiguity.
+2. **Probe vague jargon neutrally (max 1–2 follow-ups):** target the single hand-wavy phrase. In tracked mode, preserve the verbatim initial answer and open one neutral clarification subquestion via `answerAttemptSubquestion` / `study_respond(action="clarify")` without hinting or failing ambiguity.
 3. **Stop probing and repair the actual gap:** if the follow-up reveals a missing link or wrong causal model, assess against the frozen criteria and record exposure before displaying corrective material.
 4. **Rebuild once and stop:** invite one concise, jargon-free reconstruction, then stop.
 

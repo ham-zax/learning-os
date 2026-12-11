@@ -10,7 +10,7 @@ import { createProfile, listProfiles, openProfileDatabase, selectProfile } from 
 import { createGoal } from "../src/db/database.js";
 import { createTeacherWorkspace } from "../src/workspace.js";
 import { inspectProfileHealth } from "../src/diagnostics.js";
-import { callLearningOsTool } from "../src/mcp/tools.js";
+import { createLearningOsRuntime } from "../src/runtime.js";
 import { createLearningOsHttpServer } from "../src/mcp-http.js";
 import { runSync } from "./helpers/spawn.js";
 
@@ -59,15 +59,22 @@ describe("shared runtime configuration", () => {
     expect(resolveMcpRuntimeContextFromEnv(env, { allowDbPath: false, dataDir: explicitDir })).toEqual({ allowDbPath: false, dataDir: explicitDir, knowledgeRoot });
   });
 
-  it("uses the same explicit and environment roots for workspace, profiles, doctor and MCP calls", () => {
+  it("uses the same explicit and environment roots for workspace, profiles, doctor and MCP calls", async () => {
     vi.stubEnv("LEARNING_OS_DATA_DIR", envDir);
     vi.stubEnv("LEARNING_OS_KNOWLEDGE_ROOT", knowledgeRoot);
     expect(createTeacherWorkspace().getActiveProfile()?.id).toBe("env");
     expect(createTeacherWorkspace({ dataDir: explicitDir }).inspectStore().activeProfileId).toBe("explicit");
     expect(listProfiles().map(p => p.id)).toEqual(["env"]);
     expect(inspectProfileHealth().profileId).toBe("env");
-    expect(callLearningOsTool("study_status", {}).profile).toBe("env");
-    expect(callLearningOsTool("study_status", {}, { dataDir: explicitDir }).profile).toBe("explicit");
+    const envRuntime = createLearningOsRuntime();
+    const explicitRuntime = createLearningOsRuntime({ dataDir: explicitDir });
+    try {
+      expect((await envRuntime.callTool("study_status", {})).profile).toBe("env");
+      expect((await explicitRuntime.callTool("study_status", {})).profile).toBe("explicit");
+    } finally {
+      envRuntime.close();
+      explicitRuntime.close();
+    }
   });
 
   it("routes CLI store info, study, backup and restore to the selected store", () => {
@@ -111,7 +118,7 @@ describe("shared runtime configuration", () => {
   }, 20000);
 
   it("honors the environment context over real loopback HTTP while disallowing raw db paths", async () => {
-    const server = createLearningOsHttpServer({ context: resolveMcpRuntimeContextFromEnv(env) });
+    const server = createLearningOsHttpServer({ runtimeOptions: { env } });
     await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
     const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/mcp";
     const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
@@ -121,13 +128,11 @@ describe("shared runtime configuration", () => {
     try {
       const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "config-test", version: "1" } } });
       expect(init.status).toBe(200);
-      const session = init.headers.get("mcp-session-id");
-      const extra = session ? { "Mcp-Session-Id": session } : {};
-      const res = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "study_status", arguments: {} } }, extra);
+      const res = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "study_status", arguments: {} } });
       expect(res.status).toBe(200);
       const payload = await res.json() as { result: { content: [{ text: string }] } };
       expect(JSON.parse(payload.result.content[0].text).profile).toBe("env");
-      const blocked = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "study_status", arguments: { dbPath: join(root, "unexpected.db") } } }, extra);
+      const blocked = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "study_status", arguments: { dbPath: join(root, "unexpected.db") } } });
       expect(await blocked.json()).toMatchObject({ result: { isError: true } });
       expect(existsSync(join(root, "unexpected.db"))).toBe(false);
     } finally { await new Promise<void>((r, j) => server.close(e => e ? j(e) : r())); }

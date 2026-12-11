@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -144,21 +145,32 @@ async function checkMcpSurface(skillBody) {
     throw new Error("package.json files must include skills/learning-os-teacher so MCP SERVER_INSTRUCTIONS works when installed.");
   }
   const distMcp = resolve("dist/mcp-server.js");
-  if (!existsSync(distMcp)) {
+  const distRuntime = resolve("dist/runtime.js");
+  if (!existsSync(distMcp) || !existsSync(distRuntime)) {
     return null;
   }
   const mod = await import(pathToFileURL(distMcp).href);
-  const init = mod.handleJsonRpcMessage({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "initialize",
-    params: { protocolVersion: "2025-03-26" },
-  });
-  const list = mod.handleJsonRpcMessage({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "tools/list",
-  });
+  const runtimeMod = await import(pathToFileURL(distRuntime).href);
+  const tmpDir = mkdtempSync(join(tmpdir(), "learning-os-entry-check-"));
+  const runtime = runtimeMod.createLearningOsRuntime({ dataDir: tmpDir });
+  let init;
+  let list;
+  try {
+    init = await mod.handleJsonRpcMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25" },
+    }, runtime);
+    list = await mod.handleJsonRpcMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/list",
+    }, runtime);
+  } finally {
+    runtime.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
   const instructions = init?.result?.instructions ?? "";
   const tools = list?.result?.tools ?? [];
   if (instructions.trim() !== skillBody.trim()) {

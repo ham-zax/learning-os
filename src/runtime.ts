@@ -1,0 +1,650 @@
+/**
+ * Canonical Learning OS runtime composition root.
+ *
+ * Owns resolved configuration, managed profile access, tracked operations
+ * (including durable intent journal startup reconciliation and shutdown),
+ * universal teaching operations, authoritative teaching guidance, and the
+ * single async public tool dispatcher. No HTTP loopback or legacy adapters.
+ */
+import type Database from "better-sqlite3";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import {
+  getGoal,
+  getGoalBookmark,
+  listGoals,
+} from "./db/database.js";
+import { ChallengeRejectionReason } from "./db/types.js";
+import { OperationError } from "./errors.js";
+import { getWeaknessProjections } from "./kernel/evidence.js";
+import { listResumableSessions } from "./kernel/foundation.js";
+import {
+  buildPublicToolCatalog,
+  PUBLIC_TOOL_SCHEMAS,
+  type McpToolDefinition,
+  type PublicToolName,
+} from "./mcp/catalog.js";
+import { createIntentStore } from "./operations/intent-store.js";
+import {
+  createTrackedOperations,
+  type TrackedOperations,
+  type TrackedOperationsOptions,
+} from "./operations/tracked-operations.js";
+import { computeRelianceSummary, type TrackedSessionState } from "./operations/tracked-projection.js";
+import {
+  createUniversalTeachingOperations,
+  type UniversalTeachingOperations,
+} from "./operations/universal-teaching.js";
+import {
+  getActiveProfile,
+  listProfiles,
+  openProfileDatabase,
+  resolveProfile,
+} from "./profile/index.js";
+import type { RevisionNoteScope } from "./revision-notes.js";
+import {
+  PACKAGED_DATA_DIR,
+  PACKAGED_KNOWLEDGE_DIR,
+  resolveRuntimeDataDir,
+  resolveUniversalTeachingConfig,
+  type ReposConfig,
+} from "./runtime-config.js";
+import { getDueObjectives } from "./scheduler/index.js";
+import {
+  getResponseGuidance,
+  getTeachingGuidance,
+  teachingContractSha256,
+  teachingContractVersion,
+} from "./teacher-guidance.js";
+import { createTeacherKernel, type TeacherKernel } from "./teacher.js";
+
+const PACKAGE_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: string };
+    return pkg.version ?? "0.1.0";
+  } catch {
+    return "0.1.0";
+  }
+})();
+
+export interface RuntimeEvent {
+  event: "tool_call" | "journal_recovery";
+  tool?: string;
+  action?: string | null;
+  phase?: string | null;
+  errorCode?: string | null;
+  ms: number;
+  ok: boolean;
+  replayed?: boolean;
+}
+
+export interface LearningOsRuntimeOptions {
+  dataDir?: string;
+  knowledgeRoot?: string;
+  reposConfig?: ReposConfig;
+  reposConfigPath?: string;
+  bindingStorePath?: string;
+  coreRevision?: string;
+  defaultProfile?: string;
+  maxExcerpts?: number;
+  maxSourceBytes?: number;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  /** Testing hook only. */
+  intentStore?: ReturnType<typeof createIntentStore> | null;
+  /** Testing hook only. */
+  onOperationBoundary?: TrackedOperationsOptions["onOperationBoundary"];
+  /** Safe structured telemetry sink (never receives learner responses, secrets, or source content). */
+  onEvent?: (event: RuntimeEvent) => void;
+}
+
+export interface LearningOsRuntime {
+  readonly version: string;
+  readonly coreRevision: string;
+  readonly dataDir: string;
+  readonly knowledgeRoot: string;
+  readonly contract: { version: string; sha256: string };
+  readonly tracked: TrackedOperations;
+  readonly universal: UniversalTeachingOperations;
+  getTools(): McpToolDefinition[];
+  callTool(name: string, rawArgs?: unknown): Promise<Record<string, unknown>>;
+  close(): void;
+}
+
+function attachTrackedGuidance(state: TrackedSessionState | null | undefined) {
+  if (!state) return undefined;
+  switch (state.phase) {
+    case "awaiting_response":
+      return getResponseGuidance(state.deliveryContext, state.designInterviewProbes);
+    case "feedback_repair":
+      return getTeachingGuidance("causal_repair");
+    default:
+      return undefined;
+  }
+}
+
+function parseNoteScope(scopeKind: string | undefined, scopeId: string | undefined): RevisionNoteScope {
+  if (!scopeKind) {
+    throw new OperationError("INVALID_ARGUMENT", "scopeKind is required.");
+  }
+  if (scopeKind === "profile") return { kind: "profile" };
+  const trimmed = scopeId?.trim();
+  if (!trimmed) {
+    throw new OperationError("INVALID_ARGUMENT", "scopeId is required for this scopeKind.");
+  }
+  switch (scopeKind) {
+    case "goal": return { kind: "goal", goalId: trimmed };
+    case "concept": return { kind: "concept", conceptId: trimmed };
+    case "objective": return { kind: "objective", objectiveId: trimmed };
+    case "current_focus": return { kind: "current_focus", goalId: trimmed };
+    case "focus_episode": return { kind: "focus_episode", focusEpisodeId: trimmed };
+    case "session": {
+      const sessionId = Number(trimmed);
+      if (!Number.isSafeInteger(sessionId) || sessionId < 1) {
+        throw new OperationError("INVALID_ARGUMENT", "scopeId must be a positive integer for scopeKind='session'.");
+      }
+      return { kind: "session", sessionId };
+    }
+    default:
+      throw new OperationError("INVALID_ARGUMENT", "Unsupported scopeKind.");
+  }
+}
+
+export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}): LearningOsRuntime {
+  const env = options.env ?? process.env;
+  const dataDir = resolveRuntimeDataDir({
+    dataDir: options.dataDir,
+    env,
+    cwd: options.cwd,
+    fallbackDataDir: PACKAGED_DATA_DIR,
+  });
+  const universalConfig = resolveUniversalTeachingConfig({
+    knowledgeRoot: options.knowledgeRoot,
+    reposConfig: options.reposConfig,
+    reposConfigPath: options.reposConfigPath,
+    maxExcerpts: options.maxExcerpts,
+    maxSourceBytes: options.maxSourceBytes,
+    env,
+    cwd: options.cwd,
+    fallbackKnowledgeRoot: PACKAGED_KNOWLEDGE_DIR,
+  });
+  const knowledgeRoot = universalConfig.knowledgeRoot;
+  const coreRevision = options.coreRevision?.trim() || `learning-os@${PACKAGE_VERSION}`;
+  const bindingStorePath = resolve(options.bindingStorePath ?? join(dataDir, "intent-bindings.json"));
+  const defaultProfile = options.defaultProfile?.trim() || env.LEARNING_OS_DEFAULT_PROFILE?.trim() || undefined;
+  const emit = (event: RuntimeEvent) => {
+    try { options.onEvent?.(event); } catch { /* Telemetry cannot change a durable outcome. */ }
+  };
+
+  const universal = createUniversalTeachingOperations({
+    knowledgeRoot,
+    reposConfig: universalConfig.reposConfig,
+    maxExcerpts: universalConfig.maxExcerpts,
+    maxSourceBytes: universalConfig.maxSourceBytes,
+  });
+
+  const tracked = createTrackedOperations({
+    dataDir,
+    knowledgeRoot,
+    coreRevision,
+    bindingStorePath,
+    intentStore: options.intentStore,
+    onOperationBoundary: options.onOperationBoundary,
+  });
+
+  try {
+    tracked.recoverPending(undefined, (operation, error, elapsedMs) => {
+      emit?.({
+        event: "journal_recovery",
+        action: operation.kind,
+        errorCode: error ? "JOURNAL_RECOVERY_FAILED" : null,
+        ms: elapsedMs,
+        ok: !error,
+      });
+    });
+  } catch (error) {
+    tracked.close();
+    throw error;
+  }
+
+  let closed = false;
+  const catalog = buildPublicToolCatalog(universal.getConfiguredRepos());
+  const contract = {
+    version: teachingContractVersion!,
+    sha256: teachingContractSha256,
+  };
+
+  function withProfile<T>(
+    profile: string | undefined,
+    action: (db: Database.Database, profileId: string, kernel: TeacherKernel) => T,
+  ): T {
+    let profileId: string;
+    let db: Database.Database;
+    try {
+      profileId = resolveProfile(profile ?? defaultProfile, { dataDir }).id;
+      db = openProfileDatabase(profileId, { dataDir });
+    } catch {
+      throw new OperationError("INVALID_ARGUMENT", "Check the selected study profile.");
+    }
+    try {
+      const kernel = createTeacherKernel(db, { knowledgeRoot });
+      return action(db, profileId, kernel);
+    } finally {
+      db.close();
+    }
+  }
+
+  function withDefaultProfile<T extends { profile?: string }>(args: T): T {
+    if (args.profile !== undefined || !defaultProfile) return args;
+    return { ...args, profile: defaultProfile };
+  }
+
+  function handleStudyStatus(rawArgs: { profile?: string; goalId?: string; now?: string }): Record<string, unknown> {
+    const now = rawArgs.now ?? new Date().toISOString();
+    const profiles = listProfiles({ dataDir });
+    const activeProfileId = getActiveProfile({ dataDir })?.id ?? null;
+    return withProfile(rawArgs.profile, (db, profileId, kernel) => {
+      const goals = listGoals(db);
+      const goal = rawArgs.goalId
+        ? getGoal(db, rawArgs.goalId)
+        : goals.length === 1
+          ? goals[0]
+          : null;
+      if (rawArgs.goalId && !goal) {
+        throw new OperationError("INVALID_ARGUMENT", `Goal not found: ${rawArgs.goalId}`);
+      }
+
+      const resumable = listResumableSessions(db, goal?.id);
+      const bookmarksByGoal = new Map<string, number | null>();
+      const parkedSessionFor = (goalId: string): number | null => {
+        if (!bookmarksByGoal.has(goalId)) {
+          bookmarksByGoal.set(goalId, getGoalBookmark(db, goalId)?.parkedSessionId ?? null);
+        }
+        return bookmarksByGoal.get(goalId)!;
+      };
+
+      const due = getDueObjectives(db, { asOf: now });
+      let goalSummary: Record<string, unknown> | null = null;
+      const activeWeaknesses: ReturnType<typeof getWeaknessProjections> = [];
+      if (goal) {
+        const activeObjectives = kernel.getGoalObjectives(goal.id);
+        const byReadiness: Record<string, number> = {
+          unknown: 0,
+          exposed: 0,
+          guided: 0,
+          independent: 0,
+        };
+        const stmt = db.prepare("SELECT readiness FROM objective_projections WHERE objective_id = ?");
+        for (const obj of activeObjectives) {
+          const proj = stmt.get(obj.objective_id) as { readiness: string } | undefined;
+          const key = proj?.readiness ?? "unknown";
+          byReadiness[key] = (byReadiness[key] ?? 0) + 1;
+          activeWeaknesses.push(...getWeaknessProjections(db, obj.objective_id).filter(w => w.lifecycle !== "resolved"));
+        }
+        goalSummary = {
+          id: goal.id,
+          name: goal.name,
+          purpose: goal.purpose,
+          minutesPerDay: goal.minutes_per_day,
+          totalActiveObjectives: activeObjectives.length,
+          byReadiness,
+          bookmark: getGoalBookmark(db, goal.id) ?? null,
+        };
+      }
+
+      return {
+        profile: profileId,
+        activeProfileId,
+        profiles: profiles.map(p => ({ id: p.id, displayName: p.displayName })),
+        goal: goalSummary,
+        openSessions: resumable.map(r => ({
+          sessionId: r.session.id,
+          goalId: r.session.goal_id,
+          mode: r.session.mode,
+          phase: r.phase,
+          pendingAction: r.pendingAction,
+          activeAttemptId: r.activeAttempt?.id ?? null,
+          isParked: parkedSessionFor(r.session.goal_id) === r.session.id,
+        })),
+        dueCount: due.length,
+        dueObjectives: due.slice(0, 15).map(item => ({
+          objectiveId: item.objectiveId,
+          conceptTitle: item.conceptTitle,
+          dueAt: item.dueAt,
+          lastRating: item.card.last_rating,
+        })),
+        activeWeaknesses: activeWeaknesses.slice(0, 15),
+        reliance: computeRelianceSummary(db),
+        recentRevisionNotes: kernel.listRevisionNotes().slice(0, 10),
+      };
+    });
+  }
+
+  function handleStudyNotes(input: {
+    profile?: string;
+    action: "evidence_receipt" | "get_context" | "save" | "list" | "get";
+    objectiveId?: string;
+    noteId?: string;
+    scopeKind?: string;
+    scopeId?: string;
+    markdown?: string;
+    title?: string;
+    maxInteractions?: number;
+  }): Record<string, unknown> {
+    return withProfile(input.profile, (_db, profileId, kernel) => {
+      switch (input.action) {
+        case "evidence_receipt": {
+          if (!input.objectiveId) throw new OperationError("INVALID_ARGUMENT", "objectiveId is required.");
+          return {
+            profile: profileId,
+            action: "evidence_receipt",
+            receipt: kernel.getObjectiveEvidenceReceipt(input.objectiveId),
+          };
+        }
+        case "list":
+          return {
+            profile: profileId,
+            action: "list",
+            notes: kernel.listRevisionNotes(),
+          };
+        case "get": {
+          if (!input.noteId) throw new OperationError("INVALID_ARGUMENT", "noteId is required.");
+          const note = kernel.getRevisionNote(input.noteId);
+          if (!note) throw new OperationError("INVALID_ARGUMENT", `Revision note not found: ${input.noteId}`);
+          return {
+            profile: profileId,
+            action: "get",
+            note,
+          };
+        }
+        case "get_context": {
+          const scope = parseNoteScope(input.scopeKind, input.scopeId);
+          return {
+            profile: profileId,
+            action: "get_context",
+            context: kernel.getRevisionNoteContext({
+              scope,
+              ...(input.maxInteractions !== undefined ? { maxInteractions: input.maxInteractions } : {}),
+            }),
+          };
+        }
+        case "save": {
+          if (!input.markdown) throw new OperationError("INVALID_ARGUMENT", "markdown is required.");
+          const scope = parseNoteScope(input.scopeKind, input.scopeId);
+          const context = kernel.getRevisionNoteContext({
+            scope,
+            ...(input.maxInteractions !== undefined ? { maxInteractions: input.maxInteractions } : {}),
+          });
+          return {
+            profile: profileId,
+            action: "save",
+            note: kernel.saveRevisionNote({
+              context,
+              markdown: input.markdown,
+              ...(input.title ? { title: input.title } : {}),
+            }),
+          };
+        }
+      }
+    });
+  }
+
+  async function dispatch(name: PublicToolName, rawArgs: unknown): Promise<Record<string, unknown>> {
+    const schema = PUBLIC_TOOL_SCHEMAS[name];
+    const parsed = schema.safeParse(rawArgs ?? {});
+    if (!parsed.success) {
+      throw new OperationError("INVALID_ARGUMENT", `Invalid arguments for ${name}.`);
+    }
+
+    switch (name) {
+      case "teach_topic":
+        return universal.teachTopic(parsed.data) as unknown as Record<string, unknown>;
+
+      case "teach_codebase":
+        return (await universal.teachCodebase(parsed.data)) as unknown as Record<string, unknown>;
+
+      case "study_resume": {
+        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_resume.parse>);
+        const { minutes, deliveryContext, ...rest } = args;
+        const result = tracked.resume({
+          ...rest,
+          ...(minutes !== undefined ? { availableMinutes: minutes } : {}),
+          ...(deliveryContext !== undefined ? { mainDeliveryContext: deliveryContext } : {}),
+          autoOpenCalibrated: args.autoOpenCalibrated ?? true,
+        });
+        const guidance = attachTrackedGuidance(result.state);
+        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+      }
+
+      case "study_open": {
+        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_open.parse>);
+        const result = tracked.open(args);
+        const guidance = attachTrackedGuidance(result.state);
+        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+      }
+
+      case "study_respond": {
+        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_respond.parse>);
+        const { action, ...rest } = args;
+        let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
+        if (action === "commit") {
+          result = tracked.commitAnswer({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            expectedQuestionSeq: rest.expectedQuestionSeq,
+            responseText: rest.responseText,
+            ...(rest.splitCompletion ? { splitCompletion: rest.splitCompletion } : {}),
+          });
+        } else if (action === "advance_step") {
+          result = tracked.advanceStep({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            expectedQuestionSeq: rest.expectedQuestionSeq,
+            responseText: rest.responseText,
+            nextPromptText: rest.nextPromptText,
+            ...(rest.criterionIndex !== undefined ? { criterionIndex: rest.criterionIndex } : {}),
+            ...(rest.scopeNote ? { scopeNote: rest.scopeNote } : {}),
+            ...(rest.interactionKind ? { interactionKind: rest.interactionKind } : {}),
+          });
+        } else if (action === "clarify") {
+          result = tracked.clarify({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            expectedQuestionSeq: rest.expectedQuestionSeq,
+            responseText: rest.responseText,
+            followUpQuestion: rest.followUpQuestion,
+          });
+        } else {
+          result = tracked.splitQuestion({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            expectedQuestionSeq: rest.expectedQuestionSeq,
+            promptText: rest.promptText,
+            scopeNote: rest.scopeNote,
+            ...(rest.criterionIndex !== undefined ? { criterionIndex: rest.criterionIndex } : {}),
+          });
+        }
+        const guidance = attachTrackedGuidance(result.state);
+        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+      }
+
+      case "study_assess": {
+        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assess.parse>);
+        const result = tracked.assess(args);
+        const guidance = attachTrackedGuidance(result.state);
+        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+      }
+
+      case "study_assist": {
+        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assist.parse>);
+        const { kind, ...rest } = args;
+        let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
+        if (kind === "teach_first") {
+          result = tracked.teachFirst({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            requestText: rest.requestText,
+            explanation: rest.explanation,
+            ...(rest.exposureType ? { exposureType: rest.exposureType } : {}),
+          });
+        } else if (kind === "hint") {
+          result = tracked.recordHint({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            level: rest.level,
+          });
+        } else {
+          result = tracked.showScaffold({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            packId: rest.packId,
+            stage: rest.stage,
+          });
+        }
+        return result;
+      }
+
+      case "study_repair": {
+        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_repair.parse>);
+        const { action, ...rest } = args;
+        if (action === "repair") {
+          return tracked.recordRepair({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            explanation: rest.explanation,
+            ...(rest.reconstructionQuestion ? { reconstructionQuestion: rest.reconstructionQuestion } : {}),
+          });
+        }
+        if (action === "reconstruct") {
+          return tracked.recordReconstruction({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            outcome: rest.outcome,
+            ...(rest.responseText ? { responseText: rest.responseText } : {}),
+          });
+        }
+        return tracked.closeFeedback({
+          ...(rest.profile ? { profile: rest.profile } : {}),
+          ...(rest.goalId ? { goalId: rest.goalId } : {}),
+          ...(rest.sessionId !== undefined ? { sessionId: rest.sessionId } : {}),
+          ...(rest.attemptId !== undefined ? { attemptId: rest.attemptId } : {}),
+          ...(rest.activeTimeSeconds !== undefined ? { activeTimeSeconds: rest.activeTimeSeconds } : {}),
+        });
+      }
+
+      case "study_lifecycle": {
+        const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_lifecycle.parse>);
+        const { action, ...rest } = args;
+        if (action === "reject") {
+          const reasonParsed = ChallengeRejectionReason.safeParse(rest.reason);
+          if (!reasonParsed.success) throw new OperationError("INVALID_ARGUMENT", "Invalid challenge rejection reason.");
+          return tracked.reject({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            attemptId: rest.attemptId,
+            reason: reasonParsed.data,
+            defectScope: rest.defectScope,
+            detail: rest.detail,
+            ...(rest.expectedQuestionSeq !== undefined ? { expectedQuestionSeq: rest.expectedQuestionSeq } : {}),
+          });
+        }
+        if (action === "revise") {
+          return tracked.reviseEvidence({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            evidenceEventId: rest.evidenceEventId,
+            revisionAction: rest.revisionAction,
+            reason: rest.reason,
+            ...(rest.correctedObjectiveResult ? { correctedObjectiveResult: rest.correctedObjectiveResult } : {}),
+          });
+        }
+        if (action === "park") {
+          return tracked.park({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            ...(rest.sessionId !== undefined ? { sessionId: rest.sessionId } : {}),
+            ...(rest.note ? { note: rest.note } : {}),
+            ...(rest.nextMove ? { nextMove: rest.nextMove } : {}),
+          });
+        }
+        if (action === "unpark") {
+          return tracked.unpark({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            ...(rest.note ? { note: rest.note } : {}),
+            ...(rest.nextMove ? { nextMove: rest.nextMove } : {}),
+          });
+        }
+        return tracked.abandon({
+          ...(rest.profile ? { profile: rest.profile } : {}),
+          ...(rest.goalId ? { goalId: rest.goalId } : {}),
+          ...(rest.sessionId !== undefined ? { sessionId: rest.sessionId } : {}),
+        });
+      }
+
+      case "study_status":
+        return handleStudyStatus(withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_status.parse>));
+
+      case "study_settings":
+        return tracked.updateSettings(withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_settings.parse>));
+
+      case "study_notes":
+        return handleStudyNotes(withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_notes.parse>));
+    }
+  }
+
+  return {
+    version: PACKAGE_VERSION,
+    coreRevision,
+    dataDir,
+    knowledgeRoot,
+    contract,
+    tracked,
+    universal,
+    getTools() {
+      return catalog;
+    },
+    async callTool(name: string, rawArgs?: unknown): Promise<Record<string, unknown>> {
+      if (closed) {
+        throw new OperationError("RUNTIME_CLOSED", "Learning OS runtime is closed.");
+      }
+      if (!Object.hasOwn(PUBLIC_TOOL_SCHEMAS, name)) {
+        throw new OperationError("UNKNOWN_TOOL", `Unknown Learning OS tool: ${name}`);
+      }
+      const started = Date.now();
+      const telemetryInput = PUBLIC_TOOL_SCHEMAS[name as PublicToolName].safeParse(rawArgs ?? {});
+      const parsedArgs = telemetryInput.success ? telemetryInput.data as Record<string, unknown> : {};
+      const action = typeof parsedArgs.action === "string" ? parsedArgs.action
+        : typeof parsedArgs.kind === "string" ? parsedArgs.kind : null;
+      try {
+        const result = await dispatch(name as PublicToolName, rawArgs);
+        const phase = typeof (result.state as { phase?: unknown } | undefined)?.phase === "string"
+          ? (result.state as { phase: string }).phase
+          : typeof result.mode === "string"
+            ? result.mode
+            : null;
+        const receipt = result.receipt as { replayed?: boolean; alreadySubmitted?: boolean } | undefined;
+        emit({ event: "tool_call", tool: name, action, phase, errorCode: null, ms: Date.now() - started, ok: true,
+          replayed: result.replayed === true || receipt?.replayed === true || receipt?.alreadySubmitted === true });
+        return result;
+      } catch (error) {
+        const errorCode = error instanceof OperationError ? error.code : "INTERNAL_ERROR";
+        emit?.({ event: "tool_call", tool: name, action, phase: null, errorCode, ms: Date.now() - started, ok: false });
+        throw error;
+      }
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      tracked.close();
+    },
+  };
+}

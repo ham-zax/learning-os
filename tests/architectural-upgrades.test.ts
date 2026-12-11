@@ -46,7 +46,9 @@ import {
 } from "../src/kernel/foundation.js";
 import { openAttemptSubquestion } from "../src/kernel/questions.js";
 import { handleJsonRpcMessage, loadPackagedSkillInstructions } from "../src/mcp-server.js";
-import { callLearningOsTool, MCP_TOOLS } from "../src/mcp/tools.js";
+import { buildPublicToolCatalog } from "../src/mcp/catalog.js";
+import { createProfile, selectProfile } from "../src/profile/index.js";
+import { createLearningOsRuntime } from "../src/runtime.js";
 import { getObjectiveReviewCard } from "../src/scheduler/index.js";
 import Database from "better-sqlite3";
 import { getGoalSummary, getTopicSummary } from "../src/state.js";
@@ -279,73 +281,74 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
     }
   });
 
-  it("handles teach_first explicitly without grading as failed retrieval and preserves assisted provenance", () => {
+  it("handles teach_first explicitly without grading as failed retrieval and preserves assisted provenance", async () => {
     const dir = mkdtempSync(join(tmpdir(), "learning-os-teach-first-"));
     dirs.push(dir);
-    const dbPath = join(dir, "tutor.db");
+    const dataDir = join(dir, "data");
+    createProfile({ id: "learner", displayName: "Learner" }, { dataDir });
+    selectProfile("learner", { dataDir });
+    const dbPath = join(dataDir, "profiles", "learner", "tutor.db");
     const fixture = createKernelFixture(dbPath);
-    const { sessionId, attemptId } = fixture.openPracticeAttempt();
+    const { attemptId } = fixture.openPracticeAttempt();
     const seq = openAttemptSubquestion(fixture.db, attemptId, {
       promptText: "Explain how it works.",
       questionChunking: "default",
     }).seq;
     fixture.db.close();
 
-    const teach = callLearningOsTool("study_submit", {
-      dbPath,
-      action: "teach_first",
-      sessionId,
-      attemptId,
-      learnerRequestText: "Please teach me first, I don't know this yet.",
-      content: "Here is the core mechanism from first principles.",
-    });
-    expect(teach).toMatchObject({
-      action: "teach_first",
-      assisted: true,
-      evidenceCreated: 0,
-      reviewEventsCreated: 0,
-    });
-
-    const db = createDatabase(dbPath);
+    const runtime = createLearningOsRuntime({ dataDir });
     try {
-      expect(db.prepare("SELECT COUNT(*) AS c FROM evidence_events").get()).toEqual({ c: 0 });
-      expect(db.prepare("SELECT COUNT(*) AS c FROM review_cards").get()).toEqual({ c: 0 });
-    } finally {
-      db.close();
-    }
+      const teach = await runtime.callTool("study_assist", {
+        kind: "teach_first",
+        attemptId,
+        requestText: "Please teach me first, I don't know this yet.",
+        explanation: "Here is the core mechanism from first principles.",
+      });
+      expect(teach).toMatchObject({
+        receipt: { saved: true },
+        state: { phase: "awaiting_response", hasAssistance: true, exposureCount: 1 },
+      });
 
-    // Subsequent answer on the same attempt retains assisted provenance (retrieval_valid = false)
-    const assessed = callLearningOsTool("study_submit", {
-      dbPath,
-      action: "assess",
-      attemptId,
-      questionSeq: seq,
-      responseText: "Now I see: the input triggers the mechanism.",
-      assessment: {
-        evaluatorType: "agent",
-        assessmentBasis: "frozen_rubric",
-        objectiveResults: [
-          {
-            objectiveId: OBJECTIVE_ID,
-            result: "correct",
-            criteriaMet: ["mechanism"],
-            criteriaUnmet: [],
-            rationale: "Explained after teaching.",
-          },
-        ],
-      },
-    });
-    expect(assessed).toMatchObject({
-      feedbackClosed: true,
-      evidenceEvents: [{ retrieval_valid: false }],
-      relianceSummary: { cleanIndependentCorrect: 0, assistedOrHinted: 1 },
-    });
+      const db = createDatabase(dbPath);
+      try {
+        expect(db.prepare("SELECT COUNT(*) AS c FROM evidence_events").get()).toEqual({ c: 0 });
+        expect(db.prepare("SELECT COUNT(*) AS c FROM review_cards").get()).toEqual({ c: 0 });
+      } finally {
+        db.close();
+      }
+
+      await runtime.callTool("study_respond", {
+        action: "commit",
+        attemptId,
+        expectedQuestionSeq: seq,
+        responseText: "Now I see: the input triggers the mechanism.",
+      });
+
+      const assessed = await runtime.callTool("study_assess", {
+        attemptId,
+        result: "correct",
+        metCriterionIds: ["mechanism"],
+        rationale: "Explained after teaching.",
+      });
+      expect(assessed).toMatchObject({
+        receipt: {
+          feedbackClosed: true,
+          relianceSummary: { cleanIndependentCorrect: 0, assistedOrHinted: 1 },
+        },
+        state: { phase: "completion" },
+      });
+    } finally {
+      runtime.close();
+    }
   });
 
-  it("completes answer -> disconnect -> resume -> assess_submitted and park -> voice -> resumeParked via MCP", () => {
+  it("completes answer -> disconnect -> resume -> assess_submitted and park -> voice -> resumeParked via MCP", async () => {
     const dir = mkdtempSync(join(tmpdir(), "learning-os-mcp-lifecycle-"));
     dirs.push(dir);
-    const dbPath = join(dir, "tutor.db");
+    const dataDir = join(dir, "data");
+    createProfile({ id: "learner", displayName: "Learner" }, { dataDir });
+    selectProfile("learner", { dataDir });
+    const dbPath = join(dataDir, "profiles", "learner", "tutor.db");
     const fixture = createKernelFixture(dbPath);
     const { sessionId, attemptId } = fixture.openPracticeAttempt();
     openAttemptSubquestion(fixture.db, attemptId, {
@@ -354,262 +357,170 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
     });
     fixture.db.close();
 
-    // 1. Park the active desk session for a voice interruption
-    const parked = callLearningOsTool("study_submit", {
-      dbPath,
-      action: "park",
-      goalId: GOAL_ID,
-      sessionId,
-      note: "Switching to voice between meetings",
-      nextMove: "Return to desk exercise tonight",
-    });
-    expect(parked).toMatchObject({
-      action: "park",
-      bookmark: { parkedSessionId: sessionId, note: "Switching to voice between meetings" },
-    });
+    const runtime = createLearningOsRuntime({ dataDir });
+    try {
+      const parked = await runtime.callTool("study_lifecycle", {
+        action: "park",
+        goalId: GOAL_ID,
+        sessionId,
+        note: "Switching to voice between meetings",
+        nextMove: "Return to desk exercise tonight",
+      });
+      expect(parked).toMatchObject({
+        receipt: { action: "park", bookmark: { parkedSessionId: sessionId, note: "Switching to voice between meetings" } },
+      });
 
-    // Normal study_next now bypasses parked desk session and surfaces bookmark + unpark
-    const bypassed = callLearningOsTool("study_next", { dbPath, goalId: GOAL_ID });
-    expect(bypassed).toMatchObject({
-      continuation: {
-        kind: "needs_budget",
-        bookmark: { parkedSessionId: sessionId },
-        allowedActions: ["set_budget_or_one_episode", "unpark"],
-      },
-    });
+      const bypassed = await runtime.callTool("study_resume", { goalId: GOAL_ID, resumeParked: false });
+      expect(bypassed).toMatchObject({
+        state: { phase: "needs_budget", bookmark: { parkedSessionId: sessionId } },
+      });
 
-    // Explicitly resuming parked recovers the exact saved question & commitment
-    const resumedParked = callLearningOsTool("study_next", {
-      dbPath,
-      goalId: GOAL_ID,
-      resumeParked: true,
-    });
-    expect(resumedParked).toMatchObject({
-      continuation: {
-        kind: "resume",
-        commitment: { sessionId, attemptId, pendingAction: "collect_response" },
-        presentation: { kind: "question", promptText: "Explain the transition." },
-      },
-    });
+      const resumedParked = await runtime.callTool("study_resume", { goalId: GOAL_ID, resumeParked: true });
+      expect(resumedParked).toMatchObject({
+        state: { phase: "awaiting_response", sessionId, attemptId, prompt: { question: "Explain the transition." } },
+      });
 
-    // Unpark before submitting
-    callLearningOsTool("study_submit", { dbPath, action: "unpark", goalId: GOAL_ID });
+      await runtime.callTool("study_lifecycle", { action: "unpark", goalId: GOAL_ID });
 
-    // 2. Simulate disconnect AFTER submission but BEFORE assessment
-    const db = createDatabase(dbPath);
-    const pendingSeq = (
-      db
-        .prepare("SELECT seq FROM attempt_subquestions WHERE attempt_id = ?")
-        .get(attemptId) as { seq: number }
-    ).seq;
-    const submittedText = "Unique submitted learner answer before disconnect.";
-    submitAttempt(db, attemptId, { questionSeq: pendingSeq, responseText: submittedText });
-    db.close();
+      const db = createDatabase(dbPath);
+      const pendingSeq = (
+        db.prepare("SELECT seq FROM attempt_subquestions WHERE attempt_id = ?").get(attemptId) as { seq: number }
+      ).seq;
+      const submittedText = "Unique submitted learner answer before disconnect.";
+      submitAttempt(db, attemptId, { questionSeq: pendingSeq, responseText: submittedText });
+      db.close();
 
-    // Fresh teacher resumes via study_next: sees exact submittedWork + alreadySubmitted + callable 'assess' action
-    const afterDisconnect = callLearningOsTool("study_next", { dbPath, goalId: GOAL_ID });
-    expect(afterDisconnect).toMatchObject({
-      continuation: {
-        kind: "resume",
-        commitment: {
+      const afterDisconnect = await runtime.callTool("study_resume", { goalId: GOAL_ID });
+      expect(afterDisconnect).toMatchObject({
+        state: {
+          phase: "awaiting_assessment",
           sessionId,
           attemptId,
-          pendingAction: "assess_response",
-          alreadySubmitted: true,
-          submittedWork: { attemptId, responseText: submittedText },
+          submittedResponse: submittedText,
         },
-        allowedActions: ["assess"],
-      },
-    });
+      });
 
-    // Fresh teacher completes assessment through MCP study_submit(action='assess') without error!
-    const finished = callLearningOsTool("study_submit", {
-      dbPath,
-      action: "assess",
-      attemptId,
-      assessment: {
-        evaluatorType: "agent",
-        assessmentBasis: "frozen_rubric",
-        objectiveResults: [
-          {
-            objectiveId: OBJECTIVE_ID,
-            result: "correct",
-            criteriaMet: ["mechanism"],
-            criteriaUnmet: [],
-            rationale: "Assessed after disconnect.",
-          },
-        ],
-      },
-    });
-    expect(finished).toMatchObject({
-      action: "assess",
-      feedbackClosed: true,
-    });
+      const finished = await runtime.callTool("study_assess", {
+        attemptId,
+        result: "correct",
+        metCriterionIds: ["mechanism"],
+        rationale: "Assessed after disconnect.",
+      }) as { receipt: { evidenceEventIds: string[]; feedbackClosed: boolean } };
+      expect(finished.receipt.feedbackClosed).toBe(true);
 
-    // 3. Partial invalidation -> resume surfaces correctionTargets + revise_evidence -> MCP revise fixes it
-    const evId = ((finished.evidenceEvents as Array<{ id: string }>)[0]!).id;
-    callLearningOsTool("study_submit", {
-      dbPath,
-      action: "revise",
-      evidenceEventId: evId,
-      revisionAction: "invalidate",
-      reason: "Re-evaluate.",
-    });
-    const afterInvalidation = callLearningOsTool("study_next", { dbPath, goalId: GOAL_ID });
-    expect(afterInvalidation).toMatchObject({
-      continuation: {
-        kind: "resume",
-        commitment: {
-          alreadySubmitted: true,
+      const evId = finished.receipt.evidenceEventIds[0]!;
+      await runtime.callTool("study_lifecycle", {
+        action: "revise",
+        evidenceEventId: evId,
+        revisionAction: "invalidate",
+        reason: "Re-evaluate.",
+      });
+      const afterInvalidation = await runtime.callTool("study_resume", { goalId: GOAL_ID });
+      expect(afterInvalidation).toMatchObject({
+        state: {
+          phase: "needs_evidence_revision",
           correctionTargets: [{ objectiveId: OBJECTIVE_ID, latestEvidenceEventId: evId }],
         },
-        allowedActions: ["revise"],
-      },
-    });
-    const restored = callLearningOsTool("study_submit", {
-      dbPath,
-      action: "revise",
-      evidenceEventId: evId,
-      revisionAction: "restore",
-      reason: "Original grade confirmed.",
-    });
-    expect(restored).toMatchObject({ action: "revise", revision: { action: "restore" } });
+      });
+      const restored = await runtime.callTool("study_lifecycle", {
+        action: "revise",
+        evidenceEventId: evId,
+        revisionAction: "restore",
+        reason: "Original grade confirmed.",
+      });
+      expect(restored).toMatchObject({ receipt: { revisionAction: "restore", revision: { action: "restore" } } });
+    } finally {
+      runtime.close();
+    }
   });
 
-  it("enforces privacy-safe allowlisted validation errors, discriminator union branches, and schema parity", () => {
-    const submitTool = MCP_TOOLS.find((t) => t.name === "study_submit")!;
-    expect(submitTool.inputSchema).toHaveProperty("allOf");
-    expect((submitTool.inputSchema.allOf as unknown[]).length).toBe(12);
-    expect(submitTool.inputSchema.allOf).toEqual(expect.arrayContaining([
-      expect.objectContaining({ if: { properties: { action: { const: "advance_step" } }, required: ["action"] }, then: { required: ["attemptId", "expectedQuestionSeq", "responseText", "nextQuestion"] } }),
-      expect.objectContaining({ if: { properties: { action: { const: "commit" } }, required: ["action"] }, then: { required: ["attemptId"] } }),
-      expect.objectContaining({ if: { properties: { action: { const: "reject_challenge" } }, required: ["action"] }, then: { required: ["reason", "defectScope", "detail"] } }),
-    ]));
-    expect(submitTool.inputSchema).toMatchObject({ additionalProperties: false });
+  it("enforces privacy-safe allowlisted validation errors, discriminator union branches, and schema parity", async () => {
+    const tools = buildPublicToolCatalog();
+    const respondTool = tools.find((t) => t.name === "study_respond")!;
+    expect(respondTool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
 
     const dir = mkdtempSync(join(tmpdir(), "learning-os-err-"));
     dirs.push(dir);
-    const dbPath = join(dir, "tutor.db");
+    const dataDir = join(dir, "data");
+    createProfile({ id: "learner", displayName: "Learner" }, { dataDir });
+    selectProfile("learner", { dataDir });
+    const dbPath = join(dataDir, "profiles", "learner", "tutor.db");
     const fixture = createKernelFixture(dbPath);
-    const { attemptId, sessionId } = fixture.openPracticeAttempt();
+    const { attemptId } = fixture.openPracticeAttempt();
     const seq = openAttemptSubquestion(fixture.db, attemptId, {
       promptText: "What happens next?",
       questionChunking: "default",
     }).seq;
     fixture.db.close();
 
-    // 1. Unknown nested key & invalid discriminator must NEVER echo privateLearnerText
-    const secret = "privateLearnerText";
-    const unknownKeyResp = handleJsonRpcMessage({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: {
-        name: "study_submit",
-        arguments: {
-          dbPath,
-          action: "clarify",
-          attemptId,
-          seq,
-          responseText: "Some answer",
-          followUpQuestion: { promptText: "Clarify?", [secret]: "leaked" },
+    const runtime = createLearningOsRuntime({ dataDir });
+    try {
+      const secret = "privateLearnerText";
+      const unknownKeyResp = await handleJsonRpcMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "study_respond",
+          arguments: {
+            action: "clarify",
+            attemptId,
+            expectedQuestionSeq: seq,
+            responseText: "Some answer",
+            followUpQuestion: "Clarify?",
+            [secret]: "leaked",
+          },
         },
-      },
-    });
-    const unknownPayload = JSON.parse(
-      ((unknownKeyResp?.result as { content: Array<{ text: string }> }).content[0]!).text,
-    );
-    expect(unknownPayload.code).toBe("INVALID_REQUEST");
-    expect(JSON.stringify(unknownPayload)).not.toContain(secret);
+      }, runtime);
+      const unknownPayload = JSON.parse(
+        ((unknownKeyResp?.result as { content: Array<{ text: string }> }).content[0]!).text,
+      );
+      expect(unknownPayload.code).toBe("INVALID_ARGUMENT");
+      expect(JSON.stringify(unknownPayload)).not.toContain(secret);
 
-    const badActionResp = handleJsonRpcMessage({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: {
-        name: "study_submit",
-        arguments: { dbPath, action: secret },
-      },
-    });
-    const badActionPayload = JSON.parse(
-      ((badActionResp?.result as { content: Array<{ text: string }> }).content[0]!).text,
-    );
-    expect(badActionPayload.action).toBeUndefined();
-    expect(badActionPayload.issues).toEqual(
-      expect.arrayContaining([expect.objectContaining({ path: "action", code: "invalid_value" })]),
-    );
-    expect(JSON.stringify(badActionPayload)).not.toContain(secret);
-
-    // 2. Incomplete atomic followUpQuestion identifies scopeCriterionId & scopeNote (not questionChunking='default')
-    const atomicResp = handleJsonRpcMessage({
-      jsonrpc: "2.0",
-      id: 3,
-      method: "tools/call",
-      params: {
-        name: "study_submit",
-        arguments: {
-          dbPath,
-          action: "clarify",
-          attemptId,
-          seq,
-          responseText: "Vague",
-          followUpQuestion: { promptText: "One step?", questionChunking: "atomic" },
+      const badActionResp = await handleJsonRpcMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "study_respond",
+          arguments: { action: secret, attemptId, expectedQuestionSeq: seq },
         },
-      },
-    });
-    const atomicPayload = JSON.parse(
-      ((atomicResp?.result as { content: Array<{ text: string }> }).content[0]!).text,
-    );
-    expect(atomicPayload.issues).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ path: "followUpQuestion.scopeCriterionId" }),
-        expect.objectContaining({ path: "followUpQuestion.scopeNote" }),
-      ]),
-    );
+      }, runtime);
+      const badActionPayload = JSON.parse(
+        ((badActionResp?.result as { content: Array<{ text: string }> }).content[0]!).text,
+      );
+      expect(badActionPayload.code).toBe("INVALID_ARGUMENT");
+      expect(JSON.stringify(badActionPayload)).not.toContain(secret);
 
-    // 3. Exclusive bound attemptId: 0 reports '> 0' (not '>= 0')
-    const zeroResp = handleJsonRpcMessage({
-      jsonrpc: "2.0",
-      id: 4,
-      method: "tools/call",
-      params: {
-        name: "study_submit",
-        arguments: {
-          dbPath,
-          action: "clarify",
-          attemptId: 0,
-          seq,
-          responseText: "Vague",
-          followUpQuestion: { promptText: "Clarify?" },
+      const zeroResp = await handleJsonRpcMessage({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "study_respond",
+          arguments: { action: "clarify", attemptId: 0, expectedQuestionSeq: seq, responseText: "Vague", followUpQuestion: "Clarify?" },
         },
-      },
-    });
-    const zeroPayload = JSON.parse(
-      ((zeroResp?.result as { content: Array<{ text: string }> }).content[0]!).text,
-    );
-    expect(zeroPayload.issues).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ path: "attemptId", expected: expect.stringContaining("> 0") }),
-      ]),
-    );
+      }, runtime);
+      expect(JSON.parse(((zeroResp?.result as { content: Array<{ text: string }> }).content[0]!).text)).toMatchObject({
+        code: "INVALID_ARGUMENT",
+      });
 
-    // 4. reconstruct(completed) without responseText is rejected as INVALID_REQUEST
-    const reconMissing = handleJsonRpcMessage({
-      jsonrpc: "2.0",
-      id: 5,
-      method: "tools/call",
-      params: {
-        name: "study_submit",
-        arguments: { dbPath, action: "reconstruct", sessionId, outcome: "completed" },
-      },
-    });
-    expect(
-      JSON.parse(((reconMissing?.result as { content: Array<{ text: string }> }).content[0]!).text),
-    ).toMatchObject({
-      code: "INVALID_REQUEST",
-      action: "reconstruct",
-      issues: expect.arrayContaining([expect.objectContaining({ path: "responseText" })]),
-    });
+      const reconMissing = await handleJsonRpcMessage({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "study_repair",
+          arguments: { action: "reconstruct", attemptId, outcome: "completed" },
+        },
+      }, runtime);
+      expect(
+        JSON.parse(((reconMissing?.result as { content: Array<{ text: string }> }).content[0]!).text),
+      ).toMatchObject({ code: "INVALID_ARGUMENT" });
+    } finally {
+      runtime.close();
+    }
 
     // 5. CLI registerChallenge '{}' reports INVALID_REQUEST (request), NOT persisted_state!
     const badReg = runSync(tsxBin, [kernelCliPath, "--db", ":memory:", "registerChallenge", "{}"], {
@@ -753,15 +664,10 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
     ).toThrow(/identity or grading specification conflict/i);
     db.close();
 
-    // Activate via public MCP study_next
-    const activated = callLearningOsTool("study_next", {
-      dbPath,
-      goalId: "goal-js",
-      activateBankItemId: "q-closures-1",
-    });
-    expect(activated).toMatchObject({
-      kind: "bank_item_activated",
-      activated: {
+    // Activate via kernel primitive
+    const db1 = createDatabase(dbPath);
+    try {
+      expect(activateQuestionBankItem(db1, { itemId: "q-closures-1", goalId: "goal-js" })).toMatchObject({
         itemId: "q-closures-1",
         conceptId: "js-closures",
         objectiveId: "js-closures:explain",
@@ -770,8 +676,10 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
         objectiveCreated: true,
         challengeCreated: true,
         goalAttached: true,
-      },
-    });
+      });
+    } finally {
+      db1.close();
+    }
 
     // Idempotent second activation returns identical matching target
     const db2 = createDatabase(dbPath);
@@ -938,7 +846,7 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
     });
   });
 
-  it("seeds fresh v24 frontend and backend-systems profiles from knowledge courses with working study_next", () => {
+  it("seeds fresh v24 frontend and backend-systems profiles from knowledge courses with working study_resume", async () => {
     const dir = mkdtempSync(join(tmpdir(), "learning-os-fresh-seed-"));
     dirs.push(dir);
     const dataDir = join(dir, "data");
@@ -999,23 +907,28 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
         db.close();
       }
 
-      // Verify study_next works cleanly from the seeded profile
-      const next = callLearningOsTool(
-        "study_next",
-        { profile: spec.profileId, oneEpisode: true },
-        { dataDir, knowledgeRoot },
-      );
-      expect(next).toMatchObject({
-        profile: spec.profileId,
-        continuation: {
-          kind: "recommend",
-          item: { objectiveId: expect.any(String) },
-        },
-      });
+      // Verify canonical study_resume works cleanly from the seeded profile
+      const runtime = createLearningOsRuntime({ dataDir, knowledgeRoot });
+      try {
+        const next = await runtime.callTool("study_resume", {
+          profile: spec.profileId,
+          oneEpisode: true,
+          autoOpenCalibrated: false,
+        });
+        expect(next).toMatchObject({
+          profile: spec.profileId,
+          state: {
+            phase: "recommendation",
+            intent: { objectiveId: expect.any(String) },
+          },
+        });
+      } finally {
+        runtime.close();
+      }
     }
   });
 
-  it("enforces stdout and frozen gradingBasis identically on reconnect and rejects conflicting artifacts", () => {
+  it("enforces stdout and frozen gradingBasis identically on reconnect and rejects invalid verification", () => {
     const dir = mkdtempSync(join(tmpdir(), "learning-os-reconnect-verif-"));
     dirs.push(dir);
     const dbPath = join(dir, "tutor.db");
@@ -1023,17 +936,15 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
 
     // Submit learner answer with artifact A, simulating disconnect before assessment
     const db = createDatabase(dbPath);
-    submitAttempt(db, prepared.attemptId, {
-      questionSeq: prepared.initialQuestionSeq!,
-      responseText: "next got undefined; saved draft.",
-      artifactRef: { file: "a.mjs", sha: "aaa" },
-    });
-    db.close();
+    try {
+      submitAttempt(db, prepared.attemptId, {
+        questionSeq: prepared.initialQuestionSeq!,
+        responseText: "next got undefined; saved draft.",
+        artifactRef: { file: "a.mjs", sha: "aaa" },
+      });
 
-    // Reconnect via study_next: must surface publicPrompt + submittedWork + alreadySubmitted + callable 'assess'
-    const resumed = callLearningOsTool("study_next", { dbPath, goalId: prepared.goalId }, { knowledgeRoot });
-    expect(resumed).toMatchObject({
-      continuation: {
+      const resumed = getStudyContinuation(db, { goalId: prepared.goalId, knowledgeRoot });
+      expect(resumed).toMatchObject({
         kind: "resume",
         commitment: {
           publicPrompt: expect.stringContaining("Promise"),
@@ -1046,111 +957,31 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
           },
         },
         allowedActions: ["verify", "assess"],
-      },
-    });
+      });
 
-    // 1. Reconnected assess with empty details: {} must be rejected
-    expect(() =>
-      callLearningOsTool(
-        "study_submit",
-        {
-          dbPath,
-          action: "assess",
-          attemptId: prepared.attemptId,
-          assessment: {
-            evaluatorType: "agent",
-            assessmentBasis: "mixed",
-            verificationOutput: { outcome: "passed", basis: "node", summary: "ok", details: {} },
-            objectiveResults: [
-              {
-                objectiveId: prepared.objectiveId,
-                result: "correct",
-                criteriaMet: ["output_order", "settlement_link"],
-                criteriaUnmet: [],
-                rationale: "ok",
-              },
-            ],
-          },
-        },
-        { knowledgeRoot },
-      ),
-    ).toThrow(/details\.stdout/);
-
-    // 2. Reconnected assess with wrong gradingBasis ('deterministic_execution' vs frozen 'mixed') must be rejected
-    expect(() =>
-      callLearningOsTool(
-        "study_submit",
-        {
-          dbPath,
-          action: "assess",
-          attemptId: prepared.attemptId,
-          assessment: {
-            evaluatorType: "agent",
-            assessmentBasis: "deterministic_execution",
-            verificationOutput: {
-              outcome: "passed",
-              basis: "node",
-              summary: "ok",
-              details: { stdout: ["next got undefined", "saved draft"] },
-            },
-            objectiveResults: [
-              {
-                objectiveId: prepared.objectiveId,
-                result: "correct",
-                criteriaMet: ["output_order", "settlement_link"],
-                criteriaUnmet: [],
-                rationale: "ok",
-              },
-            ],
-          },
-        },
-        { knowledgeRoot },
-      ),
-    ).toThrow(/requires assessmentBasis 'mixed'/);
-
-    // 3. Reconnected assess with conflicting artifactRef B must be rejected
-    expect(() =>
-      callLearningOsTool(
-        "study_submit",
-        {
-          dbPath,
-          action: "assess",
-          attemptId: prepared.attemptId,
-          artifactRef: { file: "b.mjs", sha: "bbb" },
-          assessment: {
-            evaluatorType: "agent",
-            assessmentBasis: "mixed",
-            verificationOutput: {
-              outcome: "passed",
-              basis: "node",
-              summary: "ok",
-              details: { stdout: ["next got undefined", "saved draft"] },
-            },
-            objectiveResults: [
-              {
-                objectiveId: prepared.objectiveId,
-                result: "correct",
-                criteriaMet: ["output_order", "settlement_link"],
-                criteriaUnmet: [],
-                rationale: "ok",
-              },
-            ],
-          },
-        },
-        { knowledgeRoot },
-      ),
-    ).toThrow(/artifactRef/);
-
-    // 4. Matching frozen basis + recorded stdout succeeds cleanly
-    const ok = callLearningOsTool(
-      "study_submit",
-      {
-        dbPath,
-        action: "assess",
-        attemptId: prepared.attemptId,
-        assessment: {
+      // 1. Reconnected assess with empty details: {} must be rejected
+      expect(() =>
+        recordAssessment(db, prepared.attemptId, {
           evaluatorType: "agent",
           assessmentBasis: "mixed",
+          verificationOutput: { outcome: "passed", basis: "node", summary: "ok", details: {} },
+          objectiveResults: [
+            {
+              objectiveId: prepared.objectiveId,
+              result: "correct",
+              criteriaMet: ["output_order", "settlement_link"],
+              criteriaUnmet: [],
+              rationale: "ok",
+            },
+          ],
+        }),
+      ).toThrow(/details\.stdout/);
+
+      // 2. Reconnected assess with wrong gradingBasis ('deterministic_execution' vs frozen 'mixed') must be rejected
+      expect(() =>
+        recordAssessment(db, prepared.attemptId, {
+          evaluatorType: "agent",
+          assessmentBasis: "deterministic_execution",
           verificationOutput: {
             outcome: "passed",
             basis: "node",
@@ -1166,11 +997,33 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
               rationale: "ok",
             },
           ],
+        }),
+      ).toThrow(/requires assessmentBasis 'mixed'/);
+
+      // 3. Matching frozen basis + recorded stdout succeeds cleanly
+      const ok = recordAssessment(db, prepared.attemptId, {
+        evaluatorType: "agent",
+        assessmentBasis: "mixed",
+        verificationOutput: {
+          outcome: "passed",
+          basis: "node",
+          summary: "ok",
+          details: { stdout: ["next got undefined", "saved draft"] },
         },
-      },
-      { knowledgeRoot },
-    );
-    expect(ok).toMatchObject({ action: "assess", feedbackClosed: true });
+        objectiveResults: [
+          {
+            objectiveId: prepared.objectiveId,
+            result: "correct",
+            criteriaMet: ["output_order", "settlement_link"],
+            criteriaUnmet: [],
+            rationale: "ok",
+          },
+        ],
+      });
+      expect(ok.evidenceEvents).toHaveLength(1);
+    } finally {
+      db.close();
+    }
   });
 
   it("blocks clearing a misconception on zero met criteria and keeps dual-criterion claim resolution independent of rubric order", () => {
@@ -1324,7 +1177,7 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
     }
   });
 
-  it("preserves clarify answers in handoff, blocks parking submitted work, exposes MCP abandon, and fixes partial-invalidation actions", () => {
+  it("preserves clarify answers in handoff, blocks parking submitted work, exposes MCP abandon, and fixes partial-invalidation actions", async () => {
     const dir = mkdtempSync(join(tmpdir(), "learning-os-handoff-p2-"));
     dirs.push(dir);
     const dbPath = join(dir, "tutor.db");
@@ -1359,58 +1212,68 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
     const q1 = openAttemptSubquestion(db, a1.id, { promptText: "Explain and predict.", questionChunking: "default" });
     db.close();
 
-    // Clarify saves part 1 -> fresh study_next must return part 1 in answeredSubquestions
-    const clarified = callLearningOsTool("study_submit", {
-      dbPath,
-      action: "clarify",
-      attemptId: a1.id,
-      seq: q1.seq,
-      responseText: "Part 1 partial claim.",
-      followUpQuestion: { promptText: "What exact value prints?" },
-    });
-    const q2Seq = (clarified.subquestion as { seq: number }).seq;
-    const afterClarify = callLearningOsTool("study_next", { dbPath, goalId: GOAL_ID });
-    expect(afterClarify).toMatchObject({
-      continuation: {
-        kind: "resume",
-        commitment: {
-          publicPrompt: "Explain AND predict the transition.",
+    // Clarify saves part 1 -> fresh study_resume must return part 1 in answeredSubquestions
+    const dataDir = join(dir, "managed-data");
+    createProfile({ id: "learner", displayName: "Learner" }, { dataDir });
+    selectProfile("learner", { dataDir });
+    const managedDbPath = join(dataDir, "profiles", "learner", "tutor.db");
+    const reader = new Database(dbPath, { readonly: true });
+    await reader.backup(managedDbPath);
+    reader.close();
+
+    const runtime = createLearningOsRuntime({ dataDir, knowledgeRoot });
+    try {
+      const clarified = await runtime.callTool("study_respond", {
+        action: "clarify",
+        attemptId: a1.id,
+        expectedQuestionSeq: q1.seq,
+        responseText: "Part 1 partial claim.",
+        followUpQuestion: "What exact value prints?",
+      }) as { receipt: { nextQuestionSeq: number } };
+      const q2Seq = clarified.receipt.nextQuestionSeq;
+      const afterClarify = await runtime.callTool("study_resume", { goalId: GOAL_ID });
+      expect(afterClarify).toMatchObject({
+        state: {
+          phase: "awaiting_response",
+          originalPublicPrompt: "Explain AND predict the transition.",
           answeredSubquestions: [{ seq: q1.seq, responseText: "Part 1 partial claim." }],
         },
-      },
-    });
+      });
 
-    // Submit attempt without assessing -> parking submitted session must be REJECTED
-    const db2 = createDatabase(dbPath);
-    submitAttempt(db2, a1.id, { questionSeq: q2Seq, responseText: "Final answer." });
-    expect(() => setGoalBookmark(db2, GOAL_ID, { parkedSessionId: s1.id })).toThrow(/Cannot park/);
+      // Submit attempt without assessing -> parking submitted session must be REJECTED
+      const db2 = createDatabase(managedDbPath);
+      submitAttempt(db2, a1.id, { questionSeq: q2Seq, responseText: "Final answer." });
+      expect(() => setGoalBookmark(db2, GOAL_ID, { parkedSessionId: s1.id })).toThrow(/Cannot park/);
 
-    // Assess both targets, then invalidate ONLY one -> allowedActions must be ['revise_evidence'] (not assess_submitted)
-    const committed = recordAssessment(db2, a1.id, {
-      evaluatorType: "agent",
-      assessmentBasis: "frozen_rubric",
-      objectiveResults: [
-        { objectiveId: OBJECTIVE_ID, result: "correct", criteriaMet: ["c1"], criteriaUnmet: [], rationale: "OK" },
-        { objectiveId: secondObj, result: "correct", criteriaMet: ["c2"], criteriaUnmet: [], rationale: "OK" },
-      ],
-    });
-    reviseEvidence(db2, committed.evidenceEvents[0]!.id, { action: "invalidate", reason: "Recheck c1." });
-    const partialResume = getStudyContinuation(db2, { goalId: GOAL_ID });
-    expect(partialResume).toMatchObject({
-      kind: "resume",
-      commitment: { alreadySubmitted: true },
-      allowedActions: ["revise"],
-    });
-    reviseEvidence(db2, committed.evidenceEvents[0]!.id, { action: "restore", reason: "OK" });
-    completeSessionFeedback(db2, s1.id);
+      // Assess both targets, then invalidate ONLY one -> allowedActions must be ['revise']
+      const committed = recordAssessment(db2, a1.id, {
+        evaluatorType: "agent",
+        assessmentBasis: "frozen_rubric",
+        objectiveResults: [
+          { objectiveId: OBJECTIVE_ID, result: "correct", criteriaMet: ["c1"], criteriaUnmet: [], rationale: "OK" },
+          { objectiveId: secondObj, result: "correct", criteriaMet: ["c2"], criteriaUnmet: [], rationale: "OK" },
+        ],
+      });
+      reviseEvidence(db2, committed.evidenceEvents[0]!.id, { action: "invalidate", reason: "Recheck c1." });
+      const partialResume = getStudyContinuation(db2, { goalId: GOAL_ID });
+      expect(partialResume).toMatchObject({
+        kind: "resume",
+        commitment: { alreadySubmitted: true },
+        allowedActions: ["revise"],
+      });
+      reviseEvidence(db2, committed.evidenceEvents[0]!.id, { action: "restore", reason: "OK" });
+      completeSessionFeedback(db2, s1.id);
 
-    // Open another unsubmitted session and abandon it via MCP study_submit(action='abandon')
-    const s2 = createSession(db2, { goalId: GOAL_ID, mode: "practice" });
-    openAttempt(db2, "two-target-ch", 1, s2.id);
-    db2.close();
+      // Open another unsubmitted session and abandon it via canonical study_lifecycle(action='abandon')
+      const s2 = createSession(db2, { goalId: GOAL_ID, mode: "practice" });
+      openAttempt(db2, "two-target-ch", 1, s2.id);
+      db2.close();
 
-    const abandoned = callLearningOsTool("study_submit", { dbPath, action: "abandon", sessionId: s2.id });
-    expect(abandoned).toMatchObject({ action: "abandon", session: { id: s2.id, phase: "complete" } });
+      const abandoned = await runtime.callTool("study_lifecycle", { action: "abandon", sessionId: s2.id });
+      expect(abandoned).toMatchObject({ receipt: { action: "abandon", sessionId: s2.id }, state: { phase: "abandoned" } });
+    } finally {
+      runtime.close();
+    }
   });
 
   it("prevents silent goal creation in startSession/setGoalObjective, rejects strengthened bank reimport, and defaults trace coverage to unknown", () => {
@@ -1524,159 +1387,109 @@ describe("v24 architectural upgrades & adversarial regressions", () => {
         reader.close();
       }
 
-      const next = callLearningOsTool(
-        "study_next",
-        { dbPath: copyPath, goalId: "goal-wal", oneEpisode: true },
-        { knowledgeRoot },
-      );
-      expect(next).toMatchObject({
-        continuation: { kind: "recommend", item: { objectiveId: "c-wal:explain" } },
-      });
+      const copyDb = new Database(copyPath, { readonly: true });
+      try {
+        const next = getStudyContinuation(copyDb, { goalId: "goal-wal", oneEpisode: true, knowledgeRoot });
+        expect(next).toMatchObject({
+          kind: "recommend",
+          item: { objectiveId: "c-wal:explain" },
+        });
+      } finally {
+        copyDb.close();
+      }
     } finally {
       live.close();
     }
   });
 
-  it("verifies packaged prediction cases via MCP action='verify' (new & already-submitted), rejects unmatched custom cases, and serves packaged SKILL.md via MCP + CLI study", () => {
-    // 1. MCP initialize.instructions matches packaged SKILL.md body verbatim and publishes nested assessment schema
-    const skillRaw = readFileSync(join(repoRoot, "skills", "learning-os-teacher", "SKILL.md"), "utf8");
-    const skillBody = skillRaw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/u, "").trim();
-    expect(loadPackagedSkillInstructions()).toBe(skillBody);
-
-    const initResp = handleJsonRpcMessage({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2025-03-26" },
-    });
-    expect((initResp?.result as { instructions: string }).instructions).toBe(skillBody);
-
-    const submitSchema = MCP_TOOLS.find((t) => t.name === "study_submit")!.inputSchema as {
-      properties: { assessment: { required: string[]; properties: { objectiveResults: { items: { required: string[] } } } } };
-    };
-    expect(submitSchema.properties.assessment.required).toEqual([
-      "evaluatorType",
-      "assessmentBasis",
-      "objectiveResults",
-    ]);
-    expect(submitSchema.properties.assessment.properties.objectiveResults.items.required).toEqual(
-      expect.arrayContaining(["objectiveId", "result", "criteriaMet", "criteriaUnmet", "rationale"]),
-    );
-
-    // 2. action='verify' commits an unsubmitted response and executes the packaged Node case
+  it("verifies packaged prediction cases through canonical runtime, serves packaged SKILL.md via MCP, and exposes CLI study", async () => {
     const dir = mkdtempSync(join(tmpdir(), "learning-os-mcp-verify-"));
     dirs.push(dir);
-    const dbPath = join(dir, "tutor.db");
+    const dataDir = join(dir, "data");
+    createProfile({ id: "learner", displayName: "Learner" }, { dataDir });
+    selectProfile("learner", { dataDir });
+    const dbPath = join(dataDir, "profiles", "learner", "tutor.db");
+    rmSync(dbPath, { force: true });
     const prepared = prepareTeacherScenario("calibrated_promises_missing_return_answer", dbPath);
     const scenario = teacherScenarios.find((s) => s.id === "calibrated_promises_missing_return_answer")!;
 
-    const verifiedFirst = callLearningOsTool(
-      "study_submit",
-      {
-        dbPath,
-        action: "verify",
-        attemptId: prepared.attemptId,
-        questionSeq: prepared.initialQuestionSeq!,
-        responseText: scenario.learnerMessage,
-      },
-      { knowledgeRoot },
-    ) as { verificationOutput: Record<string, unknown>; alreadySubmitted: boolean };
-    expect(verifiedFirst).toMatchObject({
-      action: "verify",
-      attemptId: prepared.attemptId,
-      alreadySubmitted: false,
-      verificationOutput: {
-        outcome: "passed",
-        basis: "deterministic_execution",
-        details: { stdout: ["next got undefined", "saved draft"] },
-      },
-    });
-
-    // Idempotent retry on already-submitted attempt succeeds; conflicting text is rejected
-    const verifiedRetry = callLearningOsTool(
-      "study_submit",
-      { dbPath, action: "verify", attemptId: prepared.attemptId },
-      { knowledgeRoot },
-    );
-    expect(verifiedRetry).toMatchObject({
-      action: "verify",
-      alreadySubmitted: true,
-      verificationOutput: { details: { stdout: ["next got undefined", "saved draft"] } },
-    });
-    expect(() =>
-      callLearningOsTool(
-        "study_submit",
-        { dbPath, action: "verify", attemptId: prepared.attemptId, responseText: "altered" },
-        { knowledgeRoot },
-      ),
-    ).toThrow(/already submitted/i);
-
-    // Passing returned verificationOutput straight into assess closes feedback and passes all scenario checks
-    const assessed = callLearningOsTool(
-      "study_submit",
-      {
-        dbPath,
-        action: "assess",
-        attemptId: prepared.attemptId,
-        assessment: {
-          evaluatorType: "agent",
-          assessmentBasis: "mixed",
-          verificationOutput: verifiedFirst.verificationOutput,
-          objectiveResults: [
-            {
-              objectiveId: prepared.objectiveId,
-              result: "correct",
-              criteriaMet: ["output_order", "settlement_link"],
-              criteriaUnmet: [],
-              rationale: "Matched verified output and explained missing return settlement.",
-            },
-          ],
-        },
-      },
-      { knowledgeRoot },
-    );
-    expect(assessed).toMatchObject({ action: "assess", feedbackClosed: true });
-    expect(inspectTeacherScenario(dbPath, prepared).every((check) => check.passed)).toBe(true);
-
-    // 3. Unmatched custom challenge rejects verify cleanly while preserving committed response and 0 evidence
-    const customDbPath = join(dir, "custom.db");
-    const fixture = createKernelFixture(customDbPath);
-    const { attemptId } = fixture.openPracticeAttempt();
-    fixture.db.close();
-    expect(() =>
-      callLearningOsTool(
-        "study_submit",
-        { dbPath: customDbPath, action: "verify", attemptId, responseText: "My custom prediction." },
-        { knowledgeRoot },
-      ),
-    ).toThrow(/No packaged deterministic case matches/);
-    const customDb = createDatabase(customDbPath);
+    const runtime = createLearningOsRuntime({ dataDir, knowledgeRoot });
     try {
-      expect(customDb.prepare("SELECT response_text FROM attempts WHERE id = ?").get(attemptId)).toEqual({
-        response_text: "My custom prediction.",
+      // 1. MCP initialize.instructions matches packaged SKILL.md body verbatim
+      const skillRaw = readFileSync(join(repoRoot, "skills", "learning-os-teacher", "SKILL.md"), "utf8");
+      const skillBody = skillRaw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/u, "").trim();
+      expect(loadPackagedSkillInstructions()).toBe(skillBody);
+
+      const initResp = await handleJsonRpcMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25" },
+      }, runtime);
+      expect((initResp?.result as { instructions: string }).instructions).toBe(skillBody);
+
+      // 2. Committing the answer auto-runs packaged deterministic verification and reveals verificationOutput
+      const committed = await runtime.callTool("study_respond", {
+        action: "commit",
+        attemptId: prepared.attemptId,
+        expectedQuestionSeq: prepared.initialQuestionSeq!,
+        responseText: scenario.learnerMessage,
       });
-      expect(customDb.prepare("SELECT COUNT(*) AS c FROM evidence_events").get()).toEqual({ c: 0 });
+      expect(committed).toMatchObject({
+        receipt: { attemptId: prepared.attemptId, alreadySubmitted: false },
+        state: {
+          phase: "awaiting_assessment",
+          verificationOutput: {
+            outcome: "passed",
+            basis: "deterministic_execution",
+            details: { stdout: ["next got undefined", "saved draft"] },
+          },
+        },
+      });
+
+      // Idempotent commit retry succeeds; conflicting response fails
+      const retryCommit = await runtime.callTool("study_respond", {
+        action: "commit",
+        attemptId: prepared.attemptId,
+        expectedQuestionSeq: prepared.initialQuestionSeq!,
+        responseText: scenario.learnerMessage,
+      });
+      expect(retryCommit).toMatchObject({ receipt: { alreadySubmitted: true } });
+      await expect(runtime.callTool("study_respond", {
+        action: "commit",
+        attemptId: prepared.attemptId,
+        expectedQuestionSeq: prepared.initialQuestionSeq!,
+        responseText: "altered",
+      })).rejects.toThrow(/differs from the saved answer/i);
+
+      // Assessing closes feedback and passes all scenario checks
+      const assessed = await runtime.callTool("study_assess", {
+        attemptId: prepared.attemptId,
+        result: "correct",
+        metCriterionIds: ["output_order", "settlement_link"],
+        rationale: "Matched verified output and explained missing return settlement.",
+      });
+      expect(assessed).toMatchObject({ receipt: { feedbackClosed: true }, state: { phase: "completion" } });
+      expect(inspectTeacherScenario(dbPath, prepared).every((check) => check.passed)).toBe(true);
     } finally {
-      customDb.close();
+      runtime.close();
     }
 
-    // 4. Local CLI `tutor study describe` & `tutor study study_next` forward cleanly to the shared 5-tool dispatcher
+    // 3. Local CLI `tutor study describe` & `tutor study study_status` forward cleanly to canonical runtime
     const cliTs = join(repoRoot, "src", "cli.ts");
-    const described = runSync(tsxBin, [cliTs, "study", "describe", "study_submit"], {
+    const described = runSync(tsxBin, [cliTs, "study", "describe", "study_assess"], {
       cwd: repoRoot,
       encoding: "utf8",
     });
     expect(described.status).toBe(0);
-    expect(JSON.parse(described.stdout)).toMatchObject({ name: "study_submit" });
+    expect(JSON.parse(described.stdout)).toMatchObject({ name: "study_assess" });
 
-    const cliNext = runSync(
+    const cliStatus = runSync(
       tsxBin,
-      [cliTs, "study", "study_next", JSON.stringify({ dbPath: customDbPath, goalId: GOAL_ID })],
+      [cliTs, "--data-dir", dataDir, "study", "study_status", JSON.stringify({ profile: "learner" })],
       { cwd: repoRoot, encoding: "utf8" },
     );
-    expect(cliNext.status).toBe(0);
-    expect(JSON.parse(cliNext.stdout)).toMatchObject({
-      continuation: { kind: "resume", commitment: { alreadySubmitted: true } },
-    });
+    expect(cliStatus.status, cliStatus.stderr).toBe(0);
+    expect(JSON.parse(cliStatus.stdout)).toMatchObject({ profile: "learner" });
   });
 });
