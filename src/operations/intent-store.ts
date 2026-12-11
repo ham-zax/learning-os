@@ -31,6 +31,7 @@ export interface IntentBinding extends BindingFields {
   expiresAt: string;
   coreRevision: string;
   contractVersion: number;
+  teachingContractSha256?: string;
   consumedBy: string | null;
 }
 
@@ -107,7 +108,9 @@ export function validateIntentJournal(raw: unknown, registeredProfiles?: Readonl
   function isBinding(binding: unknown): binding is IntentBinding {
     return isRecord(binding) && nonempty(binding.bindingId) && knownProfile(binding.profile) &&
       nonempty(binding.goalId) && nonempty(binding.source) && nonempty(binding.coreRevision) &&
-      binding.contractVersion === BINDING_CONTRACT_VERSION && timestamp(binding.createdAt) &&
+      binding.contractVersion === BINDING_CONTRACT_VERSION &&
+      (binding.teachingContractSha256 === undefined || nonempty(binding.teachingContractSha256)) &&
+      timestamp(binding.createdAt) &&
       timestamp(binding.expiresAt) && (binding.consumedBy === null || nonempty(binding.consumedBy)) &&
       isRecord(binding.intent) && isRecord(binding.effective) &&
       isRecord(binding.anchor) && nonempty(binding.anchor.state);
@@ -178,6 +181,7 @@ function lockedError(message: string) {
 export interface IntentStoreOptions {
   path: string;
   coreRevision: string;
+  teachingContractSha256?: string;
   ttlMs?: number;
   retentionMs?: number;
   now?: () => string;
@@ -190,7 +194,7 @@ export interface IntentStoreOptions {
  * concurrently against the same store; migration requires quiescence.
  */
 export function createIntentStore({
-  path, coreRevision, ttlMs = DEFAULT_TTL_MS,
+  path, coreRevision, teachingContractSha256, ttlMs = DEFAULT_TTL_MS,
   retentionMs = Math.max(ttlMs * 2, DEFAULT_RETENTION_MS),
   now = () => new Date().toISOString(),
 }: IntentStoreOptions) {
@@ -342,7 +346,9 @@ export function createIntentStore({
       bindingId: `ib_${randomBytes(24).toString("hex")}`,
       source, profile, goalId, intent, effective, anchor, createdAt,
       expiresAt: new Date(Date.parse(createdAt) + ttlMs).toISOString(),
-      coreRevision, contractVersion: BINDING_CONTRACT_VERSION, consumedBy: null,
+      coreRevision, contractVersion: BINDING_CONTRACT_VERSION,
+      ...(teachingContractSha256 ? { teachingContractSha256 } : {}),
+      consumedBy: null,
     };
   }
 

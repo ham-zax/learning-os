@@ -49,10 +49,48 @@ function tokens(text: string): string[] {
     .split(/[^a-z0-9]+/u)
     .filter((word) => word.length >= 2 && !STOP_WORDS.has(word))
     .map((word) =>
-      word.length > 4 && word.endsWith("s") && !word.endsWith("ss")
+      word.length > 4 && word.endsWith("s") && !word.endsWith("ss") && word !== "postgres"
         ? word.slice(0, -1)
         : word,
     );
+}
+
+interface TopicQualifier {
+  precedingTerms: string[];
+  terms: string[];
+}
+
+function topicQualifiers(question: string): TopicQualifier[] {
+  const firstSentence = question.split(/[?!;\r\n]+|\.(?=\s|$)/u, 1)[0]!;
+  const leading = /^\s*(?:in|within)\s+([^,]+),/iu.exec(firstSentence);
+  const subject = firstSentence.slice(leading?.[0].length ?? 0);
+  const qualifiers = [...subject.matchAll(/\b(?:in|within|of)\s+/giu)].map((match) => ({
+    precedingTerms: tokens(subject.slice(0, match.index)),
+    terms: tokens(subject.slice(match.index + match[0].length).split(",", 1)[0]!),
+  }));
+  if (leading) qualifiers.unshift({ precedingTerms: [], terms: tokens(leading[1]!) });
+  return qualifiers;
+}
+
+const CONTEXT_ALIASES = new Map([
+  ["javascript", "js"],
+  ["nodejs", "node"],
+  ["postgres", "database"],
+  ["postgresql", "database"],
+]);
+
+function supportsQualifier(qualifier: TopicQualifier, names: Set<string>, context: Set<string>): boolean {
+  const { precedingTerms, terms } = qualifier;
+  // A preposition inside the concept name does not start a domain qualifier.
+  if (precedingTerms.length && new Set(precedingTerms.filter((term) => names.has(term))).size < 2) {
+    return true;
+  }
+  const extraTerms = terms.filter((term) => !precedingTerms.includes(term));
+  const qualifierText = extraTerms.join(" ");
+  if (!qualifierText || /^(?:(?:simple|plain|practical|technical) (?:term|language|way)|practice)$/u.test(qualifierText)) {
+    return true;
+  }
+  return extraTerms.some((term) => context.has(CONTEXT_ALIASES.get(term) ?? term));
 }
 
 function readApprovedFile(root: string, parts: string[], maxBytes: number): string | null {
@@ -165,6 +203,7 @@ export function findCurriculumSummary(
   const orderedQuery = tokens(question);
   const query = [...new Set(orderedQuery)];
   if (query.length < 2) return null;
+  const qualifiers = topicQualifiers(question);
 
   const root = resolveTrustedKnowledgeRoot(knowledgeRoot);
   if (!root) return null;
@@ -232,7 +271,15 @@ export function findCurriculumSummary(
   candidates.sort((a, b) => b.score - a.score);
   for (const { score: _score, ...concept } of candidates) {
     const summary = readSummary(root, concept.topicId, concept.conceptId);
-    if (summary) return { ...concept, ...summary };
+    if (!summary) continue;
+
+    // A title (or title prefix) can name different concepts in different fields.
+    // Require authored context for an explicit qualifier before returning a match.
+    const names = new Set(tokens(concept.title + " " + concept.conceptId));
+    const context = new Set([...names, ...tokens(concept.topicName + " " + summary.excerpt)]);
+    if (qualifiers.every((qualifier) => supportsQualifier(qualifier, names, context))) {
+      return { ...concept, ...summary };
+    }
   }
   return null;
 }

@@ -1,80 +1,177 @@
-/**
- * Conservative source routing for universal ad-hoc teaching.
- *
- * Detects when an ad-hoc conceptual question actually targets a configured
- * local repository's implementation, while keeping historical, etymological,
- * analogical, and explicitly disclaimed non-repo questions on the ad-hoc path.
- */
 import type { ReposConfig } from "../runtime-config.js";
 
-const NON_REPO_DISCLAIMER_RE =
-  /\bnot\s+(?:a|the|our|this)?\s*(?:software\s+(?:repo(?:sitory)?|project)|repo(?:sitory)?|codebase)\b/iu;
+export type SourceRouteDecision =
+  | { kind: "general_or_curriculum" }
+  | { kind: "registered_repository"; repo: string; evidence: string[] }
+  | { kind: "clarify_ambiguous"; candidates: string[]; reason: string };
 
-const STRONG_CODEBASE_CUE_RE =
-  /(?:(?:\b(?:repo(?:sitory)?|codebase|source\s+code|source\s+file|surface-renderer|renderer\s+code|app-runtime|agent-runtime|workspace-session)\b)|(?:\b(?:packages|apps|src)\/)|(?:\.(?:ts|tsx|js|mjs|json)\b))/iu;
+const NON_REPO_DISCLAIMER =
+  /\bnot\s+(?:(?:a|an|the|our|your|this)\s+)?(?:software\s+(?:project|repo(?:sitory)?|codebase)|repo(?:sitory)?|codebase)\b/iu;
+const REPOSITORY_CUE =
+  /\b(?:repo(?:sitory)?|codebase|source\s+(?:code|files?)|(?:renderer|compiler)\s+code|package\.json|tsconfig(?:\.json)?|pull\s+request)\b|\b(?:src|packages|apps|lib)\//iu;
+const FILE_REFERENCE = /\b(?:[\w.-]+\/)*[\w.-]+\.(?:[cm]?js|jsx|tsx?|json|py|rs|go|toml|ya?ml)\b/giu;
+const SOFTWARE_TERMS = [
+  "git", "commits?", "branches?", "typescript", "javascript", "python", "rust",
+  "react", "node\\.js", "npm", "api", "cli", "sdk", "mcp", "sql", "http", "json", "yaml",
+  "renderers?", "compilers?", "parsers?", "query\\s+engine", "ui", "runtimes?", "middleware",
+  "endpoints?", "routing", "routers?", "handlers?", "patch(?:es|ed|ing)?", "sync(?:s|ed|ing)?",
+  "bundles?", "bundlers?", "linters?", "packages?", "imports?", "exports?", "refactor(?:ing)?",
+  "stack\\s+trace", "bugs?", "exceptions?", "entry[ -]?points?", "hooks?", "plugins?",
+  "serializ(?:e|es|ed|ing|ation)", "schema\\s+validation",
+].join("|");
+const SOFTWARE_CUE = new RegExp("\\b(?:" + SOFTWARE_TERMS + ")\\b", "iu");
+const LANGUAGE_OR_RUNTIME_CUE = /\b(?:in|with|uses?|using)\s+(Go|Node)\b|\b(Go|Node)\s+(?:code|modules?|runtimes?)\b/u;
+const COMMON_NOUN_PREFIX =
+  /\ban?\s+(?:(?!(?:and|or|in|of|for|to|is|was|with|at|named|called)\b)[\p{L}-]+\s+){0,2}["“]?$/iu;
 
-const PROJECT_TECH_NOUN =
-  "(?:project|renderer|renderers|compiler|compilers|ui\\s+engine|dynamic\\s+ui|query\\s+engine|implementation|implementations|architecture|code|routing|handler|handlers|pipeline|pipelines|component|components|module|modules|package|packages|function|functions|schema|schemas|spec|specs|surface|surfaces|cli|api|sync|runtime|store|state|repo(?:sitory)?|codebase)";
+const GENERIC_PATH_TOKENS = new Set([
+  "src", "lib", "index", "main", "util", "type", "common", "core", "app", "pkg", "package",
+  "test", "fixture", "spec", "readme", "config", "shared", "code", "repo", "repository", "codebase",
+  "project", "file", "folder", "directory", "doc", "module", "base", "name", "helper", "data", "status",
+  "function", "structure", "architecture", "system", "component", "state", "source", "design",
+  "model", "material", "report", "element", "unit", "flow", "layer", "pattern", "table", "rule",
+  "law", "class", "object", "interface", "context", "value", "key", "record", "network",
+  "scale", "token", "block", "chain", "bridge",
+]);
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^$\{\}()|[\]\\]/gu, "\\$&");
+}
+
+function namePattern(name: string): string {
+  return "(?<![\\p{L}\\p{N}_])" + escapeRegex(name) + "(?![\\p{L}\\p{N}_])";
+}
+
+function usesGeneralFraming(question: string, name: string): boolean {
+  const escaped = escapeRegex(name);
+  const framing = new RegExp(
+    "\\busing\\s+(?:[\\p{L}-]+\\s+){0,3}" + escaped +
+      "(?:e|es|s)?\\s+as\\s+an?\\s+(?:analogy|metaphor)\\b|" +
+    namePattern(name) + "\\s+(?:functions?|serves?|acts?)\\s+as\\s+an?\\s+(?:analogy|metaphor)\\b|" +
+    "\\bwhy\\s+[^?.!]*\\b(?:named|called)\\s+(?:after\\s+)?[\"“]?" + namePattern(name) + "|" +
+    "\\b(?:origin|etymology)\\s+of\\s+(?:the\\s+)?(?:(?:[\\p{L}-]+\\s+){0,3}(?:name|word|term)\\s+)?[\"“]?" +
+      namePattern(name),
+    "iu",
+  );
+  return framing.test(question);
+}
+
+function identifierTokens(text: string): string[] {
+  return text
+    .replace(/([\p{Lu}])([\p{Lu}][\p{Ll}])/gu, "$1 $2")
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((token) => token.length >= 2)
+    .map((token) => token.replace(/(?:ies$|(?<!s|u)s$)/u, (ending) => ending === "ies" ? "y" : ""));
+}
 
 export function configuredRepoNames(reposConfig?: ReposConfig): string[] {
   return Object.keys(reposConfig?.repos ?? {});
+}
+
+export function resolveSourceRoute(
+  reposConfig: ReposConfig | undefined,
+  question: string,
+): SourceRouteDecision {
+  const general = { kind: "general_or_curriculum" } as const;
+  const names = configuredRepoNames(reposConfig).sort();
+  if (!reposConfig || !names.length || NON_REPO_DISCLAIMER.test(question)) return general;
+  if (names.some((name) => usesGeneralFraming(question, name))) return general;
+
+  const registeredNameTokens = new Set(names.flatMap(identifierTokens));
+  const repos = names.map((repo) => {
+    const entry = reposConfig.repos[repo]!;
+    const paths = [...new Set([...entry.allowedPaths, ...(entry.entryPoints ?? [])])];
+    const identifiers = new Set(paths
+      .flatMap((path) => identifierTokens(path.replace(/\.[^./]+$/u, "")))
+      .filter((token) => !GENERIC_PATH_TOKENS.has(token) && !registeredNameTokens.has(token)));
+    const name = namePattern(repo);
+    return {
+      repo,
+      paths,
+      identifiers,
+      mention: new RegExp(name, "giu"),
+      boundSoftwareCue: new RegExp(
+        name + "(?:['’]s)?\\s+(?:(?!(?:in|of|for|to|is|was|with|at)\\b)[\\p{L}-]+\\s+){0,2}" +
+          "(?:" + SOFTWARE_TERMS + "|repo(?:sitory)?|codebase)\\b",
+        "iu",
+      ),
+    };
+  });
+  const named = new Map<string, Set<string>>();
+  const byPath = new Map<string, Set<string>>();
+  const bySubsystem = new Map<string, Set<string>>();
+  let hasNamedReference = false;
+  let hasRepositoryCue = false;
+
+  for (const sentence of question.split(/[?!;\r\n]+|\.(?=\s|$)/u)) {
+    const repositoryCue = sentence.match(REPOSITORY_CUE)?.[0];
+    const subject = sentence.replace(/,?\s*\b(?:in|as)\s+(?:a\s+)?(?:json|yaml)(?:\s+(?:format|object))?\s*$/iu, "");
+    const language = subject.match(LANGUAGE_OR_RUNTIME_CUE);
+    const softwareCue = subject.match(SOFTWARE_CUE)?.[0] ?? language?.[1] ?? language?.[2];
+    const files = [...sentence.matchAll(FILE_REFERENCE)].map(([file]) => file!.toLowerCase());
+    const terms = new Set(identifierTokens(sentence));
+    hasRepositoryCue ||= Boolean(repositoryCue || files.length);
+
+    for (const { repo, paths, identifiers, mention, boundSoftwareCue } of repos) {
+      const pathEvidence = paths.filter((path) => {
+        const lower = path.toLowerCase();
+        return files.some((file) => file === lower || lower.endsWith("/" + file));
+      });
+      const subsystemEvidence = [...terms].filter((term) => identifiers.has(term));
+      const mentions = [...sentence.matchAll(mention)];
+      hasNamedReference ||= mentions.length > 0;
+      if (mentions.length) {
+        const usesCommonNoun = mentions.every(({ index }) => COMMON_NOUN_PREFIX.test(sentence.slice(0, index)));
+        if (usesCommonNoun && !pathEvidence.length && !boundSoftwareCue.test(subject)) continue;
+        const evidence = [...pathEvidence, ...subsystemEvidence];
+        const cue = repositoryCue ?? softwareCue ?? files[0];
+        if (cue) evidence.push(cue);
+        addEvidence(named, repo, evidence);
+      } else {
+        addEvidence(byPath, repo, pathEvidence);
+        if (repositoryCue || softwareCue) addEvidence(bySubsystem, repo, subsystemEvidence);
+      }
+    }
+  }
+
+  if (hasNamedReference) return chooseRoute(named) ?? general;
+  if (byPath.size) return chooseRoute(byPath)!;
+  if (hasRepositoryCue && bySubsystem.size) {
+    return chooseRoute(bySubsystem)!;
+  }
+  if (hasRepositoryCue && names.length > 1) return clarify(names);
+  return general;
+}
+
+function addEvidence(matches: Map<string, Set<string>>, repo: string, evidence: string[]): void {
+  if (!evidence.length) return;
+  const accumulated = matches.get(repo) ?? new Set<string>();
+  for (const item of evidence) accumulated.add(item);
+  matches.set(repo, accumulated);
+}
+
+function clarify(candidates: string[]): SourceRouteDecision {
+  return {
+    kind: "clarify_ambiguous",
+    candidates,
+    reason: "Which registered repository do you mean?",
+  };
+}
+
+function chooseRoute(matches: Map<string, Set<string>>): SourceRouteDecision | null {
+  if (matches.size > 1) return clarify([...matches.keys()].sort());
+  for (const [repo, evidence] of matches) {
+    return { kind: "registered_repository", repo, evidence: [...evidence] };
+  }
+  return null;
 }
 
 export function matchConfiguredRepoInQuestion(
   reposConfig: ReposConfig | undefined,
   question: string,
 ): string | null {
-  const names = configuredRepoNames(reposConfig);
-  const text = String(question ?? "");
-  for (const name of names) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (!new RegExp(`\\b${escaped}\\b`, "iu").test(text)) continue;
-
-    // Priority 1: Explicit disclaimer of software/repository intent stays ad-hoc.
-    if (NON_REPO_DISCLAIMER_RE.test(text)) continue;
-
-    // Priority 2: Explicit repo-bound analogy, metaphor, naming, or etymology framing stays ad-hoc.
-    const analogyOrNaming = new RegExp(
-      `(?:\\busing\\s+(?:a\\s+)?${escaped}\\s+as\\s+an?\\s+(?:analogy|metaphor)\\b|\\b${escaped}\\s+(?:functions?|serves?|acts?)\\s+as\\s+an?\\s+(?:analogy|metaphor)\\b|\\bwhy\\s+[^?.!]*\\bwas\\s+named\\s+${escaped}\\b|\\bnamed\\s+(?:after\\s+)?${escaped}\\b|\\b(?:origin|etymology)\\s+of\\s+(?:the\\s+(?:[a-z]+\\s+)?word\\s+)?${escaped}\\b)`,
-      "iu",
-    );
-    if (analogyOrNaming.test(text)) continue;
-
-    // Priority 3: Historical/classical/art domain context stays ad-hoc unless explicit
-    // repository/codebase cues or possessive project framing appear.
-    const hasPossessiveRepo = new RegExp(`\\b${escaped}(?:'s|’s)\\b`, "iu").test(text);
-    const hasExplicitRepoCue =
-      /\b(?:repo(?:sitory)?|codebase|source\s+code|renderer\s+code|package\.json)\b/iu.test(text);
-    const historicalContext =
-      /\b(?:roman|byzantine|greco-roman|ancient|latin|greek|mosaic|mosaics|archaeolog(?:y|ists?|ical)|antiquity|museum|museums|abacus)\b/iu.test(
-        text,
-      );
-    if (historicalContext && !hasPossessiveRepo && !hasExplicitRepoCue) continue;
-
-    // Priority 4: Explicitly project-bound technical pattern (outranks generic English articles).
-    const projectBoundTech = new RegExp(
-      `(?:\\b${escaped}(?:'s|’s)?\\s+(?:[a-z0-9-]+\\s+){0,2}${PROJECT_TECH_NOUN}\\b|\\b${PROJECT_TECH_NOUN}\\s+(?:in|of|for|to|from|into|within)\\s+(?:the\\s+)?${escaped}\\b|\\b(?:in|within)\\s+${escaped}\\s*,\\s*[^?.!]*\\b${PROJECT_TECH_NOUN}\\b)`,
-      "iu",
-    );
-    if (projectBoundTech.test(text)) return name;
-
-    // Priority 5: Generic article common-noun usage without project-bound tech stays ad-hoc
-    // unless an explicit repository/codebase cue is present.
-    const articleCommonNoun = new RegExp(`\\b(?:a|an)\\s+${escaped}\\b`, "iu");
-    if (articleCommonNoun.test(text) && !hasExplicitRepoCue) continue;
-
-    // Priority 6: Strong unambiguous codebase/file cue referring to the configured project.
-    if (STRONG_CODEBASE_CUE_RE.test(text)) return name;
-
-    // Priority 7: Established project-behavior shorthand (e.g., "Teach me how <repo> works").
-    if (
-      new RegExp(
-        `\\bhow\\s+(?:does\\s+)?${escaped}\\s+(?:works?|syncs?|renders?|compiles?|handles?|patches?)\\b`,
-        "iu",
-      ).test(text)
-    ) {
-      return name;
-    }
-  }
-  return null;
+  const decision = resolveSourceRoute(reposConfig, question);
+  return decision.kind === "registered_repository" ? decision.repo : null;
 }

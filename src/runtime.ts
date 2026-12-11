@@ -51,8 +51,7 @@ import {
 } from "./runtime-config.js";
 import { getDueObjectives } from "./scheduler/index.js";
 import {
-  getResponseGuidance,
-  getTeachingGuidance,
+  getTrackedPhaseGuidance,
   teachingContractSha256,
   teachingContractVersion,
 } from "./teacher-guidance.js";
@@ -112,15 +111,7 @@ export interface LearningOsRuntime {
 }
 
 function attachTrackedGuidance(state: TrackedSessionState | null | undefined) {
-  if (!state) return undefined;
-  switch (state.phase) {
-    case "awaiting_response":
-      return getResponseGuidance(state.deliveryContext, state.designInterviewProbes);
-    case "feedback_repair":
-      return getTeachingGuidance("causal_repair");
-    default:
-      return undefined;
-  }
+  return getTrackedPhaseGuidance(state);
 }
 
 function parseNoteScope(scopeKind: string | undefined, scopeId: string | undefined): RevisionNoteScope {
@@ -508,37 +499,41 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
             stage: rest.stage,
           });
         }
-        return result;
+        const guidance = attachTrackedGuidance(result.state);
+        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
       }
 
       case "study_repair": {
         const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_repair.parse>);
         const { action, ...rest } = args;
+        let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
         if (action === "repair") {
-          return tracked.recordRepair({
+          result = tracked.recordRepair({
             ...(rest.profile ? { profile: rest.profile } : {}),
             ...(rest.goalId ? { goalId: rest.goalId } : {}),
             attemptId: rest.attemptId,
             explanation: rest.explanation,
             ...(rest.reconstructionQuestion ? { reconstructionQuestion: rest.reconstructionQuestion } : {}),
           });
-        }
-        if (action === "reconstruct") {
-          return tracked.recordReconstruction({
+        } else if (action === "reconstruct") {
+          result = tracked.recordReconstruction({
             ...(rest.profile ? { profile: rest.profile } : {}),
             ...(rest.goalId ? { goalId: rest.goalId } : {}),
             attemptId: rest.attemptId,
             outcome: rest.outcome,
             ...(rest.responseText ? { responseText: rest.responseText } : {}),
           });
+        } else {
+          result = tracked.closeFeedback({
+            ...(rest.profile ? { profile: rest.profile } : {}),
+            ...(rest.goalId ? { goalId: rest.goalId } : {}),
+            ...(rest.sessionId !== undefined ? { sessionId: rest.sessionId } : {}),
+            ...(rest.attemptId !== undefined ? { attemptId: rest.attemptId } : {}),
+            ...(rest.activeTimeSeconds !== undefined ? { activeTimeSeconds: rest.activeTimeSeconds } : {}),
+          });
         }
-        return tracked.closeFeedback({
-          ...(rest.profile ? { profile: rest.profile } : {}),
-          ...(rest.goalId ? { goalId: rest.goalId } : {}),
-          ...(rest.sessionId !== undefined ? { sessionId: rest.sessionId } : {}),
-          ...(rest.attemptId !== undefined ? { attemptId: rest.attemptId } : {}),
-          ...(rest.activeTimeSeconds !== undefined ? { activeTimeSeconds: rest.activeTimeSeconds } : {}),
-        });
+        const guidance = attachTrackedGuidance(result.state);
+        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
       }
 
       case "study_lifecycle": {

@@ -24,16 +24,31 @@ const profileScope = {
   goalId: nonEmpty.optional(),
 };
 
+export const AdhocModeHintSchema = z.enum(["adaptive", "explain", "stepwise"]);
+export const QuestioningPreferenceSchema = z.enum(["auto", "none", "guided"]);
+export const PacePreferenceSchema = z.enum(["standard", "slow"]);
+export const DepthPreferenceSchema = z.enum(["overview", "standard", "deep"]);
+
+const teachingPreferences = {
+  modeHint: AdhocModeHintSchema.optional(),
+  questioning: QuestioningPreferenceSchema.optional(),
+  pace: PacePreferenceSchema.optional(),
+  depth: DepthPreferenceSchema.optional(),
+};
+const nonBlank = nonEmpty.regex(/\S/);
+const teachingQuestion = nonBlank.max(4096);
+
 export const TeachTopicSchema = z.object({
-  question: z.string().min(1).max(4096),
-  modeHint: z.enum(["adaptive", "explain", "stepwise"]).optional(),
+  question: teachingQuestion,
+  ...teachingPreferences,
 }).strict();
 
 export const TeachCodebaseSchema = z.object({
-  repo: z.string().min(1).max(128),
-  question: z.string().min(1).max(4096),
-  focusPath: z.string().min(1).max(240).optional(),
+  repo: nonBlank.max(128),
+  question: teachingQuestion,
+  focusPath: nonBlank.max(240).optional(),
   startLine: positiveInt.optional(),
+  ...teachingPreferences,
 }).strict();
 
 export const StudyResumeSchema = z.object({

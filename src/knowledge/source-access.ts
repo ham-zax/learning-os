@@ -8,7 +8,12 @@
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { RegisteredRepoConfig, ReposConfig } from "../runtime-config.js";
+import {
+  DEFAULT_MAX_EXCERPTS,
+  DEFAULT_MAX_SOURCE_BYTES,
+  type RegisteredRepoConfig,
+  type ReposConfig,
+} from "../runtime-config.js";
 
 const git = promisify(execFile);
 const MAX_BLOB_BYTES = 128 * 1024;
@@ -121,11 +126,8 @@ export function isAllowedBlobPath(filePath: unknown): boolean {
 
 function isSafeFocusPath(focusPath: string): boolean {
   return (
-    focusPath.length > 0 &&
-    !focusPath.startsWith("/") &&
-    !focusPath.includes("\\") &&
-    !focusPath.includes("\0") &&
-    !focusPath.split("/").includes("..")
+    /^(?:[a-z0-9_][a-z0-9_.-]*\/)*[a-z0-9_][a-z0-9_.-]*$/i.test(focusPath) &&
+    !focusPath.includes("..")
   );
 }
 
@@ -344,12 +346,13 @@ export async function retrieveCodebaseExcerpts({
   question,
   focusPath,
   startLine,
-  maxExcerpts = 3,
-  maxSourceBytes = 12 * 1024,
+  maxExcerpts: requestedExcerpts = DEFAULT_MAX_EXCERPTS,
+  maxSourceBytes: requestedBytes = DEFAULT_MAX_SOURCE_BYTES,
 }: RetrieveCodebaseExcerptsInput): Promise<CodebaseRetrievalResult> {
   const requested = repo.trim();
   const repos = reposConfig?.repos ?? {};
-  const repoId = Object.keys(repos).find((key) => key.toLowerCase() === requested.toLowerCase());
+  const matchingIds = Object.keys(repos).filter((key) => key.toLowerCase() === requested.toLowerCase());
+  const repoId = matchingIds.includes(requested) ? requested : matchingIds.length === 1 ? matchingIds[0] : undefined;
   const entry = repoId ? repos[repoId] : undefined;
   const missing = (reason: string): CodebaseRetrievalNeedsSource => ({
     status: "needs_source",
@@ -362,9 +365,14 @@ export async function retrieveCodebaseExcerpts({
   }
 
   const focus = focusPath?.trim();
-  if (focus !== undefined && focus !== "" && !isSafeFocusPath(focus)) {
+  if (focus !== undefined && !isSafeFocusPath(focus)) {
     return missing("The requested focus path is not allowed.");
   }
+  if (![requestedExcerpts, requestedBytes].every((limit) => Number.isSafeInteger(limit) && limit > 0)) {
+    return missing("The requested source limits must be positive integers.");
+  }
+  const maxExcerpts = Math.min(requestedExcerpts, DEFAULT_MAX_EXCERPTS);
+  const maxSourceBytes = Math.min(requestedBytes, DEFAULT_MAX_SOURCE_BYTES);
 
   let files: IndexedSnapshotFile[];
   try {

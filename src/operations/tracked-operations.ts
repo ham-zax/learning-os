@@ -63,6 +63,7 @@ import {
   deriveConfidenceFeedbackDirective,
   type LearnerConfidence,
 } from "../teacher-pedagogy.js";
+import { teachingContractSha256 as DEFAULT_TEACHING_CONTRACT_SHA256 } from "../teacher-guidance.js";
 import { createTeacherKernel, type TeacherKernel } from "../teacher.js";
 import {
   computeStepProgress,
@@ -538,6 +539,7 @@ export interface TrackedOperationsOptions {
   knowledgeRoot: string;
   coreRevision: string;
   bindingStorePath: string;
+  teachingContractSha256?: string;
   /** Injection only for disposable failure/expiry probes. */
   intentStore?: ReturnType<typeof createIntentStore> | null;
   onOperationBoundary?: (kind: "open" | "reject", stage: "journal_prepared" | "core_committed" | "journal_completed") => void;
@@ -548,10 +550,15 @@ export function createTrackedOperations({
   knowledgeRoot,
   coreRevision,
   bindingStorePath,
+  teachingContractSha256 = DEFAULT_TEACHING_CONTRACT_SHA256,
   intentStore,
   onOperationBoundary = () => {},
 }: TrackedOperationsOptions) {
-  const store = intentStore ?? createIntentStore({ path: bindingStorePath, coreRevision });
+  const store = intentStore ?? createIntentStore({ path: bindingStorePath, coreRevision, teachingContractSha256 });
+  const contractMatches = (binding: IntentBinding) =>
+    binding.coreRevision === coreRevision &&
+    binding.contractVersion === store.contractVersion &&
+    (intentStore ? binding.teachingContractSha256 === undefined || binding.teachingContractSha256 === teachingContractSha256 : binding.teachingContractSha256 === teachingContractSha256);
 
   function profileOperation<T>(
     profile: string | undefined,
@@ -649,7 +656,7 @@ export function createTrackedOperations({
     const binding = store.peek(input.intentBinding);
     if (!binding || (input.profile !== undefined && input.profile !== binding.profile) ||
         (input.goalId !== undefined && input.goalId !== binding.goalId)) fail("INTENT_MISMATCH");
-    if (binding.coreRevision !== coreRevision || binding.contractVersion !== store.contractVersion) fail("STALE_INTENT");
+    if (!contractMatches(binding)) fail("STALE_INTENT");
     const { intent, effective, anchor } = bindingState(binding);
     const criteria = input.criteria.map(({ id, description, claimIds }) => ({ id, description, ...(claimIds?.length ? { claimIds } : {}) }));
     const payloadHash = hashPayload({ promptText: input.promptText, contextText: input.contextText ?? null, criteria, minutes: input.minutes ?? null });
@@ -761,7 +768,7 @@ export function createTrackedOperations({
 
   function replacementVerdict(db: Database.Database, kernel: TeacherKernel, binding: IntentBinding, goalId: string, requestedPracticalWork?: z.infer<typeof PracticalWorkPreference>) {
     const stale = (reason: string) => ({ status: "stale" as const, reason });
-    if (binding.coreRevision !== coreRevision || binding.contractVersion !== store.contractVersion) return stale("contract_changed");
+    if (!contractMatches(binding)) return stale("contract_changed");
     const { intent, effective, anchor } = bindingState(binding);
     const rejectedAttemptId = anchor.rejectedAttemptId;
     const rejectedSessionId = anchor.rejectedSessionId ?? null;

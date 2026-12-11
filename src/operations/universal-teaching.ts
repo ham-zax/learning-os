@@ -3,10 +3,10 @@
  *
  * Covers non-tracked ad-hoc topic teaching, authored curriculum summary
  * retrieval, conservative repository routing, and pinned repository source
- * access. No HTTP transport, MCP catalog, profile lookup, SQLite database, or
- * tracked mastery persistence.
+ * access. No HTTP transport, profile lookup, SQLite database, or tracked
+ * mastery persistence.
  */
-import { z } from "zod";
+import type { z } from "zod";
 import { OperationError } from "../errors.js";
 import {
   findCurriculumSummary,
@@ -16,51 +16,27 @@ import {
   retrieveCodebaseExcerpts,
   type CodebaseExcerpt,
 } from "../knowledge/source-access.js";
+import { TeachCodebaseSchema, TeachTopicSchema } from "../mcp/catalog.js";
 import {
   resolveUniversalTeachingConfig,
   type ResolveUniversalTeachingConfigOptions,
 } from "../runtime-config.js";
 import {
   buildAdhocTopicDirective,
+  buildClarifySourceDirective,
   buildCodebaseDirective,
   buildCodebaseRedirectDirective,
+  resolveTeachingPreferences,
   teachingContractSha256,
   teachingContractVersion,
   type AdhocModeHint,
+  type ResolvedTeachingPreferences,
+  type TeachingPreferences,
 } from "../teacher-guidance.js";
-import { configuredRepoNames, matchConfiguredRepoInQuestion } from "./source-routing.js";
+import { configuredRepoNames, resolveSourceRoute } from "./source-routing.js";
 
-const TeachTopicInputSchema = z
-  .object({
-    question: z
-      .string()
-      .max(4096)
-      .refine((value) => value.trim().length > 0, "question must be a non-empty string."),
-    modeHint: z.enum(["adaptive", "explain", "stepwise"]).optional(),
-  })
-  .strict();
-
-const TeachCodebaseInputSchema = z
-  .object({
-    repo: z
-      .string()
-      .max(128)
-      .refine((value) => value.trim().length > 0, "repo must be a non-empty string."),
-    question: z
-      .string()
-      .max(4096)
-      .refine((value) => value.trim().length > 0, "question must be a non-empty string."),
-    focusPath: z
-      .string()
-      .max(240)
-      .refine((value) => value.trim().length > 0, "focusPath must be a non-empty string.")
-      .optional(),
-    startLine: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
-  })
-  .strict();
-
-export type TeachTopicInput = z.input<typeof TeachTopicInputSchema>;
-export type TeachCodebaseInput = z.input<typeof TeachCodebaseInputSchema>;
+export type TeachTopicInput = z.input<typeof TeachTopicSchema>;
+export type TeachCodebaseInput = z.input<typeof TeachCodebaseSchema>;
 
 export interface TeachingContractRef {
   version: string;
@@ -88,14 +64,36 @@ export interface RegisteredRepositoryProvenance {
   trustBoundary: "untrusted_source";
 }
 
+export interface AmbiguousSourceProvenance {
+  sourceKind: "ambiguous_source";
+  sourceRef: null;
+  trustBoundary: "general_knowledge";
+}
+
 export interface TeachTopicRedirectResult {
   mode: "redirect_to_codebase";
   tracked: false;
   persistence: "none";
   question: string;
   requestedModeHint?: AdhocModeHint;
+  requestedPreferences?: TeachingPreferences;
   recommendedOperation: "teach_codebase";
-  recommendedArgs: { repo: string; question: string };
+  recommendedArgs: { repo: string; question: string } & TeachingPreferences;
+  teachingDirective: string[];
+  contract: TeachingContractRef;
+}
+
+export interface TeachTopicClarifyResult {
+  mode: "clarify_source";
+  tracked: false;
+  persistence: "none";
+  question: string;
+  candidates: string[];
+  reason: string;
+  requestedModeHint?: AdhocModeHint;
+  requestedPreferences?: TeachingPreferences;
+  teachingPreferences: ResolvedTeachingPreferences;
+  provenance: AmbiguousSourceProvenance;
   teachingDirective: string[];
   contract: TeachingContractRef;
 }
@@ -106,13 +104,17 @@ export interface TeachTopicAdhocResult {
   persistence: "none";
   question: string;
   modeHint: AdhocModeHint;
+  teachingPreferences: ResolvedTeachingPreferences;
   curriculumMatch: CurriculumExcerpt | null;
   provenance: AuthoredCurriculumProvenance | GeneralKnowledgeProvenance;
   teachingDirective: string[];
   contract: TeachingContractRef;
 }
 
-export type TeachTopicResult = TeachTopicRedirectResult | TeachTopicAdhocResult;
+export type TeachTopicResult =
+  | TeachTopicRedirectResult
+  | TeachTopicClarifyResult
+  | TeachTopicAdhocResult;
 
 export interface TeachCodebaseOkResult {
   mode: "ad_hoc_codebase";
@@ -125,6 +127,7 @@ export interface TeachCodebaseOkResult {
   scannedFileCount: number;
   availablePaths: string[];
   excerpts: CodebaseExcerpt[];
+  teachingPreferences: ResolvedTeachingPreferences;
   provenance: RegisteredRepositoryProvenance;
   teachingDirective: string[];
   contract: TeachingContractRef;
@@ -139,6 +142,7 @@ export interface TeachCodebaseNeedsSourceResult {
   repo: string;
   reason: string;
   excerpts: [];
+  teachingPreferences: ResolvedTeachingPreferences;
   provenance: RegisteredRepositoryProvenance;
   teachingDirective: string[];
   contract: TeachingContractRef;
@@ -174,29 +178,54 @@ export function createUniversalTeachingOperations(
 
   return {
     teachTopic(rawInput: unknown): TeachTopicResult {
-      const parsed = parseInput(TeachTopicInputSchema, rawInput);
-      const question = parsed.question.trim();
-      const requestedModeHint = parsed.modeHint ?? null;
+      const { question: rawQuestion, ...requestedPreferences } = parseInput(TeachTopicSchema, rawInput);
+      const question = rawQuestion.trim();
+      const requestedModeHint = requestedPreferences.modeHint;
+      const hasRequestedPreferences = Object.values(requestedPreferences).some((value) => value !== undefined);
 
-      const matchedRepo = matchConfiguredRepoInQuestion(config.reposConfig, question);
-      if (matchedRepo) {
+      const route = resolveSourceRoute(config.reposConfig, question);
+      if (route.kind === "registered_repository") {
         return {
           mode: "redirect_to_codebase",
           tracked: false,
           persistence: "none",
           question,
           ...(requestedModeHint ? { requestedModeHint } : {}),
+          ...(hasRequestedPreferences ? { requestedPreferences } : {}),
           recommendedOperation: "teach_codebase",
-          recommendedArgs: { repo: matchedRepo, question },
+          recommendedArgs: { repo: route.repo, question, ...requestedPreferences },
           teachingDirective: buildCodebaseRedirectDirective({
-            repo: matchedRepo,
-            modeHint: requestedModeHint,
+            repo: route.repo,
+            ...requestedPreferences,
           }),
           contract,
         };
       }
 
-      const modeHint: AdhocModeHint = requestedModeHint ?? "adaptive";
+      const teachingPreferences = resolveTeachingPreferences(requestedPreferences);
+      if (route.kind === "clarify_ambiguous") {
+        return {
+          mode: "clarify_source",
+          tracked: false,
+          persistence: "none",
+          question,
+          candidates: route.candidates,
+          reason: route.reason,
+          ...(requestedModeHint ? { requestedModeHint } : {}),
+          ...(hasRequestedPreferences ? { requestedPreferences } : {}),
+          teachingPreferences,
+          provenance: {
+            sourceKind: "ambiguous_source",
+            sourceRef: null,
+            trustBoundary: "general_knowledge",
+          },
+          teachingDirective: buildClarifySourceDirective({
+            candidates: route.candidates,
+            ...teachingPreferences,
+          }),
+          contract,
+        };
+      }
       const curriculumMatch = findCurriculumSummary(config.knowledgeRoot, question);
       const provenance: AuthoredCurriculumProvenance | GeneralKnowledgeProvenance = curriculumMatch
         ? {
@@ -217,28 +246,31 @@ export function createUniversalTeachingOperations(
         tracked: false,
         persistence: "none",
         question,
-        modeHint,
+        modeHint: teachingPreferences.modeHint,
+        teachingPreferences,
         curriculumMatch,
         provenance,
         teachingDirective: buildAdhocTopicDirective({
           hasCurriculumExcerpt: Boolean(curriculumMatch),
-          modeHint,
+          ...teachingPreferences,
         }),
         contract,
       };
     },
 
     async teachCodebase(rawInput: unknown): Promise<TeachCodebaseResult> {
-      const parsed = parseInput(TeachCodebaseInputSchema, rawInput);
-      const repo = parsed.repo.trim();
-      const question = parsed.question.trim();
+      const { repo: rawRepo, question: rawQuestion, focusPath, startLine, ...preferences } =
+        parseInput(TeachCodebaseSchema, rawInput);
+      const repo = rawRepo.trim();
+      const question = rawQuestion.trim();
+      const teachingPreferences = resolveTeachingPreferences(preferences);
 
       const retrieved = await retrieveCodebaseExcerpts({
         reposConfig: config.reposConfig,
         repo,
         question,
-        focusPath: parsed.focusPath,
-        startLine: parsed.startLine,
+        focusPath,
+        startLine,
         maxExcerpts: config.maxExcerpts,
         maxSourceBytes: config.maxSourceBytes,
       });
@@ -252,6 +284,7 @@ export function createUniversalTeachingOperations(
 
       const teachingDirective = buildCodebaseDirective({
         hasSource: retrieved.status === "ok",
+        ...teachingPreferences,
       });
 
       if (retrieved.status === "ok") {
@@ -266,6 +299,7 @@ export function createUniversalTeachingOperations(
           scannedFileCount: retrieved.scannedFileCount,
           availablePaths: retrieved.availablePaths,
           excerpts: retrieved.excerpts,
+          teachingPreferences,
           provenance,
           teachingDirective,
           contract,
@@ -281,6 +315,7 @@ export function createUniversalTeachingOperations(
         repo: retrieved.repo,
         reason: retrieved.reason,
         excerpts: [],
+        teachingPreferences,
         provenance,
         teachingDirective,
         contract,
