@@ -8,7 +8,8 @@ const MAX_PROMPT_LINES = 3;
 const MAX_CLI_ENTRY_WORDS = 400;
 const MAX_CLI_ENTRY_BYTES = 3400;
 const MAX_MCP_ADVERTISED_WORDS = 600;
-const MAX_MCP_CATALOG_BYTES = 16384;
+// Tight 20 KiB serialized catalog cap for the 15-tool Layer 5 public surface.
+const MAX_MCP_CATALOG_BYTES = 20480;
 
 function countWords(text) {
   const trimmed = text.trim();

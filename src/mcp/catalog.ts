@@ -15,6 +15,11 @@ import {
   ObjectiveAssessmentResultSchema,
   PracticalWorkPreference,
 } from "../db/types.js";
+import {
+  MissingConceptMaterializationSchema,
+  OnboardingIntakeSchema,
+  OnboardingTargetProfileSchema,
+} from "../operations/onboarding.js";
 
 const nonEmpty = z.string().min(1);
 const positiveInt = z.number().int().positive();
@@ -190,9 +195,55 @@ export const StudyNotesSchema = z.object({
   maxInteractions: z.number().int().min(1).max(40).optional(),
 }).strict();
 
+const sha256Hex = z.string().regex(/^[a-f0-9]{64}$/i);
+const isoDateTimeCheck = z.iso.datetime({ offset: true });
+const isoTimestamp = z.string().refine((value) => isoDateTimeCheck.safeParse(value).success, "Expected ISO-8601 timestamp with offset.");
+const profileSlug = z.string().max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+
+export const StudyOnboardSchema = z.object({
+  action: z.enum(["propose", "confirm"]),
+  intake: OnboardingIntakeSchema,
+  topic: z.string().trim().optional(),
+  missingConcepts: z.array(MissingConceptMaterializationSchema).optional(),
+  target: OnboardingTargetProfileSchema.optional(),
+  now: isoTimestamp.optional(),
+  confirmationToken: sha256Hex.optional(),
+  confirmed: z.boolean().optional(),
+  planningNow: isoTimestamp.optional(),
+  selectProfile: z.boolean().optional(),
+  confirmedAt: isoTimestamp.optional(),
+}).strict();
+
+export const StudyProfileSchema = z.object({
+  action: z.enum(["list", "current", "select", "goals"]),
+  profile: profileSlug.optional(),
+  now: nonEmpty.optional(),
+}).strict();
+
+export const StudyCaptureSchema = z.object({
+  action: z.enum(["list_repos", "propose", "confirm"]),
+  profile: nonBlank.optional(),
+  goalId: nonBlank.optional(),
+  repo: nonBlank.optional(),
+  path: nonBlank.optional(),
+  startLine: positiveInt.optional(),
+  endLine: positiveInt.optional(),
+  title: nonBlank.optional(),
+  problem: nonBlank.optional(),
+  capability: z.enum(["explain", "predict", "implement", "debug", "design"]).optional(),
+  watchedFix: z.boolean().optional(),
+  topicName: nonBlank.optional(),
+  goalName: nonBlank.optional(),
+  confirmationToken: sha256Hex.optional(),
+  confirmed: z.boolean().optional(),
+}).strict();
+
 export const PUBLIC_TOOL_SCHEMAS = {
   teach_topic: TeachTopicSchema,
   teach_codebase: TeachCodebaseSchema,
+  study_onboard: StudyOnboardSchema,
+  study_profile: StudyProfileSchema,
+  study_capture: StudyCaptureSchema,
   study_resume: StudyResumeSchema,
   study_open: StudyOpenSchema,
   study_respond: StudyRespondSchema,
@@ -213,8 +264,8 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-function toInputSchema(schema: z.ZodType): Record<string, unknown> {
-  const json = z.toJSONSchema(schema, { unrepresentable: "any" }) as Record<string, unknown>;
+export function toPublicInputSchema(schema: z.ZodType): Record<string, unknown> {
+  const json = z.toJSONSchema(schema, { unrepresentable: "any", reused: "ref" }) as Record<string, unknown>;
   delete json.$schema;
   return json;
 }
@@ -227,62 +278,77 @@ export function buildPublicToolCatalog(configuredRepos: readonly string[] = []):
     {
       name: "teach_topic",
       description: "One-off conceptual teaching across any subject without accessing tracked learner databases.",
-      inputSchema: toInputSchema(TeachTopicSchema),
+      inputSchema: toPublicInputSchema(TeachTopicSchema),
     },
     {
       name: "teach_codebase",
       description: `Inspect pinned source excerpts from an approved local repository.${repoHint}`,
-      inputSchema: toInputSchema(TeachCodebaseSchema),
+      inputSchema: toPublicInputSchema(TeachCodebaseSchema),
+    },
+    {
+      name: "study_onboard",
+      description: "Propose or confirm tracked onboarding for a new or existing profile across any subject.",
+      inputSchema: toPublicInputSchema(StudyOnboardSchema),
+    },
+    {
+      name: "study_profile",
+      description: "List learner profiles, inspect current selection, switch profiles, or list goals.",
+      inputSchema: toPublicInputSchema(StudyProfileSchema),
+    },
+    {
+      name: "study_capture",
+      description: `List authorized repos or propose and confirm grounded repository learning captures.${repoHint}`,
+      inputSchema: toPublicInputSchema(StudyCaptureSchema),
     },
     {
       name: "study_resume",
       description: "Start or resume tracked study; returns phase-safe state, recommendation binding, or calibrated episode.",
-      inputSchema: toInputSchema(StudyResumeSchema),
+      inputSchema: toPublicInputSchema(StudyResumeSchema),
     },
     {
       name: "study_open",
       description: "Register and open a frozen challenge from a bound recommendation or replacement.",
-      inputSchema: toInputSchema(StudyOpenSchema),
+      inputSchema: toPublicInputSchema(StudyOpenSchema),
     },
     {
       name: "study_respond",
       description: "Commit a learner answer, advance a step or design probe, clarify ambiguity, or split a question.",
-      inputSchema: toInputSchema(StudyRespondSchema),
+      inputSchema: toPublicInputSchema(StudyRespondSchema),
     },
     {
       name: "study_assess",
       description: "Record criterion-level assessment on a committed attempt with idempotent retry and conflict checks.",
-      inputSchema: toInputSchema(StudyAssessSchema),
+      inputSchema: toPublicInputSchema(StudyAssessSchema),
     },
     {
       name: "study_assist",
       description: "Record pre-response assistance (teach_first, hint, or scaffold) before displaying material.",
-      inputSchema: toInputSchema(StudyAssistSchema),
+      inputSchema: toPublicInputSchema(StudyAssistSchema),
     },
     {
       name: "study_repair",
       description: "Record corrective repair, resolve reconstruction, or close completed feedback.",
-      inputSchema: toInputSchema(StudyRepairSchema),
+      inputSchema: toPublicInputSchema(StudyRepairSchema),
     },
     {
       name: "study_lifecycle",
       description: "Reject a defective challenge, revise recorded evidence, or park, unpark, or abandon a session.",
-      inputSchema: toInputSchema(StudyLifecycleSchema),
+      inputSchema: toPublicInputSchema(StudyLifecycleSchema),
     },
     {
       name: "study_status",
       description: "Read saved study progress, open or parked sessions, due reviews, weaknesses, and reliance.",
-      inputSchema: toInputSchema(StudyStatusSchema),
+      inputSchema: toPublicInputSchema(StudyStatusSchema),
     },
     {
       name: "study_settings",
       description: "Update lasting study preferences, active focus, or session practical-work policy.",
-      inputSchema: toInputSchema(StudySettingsSchema),
+      inputSchema: toPublicInputSchema(StudySettingsSchema),
     },
     {
       name: "study_notes",
       description: "Read objective evidence receipts or inspect, list, get, and save revision notes.",
-      inputSchema: toInputSchema(StudyNotesSchema),
+      inputSchema: toPublicInputSchema(StudyNotesSchema),
     },
   ];
 }

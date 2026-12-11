@@ -9,7 +9,7 @@ import { z } from "zod";
 import { createConcept, createGoal, createTopic, setGoalObjective } from "../src/db/database.js";
 import { OperationError } from "../src/errors.js";
 import { createLearningObjective } from "../src/kernel/foundation.js";
-import { buildPublicToolCatalog, PUBLIC_TOOL_SCHEMAS, type PublicToolName } from "../src/mcp/catalog.js";
+import { buildPublicToolCatalog, PUBLIC_TOOL_SCHEMAS, toPublicInputSchema, type PublicToolName } from "../src/mcp/catalog.js";
 import { handleJsonRpcMessage } from "../src/mcp-server.js";
 import { parseIntentJournal } from "../src/operations/intent-store.js";
 import type { TrackedSessionState } from "../src/operations/tracked-projection.js";
@@ -541,17 +541,17 @@ describe("Layer 4 canonical teaching intelligence", () => {
     expect(phase(await recommend(runtime, mode), "awaiting_response")).toEqual(active);
   });
 
-  it("publishes the same 12 strict schemas through the runtime, MCP, and the public catalog", async () => {
+  it("publishes the same 15 strict schemas through the runtime, MCP, and the public catalog", async () => {
     const runtime = start(await makeRepos(["tessera"]));
     const listed = await handleJsonRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, runtime);
     const tools = runtime.getTools();
     expect(listed).toEqual({ jsonrpc: "2.0", id: 1, result: { tools } });
     expect(tools).toEqual(buildPublicToolCatalog(["tessera"]));
-    expect(tools).toHaveLength(12);
+    expect(tools).toHaveLength(15);
     expect(tools.map(({ name }) => name).sort()).toEqual(Object.keys(PUBLIC_TOOL_SCHEMAS).sort());
 
     for (const { name, inputSchema } of tools) {
-      const { $schema: _schemaDialect, ...publicSchema } = z.toJSONSchema(PUBLIC_TOOL_SCHEMAS[name], { unrepresentable: "any" });
+      const publicSchema = toPublicInputSchema(PUBLIC_TOOL_SCHEMAS[name]);
       expect(inputSchema, name).toEqual(publicSchema);
       expect(inputSchema.additionalProperties, name).toBe(false);
       if (name === "teach_topic" || name === "teach_codebase") {

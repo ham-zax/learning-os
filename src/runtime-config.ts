@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,12 +16,12 @@ export const DEFAULT_MAX_SOURCE_BYTES = 12 * 1024;
 export const PACKAGED_DATA_DIR = fileURLToPath(new URL("../data", import.meta.url));
 export { PACKAGED_KNOWLEDGE_DIR } from "./knowledge/resolve-concept-file.js";
 
-const COMMIT_SHA_RE = /^[a-f0-9]{40}$/u;
+export const COMMIT_ID_RE = /^[a-f0-9]{40}$/u;
 
 export const RegisteredRepoConfigSchema = z
   .object({
     repoPath: z.string().trim().min(1),
-    commit: z.string().regex(COMMIT_SHA_RE, "Expected 40-character lowercase hex Git commit SHA."),
+    commit: z.string().regex(COMMIT_ID_RE, "Expected 40-character lowercase hex Git commit SHA."),
     allowedPaths: z.array(z.string().min(1)),
     entryPoints: z.array(z.string().min(1)).optional(),
   })
@@ -84,6 +84,19 @@ export function defaultUserDataDir(
   const xdg = env.XDG_DATA_HOME?.trim();
   if (xdg) return resolve(xdg, "learning-os");
   return resolve(homedir(), ".local", "share", "learning-os");
+}
+
+export function defaultReposConfigPath(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") {
+    return resolve(env.APPDATA?.trim() || join(homedir(), "AppData", "Roaming"), "learning-os", "repos.json");
+  }
+  if (platform === "darwin") {
+    return resolve(homedir(), "Library", "Application Support", "learning-os", "repos.json");
+  }
+  return resolve(env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "learning-os", "repos.json");
 }
 
 function resolveBase(cwd?: string): string {
@@ -188,29 +201,93 @@ function parseBoundedPositiveLimit(value: unknown, cap: number): number {
   return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, cap) : cap;
 }
 
-/**
- * Load and validate a registered-repositories JSON config file.
- * Returns `{ repos: {} }` when no path is given or the file does not exist.
- * Throws `OperationError("INVALID_CONFIG")` on malformed JSON or invalid schema.
- */
-export function loadReposConfig(configPath?: string, cwd?: string): ReposConfig {
-  if (!configPath) return { repos: {} };
-  const trimmed = configPath.trim();
-  if (!trimmed) return { repos: {} };
-  const absPath = resolve(resolveBase(cwd), trimmed);
-  if (!existsSync(absPath)) return { repos: {} };
+interface ReposConfigPathOptions {
+  reposConfigPath?: string;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+}
 
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(absPath, "utf8"));
-  } catch {
-    throw new OperationError("INVALID_CONFIG", 'Invalid repos config JSON. Expected { "repos": { ... } }.');
+export function resolveReposConfigPath(options: ReposConfigPathOptions = {}): {
+  path: string | null;
+  source: "explicit" | "env" | "none";
+} {
+  if (options.reposConfigPath !== undefined) {
+    const path = options.reposConfigPath.trim();
+    if (!path) throw new OperationError("INVALID_CONFIG", "Learning OS reposConfigPath must not be empty.");
+    return { path: resolve(resolveBase(options.cwd), path), source: "explicit" };
   }
+  const path = (options.env ?? process.env)[LEARNING_OS_REPOS_CONFIG_ENV]?.trim();
+  return path ? { path: resolve(resolveBase(options.cwd), path), source: "env" } : { path: null, source: "none" };
+}
+
+function parseReposConfig(raw: unknown): ReposConfig {
   const parsed = ReposConfigSchema.safeParse(raw);
   if (!parsed.success) {
     throw new OperationError("INVALID_CONFIG", 'Invalid repos config. Expected { "repos": { ... } } with pinned commits and allowedPaths.');
   }
   return parsed.data;
+}
+
+export function parseReposConfigJson(json: string): ReposConfig {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    throw new OperationError("INVALID_CONFIG", 'Invalid repos config JSON. Expected { "repos": { ... } }.');
+  }
+  return parseReposConfig(raw);
+}
+
+export function loadReposConfig(configPath?: string, cwd?: string): ReposConfig {
+  const trimmed = configPath?.trim();
+  if (!trimmed) return { repos: {} };
+  let json: string;
+  try {
+    json = readFileSync(resolve(resolveBase(cwd), trimmed), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { repos: {} };
+    throw new OperationError("INVALID_CONFIG", "Unable to read the repos config file.");
+  }
+  return parseReposConfigJson(json);
+}
+
+function reposConfigFileVersion(path: string): string | null {
+  try {
+    const stat = statSync(path);
+    if (stat.isFile()) return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+  }
+  throw new OperationError("INVALID_CONFIG", "Unable to read the repos config file.");
+}
+
+export function createReposConfigReader(options: ReposConfigPathOptions & { reposConfig?: ReposConfig }): {
+  getReposConfig(): ReposConfig;
+  configPath: string | null;
+  isLive: boolean;
+} {
+  const configPath = options.reposConfig === undefined ? resolveReposConfigPath(options).path : null;
+  if (configPath === null) {
+    const config = options.reposConfig === undefined ? { repos: {} } : parseReposConfig(options.reposConfig);
+    return { configPath, isLive: false, getReposConfig: () => config };
+  }
+
+  let cached: { version: string | null; config: ReposConfig } | undefined;
+  return {
+    configPath,
+    isLive: true,
+    getReposConfig() {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const version = reposConfigFileVersion(configPath);
+        if (cached?.version === version) return cached.config;
+        const config = version === null ? { repos: {} } : loadReposConfig(configPath);
+        if (reposConfigFileVersion(configPath) !== version) continue;
+        cached = { version, config };
+        return config;
+      }
+      throw new OperationError("INVALID_CONFIG", "The repos config changed while reading it. Try again.", true);
+    },
+  };
 }
 
 export function resolveUniversalTeachingConfig(
@@ -224,22 +301,9 @@ export function resolveUniversalTeachingConfig(
     fallbackKnowledgeRoot: options.fallbackKnowledgeRoot ?? PACKAGED_KNOWLEDGE_DIR,
   });
 
-  let reposConfig: ReposConfig;
-  if (options.reposConfig !== undefined) {
-    const parsed = ReposConfigSchema.safeParse(options.reposConfig);
-    if (!parsed.success) {
-      throw new OperationError("INVALID_CONFIG", 'Invalid repos config. Expected { "repos": { ... } } with pinned commits and allowedPaths.');
-    }
-    reposConfig = parsed.data;
-  } else {
-    const configPath = options.reposConfigPath !== undefined
-      ? options.reposConfigPath
-      : env[LEARNING_OS_REPOS_CONFIG_ENV]?.trim() || undefined;
-    if (options.reposConfigPath !== undefined && !options.reposConfigPath.trim()) {
-      throw new OperationError("INVALID_CONFIG", "Learning OS reposConfigPath must not be empty.");
-    }
-    reposConfig = loadReposConfig(configPath, options.cwd);
-  }
+  const reposConfig = options.reposConfig === undefined
+    ? loadReposConfig(resolveReposConfigPath(options).path ?? undefined)
+    : parseReposConfig(options.reposConfig);
 
   const maxExcerpts = parseBoundedPositiveLimit(
     options.maxExcerpts ?? env[LEARNING_OS_MAX_EXCERPTS_ENV],
@@ -272,18 +336,24 @@ export function resolveProspectivePath(path: string): string {
 
 /** Read-only check whether a target path sits inside a Git worktree/checkout. */
 export function isPathInsideGitRepo(targetPath: string): boolean {
+  function hasCheckoutMarker(path: string): boolean {
+    const marker = join(path, ".git");
+    if (!existsSync(marker)) return false;
+    // Linked worktrees use a file. A directory needs a Git HEAD to count as a checkout.
+    return !statSync(marker).isDirectory() || existsSync(join(marker, "HEAD"));
+  }
   let current = resolve(targetPath);
   // Resolve the nearest existing ancestor as well as the lexical checkout path.
   // This detects a symlink into a checkout, including a not-yet-created store.
   let physical = resolveProspectivePath(current);
   while (true) {
-    if (existsSync(join(physical, ".git"))) return true;
+    if (hasCheckoutMarker(physical)) return true;
     const parent = dirname(physical);
     if (parent === physical) break;
     physical = parent;
   }
   while (true) {
-    if (existsSync(join(current, ".git"))) return true;
+    if (hasCheckoutMarker(current)) return true;
     const parent = dirname(current);
     if (parent === current) return false;
     current = parent;

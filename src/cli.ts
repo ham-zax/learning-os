@@ -124,6 +124,12 @@ import {
 import { inspectProfileHealth } from "./diagnostics.js";
 import { serializeOperationError } from "./errors.js";
 import { buildPublicToolCatalog } from "./mcp/catalog.js";
+import {
+  listRegisteredRepositories,
+  registerRepository,
+  removeRegisteredRepository,
+  updateRepositoryRevision,
+} from "./operations/repo-registry.js";
 import { createLearningOsRuntime } from "./runtime.js";
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -200,6 +206,14 @@ function error(text: string): void {
 
 function cliDataDirOverride(localDataDir?: string): string | undefined {
   return localDataDir ?? program.opts<{ dataDir?: string }>().dataDir;
+}
+
+function cliReposConfigOverride(localReposConfig?: string): string | undefined {
+  return localReposConfig ?? program.opts<{ reposConfig?: string }>().reposConfig;
+}
+
+function collectOption(value: string, previous: string[]): string[] {
+  return [...previous, value];
 }
 
 function resolveCliDataDir(localDataDir?: string): string {
@@ -843,6 +857,10 @@ program
   .option(
     "--data-dir <path>",
     "Explicit learner data directory (overrides LEARNING_OS_DATA_DIR and local ./data)",
+  )
+  .option(
+    "--repos-config <path>",
+    "Explicit registered repositories config JSON path (overrides LEARNING_OS_REPOS_CONFIG)",
   );
 
 const profileCommand = program.command("profile").description("Manage learner profiles");
@@ -1787,6 +1805,171 @@ program
     }),
   );
 
+// tutor repo <add|list|update|remove>
+const repoCommand = program
+  .command("repo")
+  .description("Operator-only local repository registration for grounded codebase learning");
+
+repoCommand
+  .command("add")
+  .description("Register a local Git repository with an explicit pinned commit and approved source paths")
+  .argument("<name>", "Logical repository name (lowercase letters, digits, dots, underscores, hyphens)")
+  .requiredOption("--path <repoPath>", "Local Git repository path")
+  .requiredOption("--commit <sha>", "Pinned 40-character lowercase hex Git commit SHA")
+  .option("--allow <path>", "Approved repository-relative file path (repeatable)", collectOption, [])
+  .option("--entry <path>", "Entry-point repository-relative file path (repeatable)", collectOption, [])
+  .option("--repos-config <path>", "Explicit registered repositories config JSON path")
+  .option("--expected-sha <sha>", "Expected current config SHA-256 for optimistic concurrency")
+  .option("--json", "Output structured JSON")
+  .action(async (
+    name: string,
+    opts: {
+      path: string;
+      commit: string;
+      allow: string[];
+      entry: string[];
+      reposConfig?: string;
+      expectedSha?: string;
+      json?: boolean;
+    },
+  ) => {
+    try {
+      const result = await registerRepository({
+        name,
+        repoPath: opts.path,
+        commit: opts.commit,
+        allowedPaths: opts.allow,
+        ...(opts.entry.length > 0 ? { entryPoints: opts.entry } : {}),
+        configPath: cliReposConfigOverride(opts.reposConfig),
+        dataDir: resolveCliDataDir(),
+        expectedConfigSha256: opts.expectedSha,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(result));
+      } else {
+        success(`Registered repository ${result.name} @ ${result.entry.commit.slice(0, 12)} (${result.entry.allowedPaths.length} approved path(s)).`);
+        info(`  Config: ${result.configPath}`);
+      }
+    } catch (err) {
+      if (opts.json) {
+        console.error(JSON.stringify(serializeOperationError(err, "repo:add")));
+      } else {
+        error(err instanceof Error ? err.message : String(err));
+      }
+      process.exitCode = 1;
+    }
+  });
+
+repoCommand
+  .command("list")
+  .description("List locally registered repositories and their pinned commits")
+  .option("--repos-config <path>", "Explicit registered repositories config JSON path")
+  .option("--json", "Output structured JSON")
+  .action((opts: { reposConfig?: string; json?: boolean }) => {
+    try {
+      const result = listRegisteredRepositories({ configPath: cliReposConfigOverride(opts.reposConfig) });
+      if (opts.json) {
+        console.log(JSON.stringify(result));
+        return;
+      }
+      if (result.repos.length === 0) {
+        warn(`No repositories registered in ${result.configPath}.`);
+        return;
+      }
+      header(`Registered Repositories (${result.repos.length})`);
+      for (const repo of result.repos) {
+        console.log(`  ${chalk.bold(repo.name)} ${chalk.dim(`@ ${repo.commit.slice(0, 12)}`)}  ${repo.repoPath}`);
+        console.log(chalk.dim(`    allowedPaths (${repo.allowedPaths.length}): ${repo.allowedPaths.join(", ")}`));
+      }
+      info(`\n  Config: ${result.configPath} (sha256: ${result.configSha256.slice(0, 12)})`);
+    } catch (err) {
+      if (opts.json) {
+        console.error(JSON.stringify(serializeOperationError(err, "repo:list")));
+      } else {
+        error(err instanceof Error ? err.message : String(err));
+      }
+      process.exitCode = 1;
+    }
+  });
+
+repoCommand
+  .command("update")
+  .description("Update a registered repository's pinned commit (and optionally approved paths)")
+  .argument("<name>", "Registered repository name")
+  .requiredOption("--commit <sha>", "New pinned 40-character lowercase hex Git commit SHA")
+  .option("--allow <path>", "Replace approved repository-relative file paths (repeatable)", collectOption, [])
+  .option("--entry <path>", "Replace entry-point file paths (repeatable)", collectOption, [])
+  .option("--repos-config <path>", "Explicit registered repositories config JSON path")
+  .option("--expected-sha <sha>", "Expected current config SHA-256 for optimistic concurrency")
+  .option("--json", "Output structured JSON")
+  .action(async (
+    name: string,
+    opts: {
+      commit: string;
+      allow: string[];
+      entry: string[];
+      reposConfig?: string;
+      expectedSha?: string;
+      json?: boolean;
+    },
+  ) => {
+    try {
+      const result = await updateRepositoryRevision({
+        name,
+        commit: opts.commit,
+        ...(opts.allow.length > 0 ? { allowedPaths: opts.allow } : {}),
+        ...(opts.entry.length > 0 ? { entryPoints: opts.entry } : {}),
+        configPath: cliReposConfigOverride(opts.reposConfig),
+        dataDir: resolveCliDataDir(),
+        expectedConfigSha256: opts.expectedSha,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(result));
+      } else {
+        success(`Updated repository ${result.name}: ${result.previousCommit.slice(0, 12)} -> ${result.entry.commit.slice(0, 12)}.`);
+        info(`  Config: ${result.configPath}`);
+      }
+    } catch (err) {
+      if (opts.json) {
+        console.error(JSON.stringify(serializeOperationError(err, "repo:update")));
+      } else {
+        error(err instanceof Error ? err.message : String(err));
+      }
+      process.exitCode = 1;
+    }
+  });
+
+repoCommand
+  .command("remove")
+  .description("Remove a registered repository from the local config")
+  .argument("<name>", "Registered repository name")
+  .option("--repos-config <path>", "Explicit registered repositories config JSON path")
+  .option("--expected-sha <sha>", "Expected current config SHA-256 for optimistic concurrency")
+  .option("--json", "Output structured JSON")
+  .action((name: string, opts: { reposConfig?: string; expectedSha?: string; json?: boolean }) => {
+    try {
+      const result = removeRegisteredRepository({
+        name,
+        configPath: cliReposConfigOverride(opts.reposConfig),
+        dataDir: resolveCliDataDir(),
+        expectedConfigSha256: opts.expectedSha,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(result));
+      } else {
+        success(`Removed repository ${result.name}.`);
+        info(`  Config: ${result.configPath}`);
+      }
+    } catch (err) {
+      if (opts.json) {
+        console.error(JSON.stringify(serializeOperationError(err, "repo:remove")));
+      } else {
+        error(err instanceof Error ? err.message : String(err));
+      }
+      process.exitCode = 1;
+    }
+  });
+
 // tutor study <tool> [json] | tutor study describe [tool]
 const PUBLIC_CLI_TOOLS = buildPublicToolCatalog();
 const studyCommand = program
@@ -1824,6 +2007,7 @@ for (const toolDef of PUBLIC_CLI_TOOLS) {
       const runtime = createLearningOsRuntime({
         dataDir: resolveCliDataDir(),
         knowledgeRoot: resolveCliKnowledgeRoot(),
+        ...(cliReposConfigOverride() ? { reposConfigPath: cliReposConfigOverride() } : {}),
       });
       try {
         const parsed = rawJson ? (JSON.parse(rawJson) as unknown) : {};

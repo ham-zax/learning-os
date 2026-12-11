@@ -7,17 +7,22 @@
  * test/fixture paths, and secret-bearing files.
  */
 import { execFile } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
 import { promisify } from "node:util";
+import { OperationError } from "../errors.js";
 import {
+  COMMIT_ID_RE,
   DEFAULT_MAX_EXCERPTS,
   DEFAULT_MAX_SOURCE_BYTES,
   type RegisteredRepoConfig,
   type ReposConfig,
 } from "../runtime-config.js";
 
+export { COMMIT_ID_RE } from "../runtime-config.js";
+export const MAX_ALLOWED_PATHS = 64;
 const git = promisify(execFile);
 const MAX_BLOB_BYTES = 128 * 1024;
-const COMMIT_ID_RE = /^[a-f0-9]{40}$/u;
+const MAX_EXCERPT_LINES = 110;
 
 const STOP_WORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "by", "can", "code", "codebase", "do", "does", "explain",
@@ -152,41 +157,143 @@ async function gitRead(repoPath: string, args: string[], maxBuffer = 1024 * 1024
   return stdout;
 }
 
-async function loadSnapshot(entry: RegisteredRepoConfig): Promise<IndexedSnapshotFile[]> {
-  const objectType = (await gitRead(entry.repoPath, ["cat-file", "-t", entry.commit], 64))
-    .toString("utf8")
-    .trim();
-  if (objectType !== "commit") {
-    throw new Error(`Configured Git object is not a commit: ${objectType || "unknown"}`);
+async function resolvePinnedCommit(repoPath: string, commit: string): Promise<string> {
+  if (!COMMIT_ID_RE.test(commit)) throw new Error("Expected a 40-character lowercase Git commit SHA.");
+  let resolvedRepoPath: string;
+  try {
+    resolvedRepoPath = realpathSync(repoPath);
+    if (!statSync(resolvedRepoPath).isDirectory()) throw new Error();
+  } catch {
+    throw new Error("The repository path must be an existing directory.");
   }
-  const allowed = new Set(entry.allowedPaths.filter(isAllowedBlobPath));
-  if (allowed.size === 0 || allowed.size > 64) return [];
-  const tree = await gitRead(entry.repoPath, [
+  let type: string;
+  try {
+    type = (await gitRead(resolvedRepoPath, ["cat-file", "-t", commit], 64)).toString("utf8").trim();
+  } catch {
+    throw new Error("The directory must be a Git repository containing the pinned commit.");
+  }
+  if (type !== "commit") {
+    throw new Error(`The pinned Git object must be a commit. Its type is ${type}.`);
+  }
+  return resolvedRepoPath;
+}
+
+type BlobInspection = { path: string; content: string } | { path: string; reason: string };
+
+async function inspectPinnedBlobs(repoPath: string, commit: string, allowed: string[]): Promise<BlobInspection[]> {
+  if (allowed.length === 0) return [];
+  const tree = await gitRead(repoPath, [
     "ls-tree",
     "-lz",
     "--full-tree",
-    entry.commit,
+    commit,
     "--",
     ...allowed,
   ]);
-  const files: IndexedSnapshotFile[] = [];
+  const records = new Map<string, string>();
   for (const record of tree.toString("utf8").split("\0")) {
-    // Only regular file blobs (100644 / 100755); excludes symlinks (120000) and submodules (160000).
-    const match = /^(100644|100755) blob ([0-9a-f]{40}) +([0-9]+)\t(.+)$/u.exec(record);
-    if (!match) continue;
-    const [, , objectId, size, path] = match;
-    if (!objectId || !size || !path) continue;
-    if (!allowed.has(path) || Number(size) > MAX_BLOB_BYTES || Number(size) === 0) continue;
-    const raw = await gitRead(entry.repoPath, ["cat-file", "blob", objectId], MAX_BLOB_BYTES);
-    if (raw.includes(0)) continue;
+    const tab = record.indexOf("\t");
+    if (tab >= 0) records.set(record.slice(tab + 1), record.slice(0, tab));
+  }
+  const missing = new Set(allowed);
+  const present = [...records.keys()].filter((path) => missing.delete(path));
+  const inspected: BlobInspection[] = [];
+  for (const path of [...present, ...missing]) {
+    const record = records.get(path);
+    const match = /^(100644|100755) blob ([0-9a-f]{40}) +([0-9]+)$/u.exec(record ?? "");
+    if (!match) {
+      inspected.push({ path, reason: record ? "Not a regular Git blob." : "Missing at the pinned commit." });
+      continue;
+    }
+    const size = Number(match[3]);
+    if (size === 0 || size > MAX_BLOB_BYTES) {
+      inspected.push({ path, reason: `Blob must contain between 1 and ${MAX_BLOB_BYTES} bytes.` });
+      continue;
+    }
+    let raw: Buffer;
+    try {
+      raw = await gitRead(repoPath, ["cat-file", "blob", match[2]!], MAX_BLOB_BYTES);
+    } catch {
+      inspected.push({ path, reason: "Unable to read the pinned blob." });
+      continue;
+    }
+    if (raw.length !== size || raw.some((byte) => byte < 32 && ![9, 10, 12, 13].includes(byte))) {
+      inspected.push({ path, reason: "Binary or invalid blob content." });
+      continue;
+    }
     let content: string;
     try {
       content = new TextDecoder("utf-8", { fatal: true }).decode(raw);
     } catch {
+      inspected.push({ path, reason: "Blob is not valid UTF-8." });
       continue;
     }
-    if (SECRET_PATTERN.test(content)) continue;
+    if (SECRET_PATTERN.test(content)) {
+      inspected.push({ path, reason: "Blob appears to contain a secret." });
+      continue;
+    }
+    inspected.push({ path, content });
+  }
+  return inspected;
+}
 
+export async function validateRepoRegistrationEntry(entry: RegisteredRepoConfig): Promise<{
+  resolvedRepoPath: string;
+  commit: string;
+  validatedPaths: string[];
+  entryPoints: string[];
+  rejectedPaths: Array<{ path: string; reason: string }>;
+}> {
+  function invalid(reason: string): never {
+    throw new OperationError("INVALID_REPO_REGISTRATION", reason);
+  }
+  if (!Array.isArray(entry.allowedPaths) || entry.allowedPaths.length === 0 || entry.allowedPaths.length > MAX_ALLOWED_PATHS) {
+    invalid(`Provide between 1 and ${MAX_ALLOWED_PATHS} allowed paths.`);
+  }
+  const allowed = new Set<string>();
+  const rejectedPaths: Array<{ path: string; reason: string }> = [];
+  for (const path of entry.allowedPaths) {
+    if (!isAllowedBlobPath(path)) rejectedPaths.push({ path, reason: "Path is not allowed." });
+    else if (allowed.has(path)) rejectedPaths.push({ path, reason: "Duplicate allowed path." });
+    else allowed.add(path);
+  }
+  const entryPoints = entry.entryPoints ?? [];
+  if (!Array.isArray(entryPoints)) invalid("Entry points must be an array of allowed paths.");
+  for (const path of entryPoints) {
+    if (!allowed.has(path)) rejectedPaths.push({ path, reason: "Entry point is not in the allowed paths." });
+  }
+
+  let resolvedRepoPath: string;
+  try {
+    resolvedRepoPath = await resolvePinnedCommit(entry.repoPath, entry.commit);
+  } catch (error) {
+    return invalid((error as Error).message);
+  }
+  let inspected: BlobInspection[];
+  try {
+    inspected = await inspectPinnedBlobs(resolvedRepoPath, entry.commit, [...allowed]);
+  } catch {
+    return invalid("Unable to read the tree at the pinned commit.");
+  }
+  for (const blob of inspected) {
+    if ("reason" in blob) rejectedPaths.push(blob);
+  }
+  if (rejectedPaths.length) {
+    throw new OperationError("INVALID_REPO_REGISTRATION", rejectedPaths
+      .map(({ path, reason }) => `${JSON.stringify(path)}: ${reason}`).join("\n"), false, { rejectedPaths });
+  }
+  return { resolvedRepoPath, commit: entry.commit, validatedPaths: [...allowed], entryPoints: [...entryPoints], rejectedPaths };
+}
+
+async function loadSnapshot(entry: RegisteredRepoConfig): Promise<IndexedSnapshotFile[]> {
+  const repoPath = await resolvePinnedCommit(entry.repoPath, entry.commit);
+  const allowed = [...new Set(entry.allowedPaths.filter(isAllowedBlobPath))];
+  if (allowed.length > MAX_ALLOWED_PATHS) return [];
+  const blobs = await inspectPinnedBlobs(repoPath, entry.commit, allowed);
+  const files: IndexedSnapshotFile[] = [];
+  for (const blob of blobs) {
+    if ("reason" in blob) continue;
+    const { path, content } = blob;
     const lines = content.split(/\r?\n/u);
     const importLineMask = new Array<boolean>(lines.length).fill(false);
     let inImport = false;
@@ -232,6 +339,79 @@ function getSnapshot(entry: RegisteredRepoConfig): Promise<IndexedSnapshotFile[]
     );
   }
   return snapshots.get(entry)!;
+}
+
+export type PinnedBlobExcerptResult =
+  | { status: "ok"; repo: string; commit: string; path: string; startLine: number; endLine: number; totalLines: number; excerpt: string }
+  | { status: "error"; code: string; reason: string };
+
+export async function readPinnedBlobExcerpt({
+  reposConfig,
+  repo,
+  path,
+  startLine,
+  endLine,
+  maxSourceBytes = DEFAULT_MAX_SOURCE_BYTES,
+}: {
+  reposConfig?: ReposConfig;
+  repo: string;
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  maxSourceBytes?: number;
+}): Promise<PinnedBlobExcerptResult> {
+  const unavailable = (code: string, reason: string): PinnedBlobExcerptResult => ({ status: "error", code, reason });
+  const repos = reposConfig?.repos ?? {};
+  const matches = Object.keys(repos).filter((name) => name.toLowerCase() === repo.trim().toLowerCase());
+  if (matches.length > 1) return unavailable("AMBIGUOUS_REPO", "More than one repository matches this name.");
+  const repoId = matches[0];
+  const entry = repoId === undefined ? undefined : repos[repoId];
+  if (!entry || !repoId) return unavailable("REPO_NOT_FOUND", "No approved snapshot is registered for this repository.");
+  if (!isSafeFocusPath(path) || !isAllowedBlobPath(path) || !entry.allowedPaths.includes(path)) {
+    return unavailable("INVALID_SOURCE_PATH", "The requested path is outside the approved source scope.");
+  }
+  if (!Number.isSafeInteger(maxSourceBytes) || maxSourceBytes < 1) {
+    return unavailable("INVALID_SOURCE_LIMIT", "The source byte limit must be a positive integer.");
+  }
+
+  let files: IndexedSnapshotFile[];
+  try {
+    files = await getSnapshot(entry);
+  } catch {
+    return unavailable("SOURCE_UNAVAILABLE", "The approved repository snapshot is unavailable.");
+  }
+  const file = files.find((candidate) => candidate.path === path);
+  if (!file) return unavailable("INVALID_SOURCE_PATH", "The requested path has no safe blob at the pinned commit.");
+
+  const hasTrailingNewline = file.lines.length > 1 && file.lines.at(-1) === "";
+  const totalLines = file.lines.length - Number(hasTrailingNewline);
+  const start = startLine ?? 1;
+  const explicitRange = startLine !== undefined || endLine !== undefined;
+  const end = endLine ?? (explicitRange ? start : Math.min(totalLines, MAX_EXCERPT_LINES));
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || start > end || end > totalLines) {
+    return unavailable("INVALID_LINE_RANGE", `Select a line range within lines 1 to ${totalLines}.`);
+  }
+  if (end - start + 1 > MAX_EXCERPT_LINES) {
+    return unavailable("INVALID_LINE_RANGE", `Select no more than ${MAX_EXCERPT_LINES} lines.`);
+  }
+  const numbered = numberExcerpt(file.lines, start - 1, end, Math.min(maxSourceBytes, DEFAULT_MAX_SOURCE_BYTES));
+  if (!numbered.content || (explicitRange && numbered.endLine !== end)) {
+    return unavailable("SOURCE_LIMIT_EXCEEDED", "The selected source exceeds the excerpt byte limit.");
+  }
+  return { status: "ok", repo: repoId, commit: entry.commit, path, startLine: start, endLine: numbered.endLine, totalLines, excerpt: numbered.content };
+}
+
+function numberExcerpt(lines: string[], start: number, end: number, maxBytes: number) {
+  const numbered: string[] = [];
+  let remaining = maxBytes;
+  for (let i = start; i < end; i += 1) {
+    const line = `${i + 1}: ${lines[i]!}`;
+    const bytes = Buffer.byteLength(line, "utf8") + (numbered.length > 0 ? 1 : 0);
+    if (bytes > remaining) break;
+    remaining -= bytes;
+    numbered.push(line);
+  }
+  return { content: numbered.join("\n"), endLine: start + numbered.length, bytes: maxBytes - remaining };
 }
 
 function relevance(
@@ -445,7 +625,7 @@ export async function retrieveCodebaseExcerpts({
     const { file } = chosen[0]!;
     if (Number.isInteger(startLine) && startLine! >= 1) {
       const start = Math.min(Math.max(0, startLine! - 1), Math.max(0, file.lines.length - 1));
-      slices.push({ file, start, end: Math.min(file.lines.length, start + 110) });
+      slices.push({ file, start, end: Math.min(file.lines.length, start + MAX_EXCERPT_LINES) });
     } else {
       const anchors = topAnchorsInFile(file, query, maxExcerpts, 65);
       const winSize = anchors.length === 1 ? 90 : 64;
@@ -464,17 +644,9 @@ export async function retrieveCodebaseExcerpts({
   const excerpts: CodebaseExcerpt[] = [];
   let remaining = maxSourceBytes;
   for (const { file, start, end } of slices) {
-    const numbered: string[] = [];
-    let endLine = start;
-    for (let i = start; i < end; i += 1) {
-      const line = `${i + 1}: ${file.lines[i]!}`;
-      const bytes = Buffer.byteLength(line, "utf8") + (numbered.length > 0 ? 1 : 0);
-      if (bytes > remaining) break;
-      remaining -= bytes;
-      numbered.push(line);
-      endLine = i + 1;
-    }
-    if (numbered.length === 0) continue;
+    const { content, endLine, bytes } = numberExcerpt(file.lines, start, end, remaining);
+    if (!content) continue;
+    remaining -= bytes;
 
     excerpts.push({
       path: file.path,
@@ -482,7 +654,7 @@ export async function retrieveCodebaseExcerpts({
       endLine,
       totalLines: file.lines.length,
       truncated: endLine < end,
-      content: numbered.join("\n"),
+      content,
     });
   }
 

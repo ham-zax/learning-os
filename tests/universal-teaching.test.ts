@@ -170,7 +170,19 @@ describe("Universal teaching consolidation", () => {
         required: ["question"],
         properties: { question: { type: "string", minLength: 1, maxLength: 4096, pattern: "\\S" }, ...preferences },
       });
-      expect(tools.find(({ name }) => name === "teach_codebase")?.inputSchema).toEqual({
+      // Resolve the compact schema's shared primitive constraints before
+      // comparing all advertised constraints; unresolved references must fail.
+      const codebaseSchema = tools.find(({ name }) => name === "teach_codebase")!.inputSchema;
+      const { $defs, ...shape } = codebaseSchema as { $defs?: Record<string, Record<string, unknown>>; properties: Record<string, Record<string, unknown>> };
+      const properties = Object.fromEntries(Object.entries(shape.properties).map(([key, value]) => {
+        const { $ref, ...constraints } = value;
+        if ($ref === undefined) return [key, constraints];
+        expect($ref).toEqual(expect.stringMatching(/^#\/\$defs\//));
+        const definition = $defs?.[String($ref).slice("#/$defs/".length)];
+        expect(definition).toBeDefined();
+        return [key, { ...definition, ...constraints }];
+      }));
+      expect({ ...shape, properties }).toEqual({
         type: "object",
         additionalProperties: false,
         required: ["repo", "question"],

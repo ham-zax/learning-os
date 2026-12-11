@@ -18,7 +18,9 @@ import {
 } from "../knowledge/source-access.js";
 import { TeachCodebaseSchema, TeachTopicSchema } from "../mcp/catalog.js";
 import {
+  createReposConfigReader,
   resolveUniversalTeachingConfig,
+  type ReposConfig,
   type ResolveUniversalTeachingConfigOptions,
 } from "../runtime-config.js";
 import {
@@ -150,7 +152,9 @@ export interface TeachCodebaseNeedsSourceResult {
 
 export type TeachCodebaseResult = TeachCodebaseOkResult | TeachCodebaseNeedsSourceResult;
 
-export type UniversalTeachingOperationsOptions = ResolveUniversalTeachingConfigOptions;
+export type UniversalTeachingOperationsOptions = ResolveUniversalTeachingConfigOptions & {
+  getReposConfig?: () => ReposConfig;
+};
 
 export interface UniversalTeachingOperations {
   teachTopic(input: unknown): TeachTopicResult;
@@ -171,6 +175,7 @@ export function createUniversalTeachingOperations(
   options: UniversalTeachingOperationsOptions = {},
 ): UniversalTeachingOperations {
   const config = resolveUniversalTeachingConfig(options);
+  const getReposConfig = options.getReposConfig ?? createReposConfigReader(options).getReposConfig;
   const contract: TeachingContractRef = {
     version: teachingContractVersion!,
     sha256: teachingContractSha256,
@@ -183,7 +188,7 @@ export function createUniversalTeachingOperations(
       const requestedModeHint = requestedPreferences.modeHint;
       const hasRequestedPreferences = Object.values(requestedPreferences).some((value) => value !== undefined);
 
-      const route = resolveSourceRoute(config.reposConfig, question);
+      const route = resolveSourceRoute(getReposConfig(), question);
       if (route.kind === "registered_repository") {
         return {
           mode: "redirect_to_codebase",
@@ -266,7 +271,7 @@ export function createUniversalTeachingOperations(
       const teachingPreferences = resolveTeachingPreferences(preferences);
 
       const retrieved = await retrieveCodebaseExcerpts({
-        reposConfig: config.reposConfig,
+        reposConfig: getReposConfig(),
         repo,
         question,
         focusPath,
@@ -323,7 +328,7 @@ export function createUniversalTeachingOperations(
     },
 
     getConfiguredRepos(): string[] {
-      return configuredRepoNames(config.reposConfig);
+      return configuredRepoNames(getReposConfig());
     },
 
     getTeachingContractMeta(): TeachingContractRef {

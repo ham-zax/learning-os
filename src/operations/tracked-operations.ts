@@ -10,6 +10,7 @@
  * owns the single phase-safe response representation.
  */
 import type Database from "better-sqlite3";
+import { existsSync } from "node:fs";
 import { z } from "zod";
 import {
   clearGoalStudyFocus,
@@ -17,7 +18,6 @@ import {
   getInteractionPreferences,
   getPracticalWorkPolicy,
   getSession,
-  listGoals,
   setGoalStudyFocus,
   setInteractionPreferences,
   setSessionPracticalWork,
@@ -57,7 +57,7 @@ import {
   getSessionQuestionPresentation,
 } from "../kernel/questions.js";
 import { findCalibratedPredictionCase } from "../knowledge/challenge-calibration.js";
-import { openProfileDatabase, resolveProfile } from "../profile/index.js";
+import { listProfiles, openProfileDatabase } from "../profile/index.js";
 import { ChallengeIntentSchema, type ChallengeIntent } from "../selection/types.js";
 import {
   deriveConfidenceFeedbackDirective,
@@ -73,6 +73,7 @@ import {
   safeStepProgress,
 } from "./episode.js";
 import { isIntentOperationCommitted } from "./intent-recovery.js";
+import { resolveManagedGoalOrThrow, resolveManagedProfileOrThrow } from "./profile-operations.js";
 import {
   createIntentStore,
   hashPayload,
@@ -365,16 +366,6 @@ function assertCoachingAllowed(mode: string, code = "COACHING_DEFERRED") {
   }
 }
 
-function resolveSingleGoalId(db: Database.Database, explicitGoalId?: string): string {
-  if (explicitGoalId) {
-    if (!getGoal(db, explicitGoalId)) fail("INVALID_ARGUMENT", "Goal not found.");
-    return explicitGoalId;
-  }
-  const goals = listGoals(db);
-  if (goals.length !== 1) fail("INVALID_ARGUMENT", "Specify goalId when profile does not have a single goal.");
-  return goals[0]!.id;
-}
-
 function resolveActiveAttemptContext(
   db: Database.Database,
   kernel: TeacherKernel,
@@ -554,10 +545,40 @@ export function createTrackedOperations({
   intentStore,
   onOperationBoundary = () => {},
 }: TrackedOperationsOptions) {
-  const store = intentStore ?? createIntentStore({ path: bindingStorePath, coreRevision, teachingContractSha256 });
+  let ownedStore = intentStore ?? undefined;
+  let closed = false;
+
+  function hasExistingState() {
+    return existsSync(bindingStorePath) || existsSync(`${bindingStorePath}.lock`) ||
+      existsSync(`${bindingStorePath}.guard.db`) || listProfiles({ dataDir }).length > 0;
+  }
+
+  function acquireStore() {
+    if (closed) fail("RUNTIME_CLOSED", "Tracked operations are closed.");
+    return ownedStore ??= createIntentStore({ path: bindingStorePath, coreRevision, teachingContractSha256 });
+  }
+
+  // Explanation-only use of an empty store needs no learner files. Existing
+  // stores retain exclusive ownership from startup, including crash recovery.
+  if (!ownedStore && hasExistingState()) acquireStore();
+
+  function journal() {
+    if (closed) fail("RUNTIME_CLOSED", "Tracked operations are closed.");
+    if (ownedStore) return ownedStore;
+    const acquired = acquireStore();
+    try {
+      recoverPending();
+      return acquired;
+    } catch (error) {
+      acquired.close();
+      ownedStore = undefined;
+      throw error;
+    }
+  }
+
   const contractMatches = (binding: IntentBinding) =>
     binding.coreRevision === coreRevision &&
-    binding.contractVersion === store.contractVersion &&
+    binding.contractVersion === journal().contractVersion &&
     (intentStore ? binding.teachingContractSha256 === undefined || binding.teachingContractSha256 === teachingContractSha256 : binding.teachingContractSha256 === teachingContractSha256);
 
   function profileOperation<T>(
@@ -568,9 +589,11 @@ export function createTrackedOperations({
     let db: Database.Database;
     let selected: string;
     try {
-      selected = resolveProfile(profile, { dataDir }).id;
+      selected = resolveManagedProfileOrThrow(profile, dataDir).id;
+      journal();
       db = openProfileDatabase(selected, { dataDir });
-    } catch {
+    } catch (error) {
+      if (error instanceof OperationError) throw error;
       return fail("INVALID_ARGUMENT");
     }
     try {
@@ -587,10 +610,10 @@ export function createTrackedOperations({
     if (!operation || operation.completed) return operation?.receipt ?? null;
     const committed = profileOperation(operation.profile, false, db => isIntentOperationCommitted(db, operation));
     if (!committed) {
-      store.abort(operation.operationId);
+      journal().abort(operation.operationId);
       return null;
     }
-    store.complete(operation);
+    journal().complete(operation);
     return operation.receipt;
   }
 
@@ -598,7 +621,9 @@ export function createTrackedOperations({
     profile?: string,
     observe?: (operation: JournalOperation, error: unknown | null, elapsedMs: number) => void,
   ) {
-    for (const operation of store.pendingOperations()) {
+    if (closed) fail("RUNTIME_CLOSED", "Tracked operations are closed.");
+    if (!ownedStore && !hasExistingState()) return;
+    for (const operation of acquireStore().pendingOperations()) {
       if (profile !== undefined && operation.profile !== profile) continue;
       const started = Date.now();
       try {
@@ -612,14 +637,14 @@ export function createTrackedOperations({
   }
 
   function prepare<T extends OperationInput>(operation: T): T {
-    store.prepare(operation);
+    journal().prepare(operation);
     onOperationBoundary(operation.kind, "journal_prepared");
     return operation;
   }
 
   function complete(operation: OperationInput) {
     onOperationBoundary(operation.kind, "core_committed");
-    store.complete(operation);
+    journal().complete(operation);
     onOperationBoundary(operation.kind, "journal_completed");
   }
 
@@ -653,6 +678,8 @@ export function createTrackedOperations({
 
   function open(raw: unknown) {
     const input = parse(openSchema, raw);
+    if (!ownedStore && !hasExistingState()) fail("INTENT_MISMATCH");
+    const store = journal();
     const binding = store.peek(input.intentBinding);
     if (!binding || (input.profile !== undefined && input.profile !== binding.profile) ||
         (input.goalId !== undefined && input.goalId !== binding.goalId)) fail("INTENT_MISMATCH");
@@ -709,6 +736,7 @@ export function createTrackedOperations({
     const { attemptId, reason, defectScope, detail, expectedQuestionSeq, goalId } = input;
     const profile = profileOperation(input.profile, false, (_db, selected) => selected);
     const payloadHash = hashPayload([attemptId, reason, defectScope, detail, expectedQuestionSeq, goalId]);
+    const store = journal();
     const { operationId, existing } = store.operationFor("reject", profile, attemptId);
     const previous = reconcile(existing);
     if (previous) {
@@ -760,10 +788,10 @@ export function createTrackedOperations({
     const input = parse(clearSchema, raw);
     const target = profileOperation(input.profile, false, (db, profile) => ({
       profile,
-      goalId: resolveSingleGoalId(db, input.goalId),
+      goalId: resolveManagedGoalOrThrow(db, profile, input.goalId),
     }));
     recoverPending(target.profile);
-    return { ...target, ...store.clearReplacement(target.profile, target.goalId) };
+    return { ...target, ...journal().clearReplacement(target.profile, target.goalId) };
   }
 
   function replacementVerdict(db: Database.Database, kernel: TeacherKernel, binding: IntentBinding, goalId: string, requestedPracticalWork?: z.infer<typeof PracticalWorkPreference>) {
@@ -800,10 +828,11 @@ export function createTrackedOperations({
 
   function resume(raw: unknown = {}): { profile: string; state: TrackedSessionState } {
     const input = parse(resumeSchema, raw);
-    const { profile: profileId, autoOpenCalibrated, resumeParked, ...continuationArgs } = input;
+    const { profile: profileId, goalId: requestedGoalId, autoOpenCalibrated, resumeParked, ...continuationArgs } = input;
     recoverPending(profileId);
     return profileOperation(profileId, true, (db, profile, kernel) => {
-      const continuation = kernel.getStudyContinuation({ ...continuationArgs, resumeParked: resumeParked === true });
+      const goalId = resolveManagedGoalOrThrow(db, profile, requestedGoalId);
+      const continuation = kernel.getStudyContinuation({ ...continuationArgs, goalId, resumeParked: resumeParked === true });
       if (continuation.kind === "resume") {
         const state = projectSessionState(db, kernel, {
           profile,
@@ -813,8 +842,7 @@ export function createTrackedOperations({
         });
         return { profile, state };
       }
-      const goalId = continuation.kind === "needs_budget" ? continuation.goalId : continuation.mission.goalId;
-      const replacement = store.pendingReplacement(profile, goalId, binding => replacementVerdict(db, kernel, binding, goalId, input.practicalWork));
+      const replacement = journal().pendingReplacement(profile, goalId, binding => replacementVerdict(db, kernel, binding, goalId, input.practicalWork));
       if (replacement?.binding) {
         const { intent, effective } = bindingState(replacement.binding);
         const state: TrackedSessionState = {
@@ -836,7 +864,7 @@ export function createTrackedOperations({
       }
       const staleReplacementCleared = replacement?.status === "stale" ? true : undefined;
       if (resumeParked === undefined && continuation.kind !== "needs_budget") {
-        const parked = kernel.getStudyContinuation(continuationArgs);
+        const parked = kernel.getStudyContinuation({ ...continuationArgs, goalId });
         if (parked.kind === "resume") {
           const state = projectSessionState(db, kernel, {
             profile,
@@ -903,7 +931,7 @@ export function createTrackedOperations({
         });
         return { profile, state };
       }
-      const binding = store.issue({
+      const binding = journal().issue({
         source: "recommendation",
         profile,
         goalId,
@@ -1688,7 +1716,7 @@ export function createTrackedOperations({
   function park(raw: unknown) {
     const input = parse(parkSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
-      const goalId = resolveSingleGoalId(db, input.goalId);
+      const goalId = resolveManagedGoalOrThrow(db, profile, input.goalId);
       let sessionId = input.sessionId ?? null;
       if (sessionId === null) {
         const open = kernel.listResumableSessions(goalId);
@@ -1711,7 +1739,7 @@ export function createTrackedOperations({
   function unpark(raw: unknown) {
     const input = parse(unparkSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
-      const goalId = resolveSingleGoalId(db, input.goalId);
+      const goalId = resolveManagedGoalOrThrow(db, profile, input.goalId);
       const bookmark = kernel.setGoalBookmark(goalId, {
         parkedSessionId: null,
         note: input.note,
@@ -1729,7 +1757,7 @@ export function createTrackedOperations({
     const profile = profileOperation(input.profile, false, (_db, selected) => selected);
     recoverPending(profile);
     return profileOperation(profile, true, (db, selected, kernel) => {
-      const goalId = resolveSingleGoalId(db, input.goalId);
+      const goalId = resolveManagedGoalOrThrow(db, selected, input.goalId);
       let targetSessionId = input.sessionId ?? null;
       if (targetSessionId === null) {
         const active = kernel.getStudyContinuation({ goalId, resumeParked: false });
@@ -1741,7 +1769,7 @@ export function createTrackedOperations({
         }
       }
       if (targetSessionId === null) {
-        const cleared = store.clearReplacement(selected, goalId);
+        const cleared = journal().clearReplacement(selected, goalId);
         if (cleared.cleared) {
           const state: TrackedSessionState = {
             phase: "replacement_cleared",
@@ -1886,7 +1914,7 @@ export function createTrackedOperations({
       fail("INVALID_ARGUMENT");
     }
     return profileOperation(input.profile, true, (db, selected) => {
-      const targetGoalId = (hasFocus || hasClear) ? resolveSingleGoalId(db, input.goalId) : undefined;
+      const targetGoalId = (hasFocus || hasClear) ? resolveManagedGoalOrThrow(db, selected, input.goalId) : undefined;
       let interactionPreferences = getInteractionPreferences(db);
       if (hasPref) {
         interactionPreferences = setInteractionPreferences(db, {
@@ -1940,7 +1968,12 @@ export function createTrackedOperations({
     abandon,
     updateSettings,
     recoverPending,
-    close: () => store.close(),
+    ensureOwnership: () => { journal(); },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      ownedStore?.close();
+    },
   };
 }
 

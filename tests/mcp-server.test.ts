@@ -92,6 +92,9 @@ describe("Learning OS canonical MCP server and unified dispatcher", () => {
     expect(tools.map((t) => t.name)).toEqual([
       "teach_topic",
       "teach_codebase",
+      "study_onboard",
+      "study_profile",
+      "study_capture",
       "study_resume",
       "study_open",
       "study_respond",

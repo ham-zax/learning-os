@@ -400,7 +400,12 @@ export async function runOfflineOnboarding(options: OfflineOnboardingOptions): P
       profile: { displayName: profileName },
       missingConcepts,
     });
-    console.log(`\nCreated and selected profile ${applied.profile.id}.`);
+    const activeAfter = workspace.getActiveProfile();
+    console.log(
+      activeAfter?.id === applied.profile.id
+        ? `\nCreated and selected profile ${applied.profile.id}.`
+        : `\nCreated profile ${applied.profile.id} (active profile remains ${activeAfter?.id ?? "none"}).`,
+    );
     console.log(`Goal: ${applied.goalId}`);
     console.log(`Activated objectives: ${applied.activatedObjectives.length}`);
     console.log(`Next action: ${applied.nextAction}`);

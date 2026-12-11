@@ -12,14 +12,11 @@ import {
   getInteractionPreferences,
   getTopic,
   setGoalObjective,
-  setGoalPreparation,
 } from "../db/database.js";
 import type { InteractionPreferences } from "../db/database.js";
 import type {
   GoalImportance,
   GoalTargetReadiness,
-  InitialDiagnosticKind,
-  PreparationStrategy as DurablePreparationStrategy,
   Readiness,
 } from "../db/types.js";
 import {
@@ -31,6 +28,7 @@ import {
   createProfile,
   deriveProfileId,
   discardCreatedProfile,
+  getActiveProfile,
   getProfile,
   openProfileDatabase,
   selectProfile,
@@ -87,6 +85,9 @@ export interface ApplyConfirmedOnboardingInput {
   confirmed: boolean;
   confirmedAt: string;
   profile: CreateProfileInput;
+  targetMode?: "create_profile" | "existing_profile";
+  goalId?: string;
+  selectAfterApply?: boolean;
   missingConcepts?: readonly MissingConceptMaterialization[];
   profileStore?: ProfileStoreOptions;
 }
@@ -277,7 +278,7 @@ export function deriveMissingConceptMaterialization(
   });
 }
 
-function validateMissingMaterialization(
+export function validateMissingMaterialization(
   raw: MissingConceptMaterialization,
 ): MissingConceptMaterialization {
   const coverageKey = requiredText(raw.coverageKey, "Missing concept coverage key");
@@ -347,7 +348,9 @@ function buildMaterializationPlan(
   const customByConceptId = new Map<string, MissingConceptMaterialization>();
   for (const input of missingInputs.values()) {
     const coverage = expectedMissing.get(input.coverageKey)!;
-    if (coverage.suggestedConceptId && input.conceptId !== coverage.suggestedConceptId) {
+    const hasSuggestedId = coverage.suggestedConceptId &&
+      (coverage.suggestedConceptId !== "unnamed-concept" || normalizeAreaKey(coverage.label));
+    if (hasSuggestedId && input.conceptId !== coverage.suggestedConceptId) {
       throw new Error(
         `Missing concept ${coverage.key} must use confirmed suggested ID ${coverage.suggestedConceptId}, not ${input.conceptId}.`,
       );
@@ -377,7 +380,13 @@ function buildMaterializationPlan(
   }
 
   const concepts = new Map<string, MaterializedConcept>();
+  const topicNames = new Map<string, string>();
   const addConcept = (concept: MaterializedConcept): void => {
+    const topicName = topicNames.get(concept.topicId);
+    if (topicName !== undefined && topicName !== concept.topicName) {
+      throw new Error(`Conflicting topic names for ${concept.topicId}.`);
+    }
+    topicNames.set(concept.topicId, concept.topicName);
     const existing = concepts.get(concept.conceptId);
     if (existing) {
       if (!isDeepStrictEqual(existing, concept)) {
@@ -456,13 +465,18 @@ function buildMaterializationPlan(
   };
 }
 
-function goalIdFor(profileId: string, concepts: readonly MaterializedConcept[]): string {
+function goalIdFor(
+  profileId: string,
+  concepts: readonly MaterializedConcept[],
+  existingDb?: Database.Database,
+): string {
   const occupied = new Set(concepts.map((concept) => concept.topicId));
   const base = `goal-${profileId}`;
-  if (!occupied.has(base)) return base;
-  let suffix = 2;
-  while (occupied.has(`${base}-${suffix}`)) suffix += 1;
-  return `${base}-${suffix}`;
+  let candidate = base;
+  for (let suffix = 2; occupied.has(candidate) || (existingDb && getGoal(existingDb, candidate)); suffix += 1) {
+    candidate = `${base}-${suffix}`;
+  }
+  return candidate;
 }
 
 function goalTarget(proposal: OnboardingProposal): string {
@@ -477,7 +491,7 @@ function ensureTopic(db: Database.Database, topicId: string, topicName: string):
     createTopic(db, { id: topicId, name: topicName });
     return;
   }
-  if (existing.name !== topicName || existing.goal !== null || existing.deadline !== null) {
+  if (existing.name !== topicName) {
     throw new Error(`Existing topic metadata conflicts with onboarding materialization: ${topicId}`);
   }
 }
@@ -497,15 +511,9 @@ function ensureConcept(db: Database.Database, concept: MaterializedConcept): voi
     });
     return;
   }
-  if (
-    existing.topic_id !== concept.topicId ||
-    existing.title !== concept.title ||
-    existing.difficulty !== concept.difficulty ||
-    !isDeepStrictEqual(existing.prerequisites, concept.prerequisites) ||
-    !isDeepStrictEqual(existing.tags, concept.tags) ||
-    existing.source !== concept.source ||
-    existing.source_id !== concept.sourceId
-  ) {
+  const sameCatalogConcept = concept.source === "knowledge_catalog" && existing.source_id === concept.sourceId;
+  if (existing.topic_id !== concept.topicId || existing.source !== concept.source ||
+      (existing.title !== concept.title && !sameCatalogConcept)) {
     throw new Error(`Existing concept metadata conflicts with onboarding materialization: ${concept.conceptId}`);
   }
 }
@@ -537,10 +545,6 @@ function ensureObjective(
   return objectiveId;
 }
 
-function diagnosticByObjectiveKey(proposal: OnboardingProposal): Map<string, DiagnosticProposal> {
-  return new Map(proposal.diagnostics.map((diagnostic) => [diagnostic.objectiveKey, diagnostic] as const));
-}
-
 function validateReadyConfirmation(input: ApplyConfirmedOnboardingInput): OnboardingProposal {
   if (input.proposal.status === "collecting") {
     throw new Error("Collecting onboarding proposal cannot be applied.");
@@ -566,22 +570,13 @@ function validateReadyConfirmation(input: ApplyConfirmedOnboardingInput): Onboar
   return rebuilt;
 }
 
-function durableStrategy(value: PreparationStrategy): DurablePreparationStrategy {
-  return value;
-}
-
-function durableDiagnostic(value: DiagnosticKind | null): InitialDiagnosticKind | undefined {
-  return value ?? undefined;
-}
-
 function buildActivatedObjective(
   proposal: ObjectiveProposal,
   concept: MaterializedConcept,
   diagnostic: DiagnosticProposal | undefined,
-  objectiveId: string,
 ): ActivatedOnboardingObjective {
   return {
-    objectiveId,
+    objectiveId: `${concept.conceptId}:${proposal.capability}`,
     conceptId: concept.conceptId,
     capabilityId: proposal.capability,
     importance: proposal.importance,
@@ -591,6 +586,33 @@ function buildActivatedObjective(
     strategy: proposal.strategy,
     initialDiagnosticKind: diagnostic?.kind ?? null,
   };
+}
+
+export function buildOnboardingActivation(
+  proposal: OnboardingProposal,
+  catalog: KnowledgeCatalog,
+  missingConcepts: readonly MissingConceptMaterialization[],
+) {
+  const { concepts, conceptByCoverageKey } = buildMaterializationPlan(proposal, catalog, missingConcepts);
+  const diagnosticMap = new Map(proposal.diagnostics.map((diagnostic) => [diagnostic.objectiveKey, diagnostic]));
+  const byKey = new Map(proposal.objectives.map((objective) => {
+    const concept = conceptByCoverageKey.get(objective.conceptKey);
+    if (!concept) {
+      throw new Error(`Objective proposal has no included materialized concept: ${objective.key}`);
+    }
+    return [objective.key, buildActivatedObjective(objective, concept, diagnosticMap.get(objective.key))] as const;
+  }));
+  const diagnostics = proposal.diagnostics.map((diagnostic) => {
+    const activated = byKey.get(diagnostic.objectiveKey);
+    if (!activated) {
+      throw new Error(`Diagnostic proposal has no activated objective: ${diagnostic.objectiveKey}`);
+    }
+    return { objectiveId: activated.objectiveId, kind: diagnostic.kind, reason: diagnostic.reason };
+  });
+  const activatedObjectives = [...byKey.values()].sort((left, right) =>
+    left.objectiveId.localeCompare(right.objectiveId),
+  );
+  return { concepts, activatedObjectives, diagnostics };
 }
 
 function derivePrerequisiteDiagnosticGaps(
@@ -742,6 +764,26 @@ export function listDurablePreparationContexts(
   return rows.map((row) => getDurablePreparationContext(db, row.id)!).filter(Boolean);
 }
 
+export function summarizeOnboardingProgress(
+  context: DurablePreparationContext,
+  plannedDiagnostics: readonly Omit<OnboardingDiagnosticIntent, "pending">[],
+): Pick<AppliedOnboardingResult, "diagnostics" | "prerequisiteDiagnosticGaps" | "nextAction"> {
+  const pending = new Set(context.objectives.filter((objective) => objective.diagnosticPending)
+    .map((objective) => objective.objectiveId));
+  const diagnostics = plannedDiagnostics.map((diagnostic) => ({
+    ...diagnostic,
+    pending: pending.has(diagnostic.objectiveId),
+  }));
+  const { prerequisiteDiagnosticGaps } = context;
+  return {
+    diagnostics,
+    prerequisiteDiagnosticGaps,
+    nextAction: pending.size > 0 || prerequisiteDiagnosticGaps.length > 0
+      ? "run_initial_diagnostics"
+      : "build_today_mission",
+  };
+}
+
 export function applyConfirmedOnboarding(
   input: ApplyConfirmedOnboardingInput,
 ): AppliedOnboardingResult {
@@ -750,137 +792,95 @@ export function applyConfirmedOnboarding(
   if (!proposal.purpose) {
     throw new Error("Ready onboarding proposal is missing preparation purpose.");
   }
-  const materialization = buildMaterializationPlan(
+  const activation = buildOnboardingActivation(
     proposal,
     input.catalog,
     input.missingConcepts ?? [],
   );
+  const targetMode = input.targetMode ?? "create_profile";
+  if (targetMode === "existing_profile" && !input.profile.id) {
+    throw new Error("Existing-profile onboarding requires a profile ID.");
+  }
   const profileId = input.profile.id ?? deriveProfileId(input.profile.displayName);
-  if (getProfile(profileId, input.profileStore) !== null) {
+  const existingProfile = getProfile(profileId, input.profileStore);
+  if (targetMode === "existing_profile" && !existingProfile) {
+    throw new Error(`Profile not found for confirmed onboarding: ${profileId}`);
+  }
+  if (targetMode === "create_profile" && existingProfile) {
     throw new Error(`Confirmed onboarding requires a new learner profile; profile already exists: ${profileId}`);
   }
-  const goalId = goalIdFor(profileId, materialization.concepts);
-  const goalTargetText = goalTarget(proposal);
-  const diagnosticMap = diagnosticByObjectiveKey(proposal);
-  const activatedByProposalKey = new Map<string, ActivatedOnboardingObjective>();
-
-  let profile: LearnerProfile | null = null;
-  let db: Database.Database | null = null;
+  const explicitGoalId = input.goalId === undefined ? undefined : safeId(input.goalId, "Goal ID");
+  if (explicitGoalId && explicitGoalId.length > 64) {
+    throw new Error("Goal ID must be at most 64 characters.");
+  }
+  const target = goalTarget(proposal);
+  const purpose = proposal.purpose;
+  let createdProfile: LearnerProfile | undefined;
   try {
-    profile = createProfile(
-      { ...input.profile, id: profileId },
-      input.profileStore,
-    );
-    db = openProfileDatabase(profile.id, input.profileStore);
-
-    db.transaction(() => {
-      createGoal(db!, {
-        id: goalId,
-        name: `Preparation: ${goalTargetText}`,
-        target: goalTargetText,
-        deadline: proposal.timeBudget.deadlineAt ?? null,
-        purpose: proposal.purpose!,
-        targetRole: proposal.interpretedTarget.role,
-        targetOutcome: proposal.interpretedTarget.outcome,
-        minutesPerDay: normalizedIntake.availability?.minutesPerDay ?? null,
-        daysPerWeek: normalizedIntake.availability?.daysPerWeek ?? null,
-        minutesPerWeek: proposal.timeBudget.minutesPerWeek,
-        confirmedAt: input.confirmedAt,
-      });
-
-      const topicNames = new Map<string, string>();
-      for (const concept of materialization.concepts) {
-        const existingName = topicNames.get(concept.topicId);
-        if (existingName && existingName !== concept.topicName) {
-          throw new Error(`Conflicting topic names for ${concept.topicId}.`);
+    const profile = existingProfile ?? (createdProfile = createProfile(
+      { ...input.profile, id: profileId }, input.profileStore,
+    ));
+    const db = openProfileDatabase(profile.id, input.profileStore);
+    let result: AppliedOnboardingResult;
+    try {
+      result = db.transaction(() => {
+        const goalId = explicitGoalId ?? goalIdFor(profileId, activation.concepts, existingProfile ? db : undefined);
+        if (explicitGoalId && getGoal(db, explicitGoalId)) {
+          throw new Error(`Goal already exists: ${explicitGoalId}`);
         }
-        topicNames.set(concept.topicId, concept.topicName);
-      }
-      for (const [topicId, topicName] of [...topicNames].sort(([left], [right]) => left.localeCompare(right))) {
-        ensureTopic(db!, topicId, topicName);
-      }
-      for (const concept of materialization.concepts) ensureConcept(db!, concept);
-
-      const conceptById = new Map(
-        materialization.concepts.map((concept) => [concept.conceptId, concept] as const),
-      );
-      for (const concept of materialization.concepts) {
-        for (const prerequisiteId of concept.prerequisites) {
-          if (!conceptById.has(prerequisiteId)) {
-            throw new Error(
-              `Materialized prerequisite graph is incomplete: ${concept.conceptId} -> ${prerequisiteId}`,
-            );
-          }
-          ensureObjective(db!, prerequisiteId, "explain");
-        }
-      }
-
-      for (const objectiveProposal of proposal.objectives) {
-        const concept = materialization.conceptByCoverageKey.get(objectiveProposal.conceptKey);
-        if (!concept) {
-          throw new Error(`Objective proposal has no included materialized concept: ${objectiveProposal.key}`);
-        }
-        const objectiveId = ensureObjective(db!, concept.conceptId, objectiveProposal.capability);
-        const diagnostic = diagnosticMap.get(objectiveProposal.key);
-        setGoalObjective(db!, {
-          goalId,
-          objectiveId,
-          importance: objectiveProposal.importance,
-          targetReadiness: objectiveProposal.targetReadiness,
-          requireTransfer: objectiveProposal.requireTransfer,
-          requireDurability: objectiveProposal.requireDurability,
-          preparationStrategy: durableStrategy(objectiveProposal.strategy),
-          initialDiagnosticKind: durableDiagnostic(diagnostic?.kind ?? null),
+        createGoal(db, {
+          id: goalId,
+          name: `Preparation: ${target}`,
+          target,
+          deadline: proposal.timeBudget.deadlineAt,
+          purpose,
+          targetRole: proposal.interpretedTarget.role,
+          targetOutcome: proposal.interpretedTarget.outcome,
+          minutesPerDay: normalizedIntake.availability?.minutesPerDay ?? null,
+          daysPerWeek: normalizedIntake.availability?.daysPerWeek ?? null,
+          minutesPerWeek: proposal.timeBudget.minutesPerWeek,
+          confirmedAt: input.confirmedAt,
         });
-        activatedByProposalKey.set(
-          objectiveProposal.key,
-          buildActivatedObjective(objectiveProposal, concept, diagnostic, objectiveId),
-        );
 
-      }
-    })();
+        for (const concept of activation.concepts) {
+          ensureTopic(db, concept.topicId, concept.topicName);
+          ensureConcept(db, concept);
+        }
+        for (const concept of activation.concepts) {
+          for (const prerequisiteId of concept.prerequisites) {
+            ensureObjective(db, prerequisiteId, "explain");
+          }
+        }
+        for (const objective of activation.activatedObjectives) {
+          ensureObjective(db, objective.conceptId, objective.capabilityId);
+          setGoalObjective(db, {
+            goalId,
+            objectiveId: objective.objectiveId,
+            importance: objective.importance,
+            targetReadiness: objective.targetReadiness,
+            requireTransfer: objective.requireTransfer,
+            requireDurability: objective.requireDurability,
+            preparationStrategy: objective.strategy,
+            initialDiagnosticKind: objective.initialDiagnosticKind ?? undefined,
+          });
+        }
 
-    const diagnostics = proposal.diagnostics.map((diagnostic) => {
-      const activated = activatedByProposalKey.get(diagnostic.objectiveKey);
-      if (!activated) {
-        throw new Error(`Diagnostic proposal has no activated objective: ${diagnostic.objectiveKey}`);
-      }
-      return {
-        objectiveId: activated.objectiveId,
-        kind: diagnostic.kind,
-        reason: diagnostic.reason,
-        pending: true,
-      } satisfies OnboardingDiagnosticIntent;
-    });
-    const activatedObjectives = [...activatedByProposalKey.values()].sort((left, right) =>
-      left.objectiveId.localeCompare(right.objectiveId),
-    );
-    const prerequisiteDiagnosticGaps = derivePrerequisiteDiagnosticGaps(
-      db,
-      activatedObjectives.map((objective) => objective.objectiveId),
-    );
-    db.close();
-    db = null;
-    const selected = selectProfile(profile.id, input.profileStore);
-    return {
-      profile: selected,
-      goalId,
-      activatedObjectives,
-      diagnostics,
-      prerequisiteDiagnosticGaps,
-      nextAction:
-        diagnostics.length > 0 || prerequisiteDiagnosticGaps.length > 0
-          ? "run_initial_diagnostics"
-          : "build_today_mission",
-    };
-  } catch (error) {
-    if (db) {
+        const context = getDurablePreparationContext(db, goalId)!;
+        const progress = summarizeOnboardingProgress(context, activation.diagnostics);
+        if (existingProfile && input.selectAfterApply === true) selectProfile(profile.id, input.profileStore);
+        return { profile, goalId, activatedObjectives: activation.activatedObjectives, ...progress };
+      }).immediate();
+    } finally {
       db.close();
-      db = null;
     }
-    if (profile) {
+    if (createdProfile && (input.selectAfterApply ?? getActiveProfile(input.profileStore) === null)) {
+      selectProfile(profile.id, input.profileStore);
+    }
+    return result;
+  } catch (error) {
+    if (createdProfile) {
       try {
-        discardCreatedProfile(profile, input.profileStore);
+        discardCreatedProfile(createdProfile, input.profileStore);
       } catch (cleanupError) {
         const original = error instanceof Error ? error.message : String(error);
         const cleanup = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);

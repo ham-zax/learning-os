@@ -25,6 +25,14 @@ import {
   type PublicToolName,
 } from "./mcp/catalog.js";
 import { createIntentStore } from "./operations/intent-store.js";
+import { createOnboardingOperations } from "./operations/onboarding.js";
+import {
+  createProfileOperations,
+  resolveManagedGoalOrThrow,
+  resolveManagedProfileOrThrow,
+  type ProfileOperations,
+} from "./operations/profile-operations.js";
+import { createRepoCaptureOperations } from "./operations/repo-capture.js";
 import {
   createTrackedOperations,
   type TrackedOperations,
@@ -39,10 +47,10 @@ import {
   getActiveProfile,
   listProfiles,
   openProfileDatabase,
-  resolveProfile,
 } from "./profile/index.js";
 import type { RevisionNoteScope } from "./revision-notes.js";
 import {
+  createReposConfigReader,
   PACKAGED_DATA_DIR,
   PACKAGED_KNOWLEDGE_DIR,
   resolveRuntimeDataDir,
@@ -105,6 +113,7 @@ export interface LearningOsRuntime {
   readonly contract: { version: string; sha256: string };
   readonly tracked: TrackedOperations;
   readonly universal: UniversalTeachingOperations;
+  readonly profiles: ProfileOperations;
   getTools(): McpToolDefinition[];
   callTool(name: string, rawArgs?: unknown): Promise<Record<string, unknown>>;
   close(): void;
@@ -167,9 +176,16 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     try { options.onEvent?.(event); } catch { /* Telemetry cannot change a durable outcome. */ }
   };
 
+  const reposReader = createReposConfigReader({
+    reposConfig: options.reposConfig,
+    reposConfigPath: options.reposConfigPath,
+    env,
+    cwd: options.cwd,
+  });
+
   const universal = createUniversalTeachingOperations({
     knowledgeRoot,
-    reposConfig: universalConfig.reposConfig,
+    getReposConfig: () => reposReader.getReposConfig(),
     maxExcerpts: universalConfig.maxExcerpts,
     maxSourceBytes: universalConfig.maxSourceBytes,
   });
@@ -198,8 +214,20 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     throw error;
   }
 
+  const onboarding = createOnboardingOperations({
+    dataDir, knowledgeRoot, beforeApply: tracked.ensureOwnership,
+  });
+  const profiles = createProfileOperations({ dataDir, knowledgeRoot });
+  const capture = createRepoCaptureOperations({
+    dataDir,
+    knowledgeRoot,
+    getReposConfig: () => reposReader.getReposConfig(),
+    beforeApply: tracked.ensureOwnership,
+  });
+
   let closed = false;
-  const catalog = buildPublicToolCatalog(universal.getConfiguredRepos());
+  let cachedCatalogKey: string | null = null;
+  let cachedCatalog: McpToolDefinition[] = [];
   const contract = {
     version: teachingContractVersion!,
     sha256: teachingContractSha256,
@@ -212,9 +240,11 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     let profileId: string;
     let db: Database.Database;
     try {
-      profileId = resolveProfile(profile ?? defaultProfile, { dataDir }).id;
+      profileId = resolveManagedProfileOrThrow(profile ?? defaultProfile, dataDir).id;
+      tracked.ensureOwnership();
       db = openProfileDatabase(profileId, { dataDir });
-    } catch {
+    } catch (error) {
+      if (error instanceof OperationError) throw error;
       throw new OperationError("INVALID_ARGUMENT", "Check the selected study profile.");
     }
     try {
@@ -237,13 +267,10 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     return withProfile(rawArgs.profile, (db, profileId, kernel) => {
       const goals = listGoals(db);
       const goal = rawArgs.goalId
-        ? getGoal(db, rawArgs.goalId)
+        ? getGoal(db, resolveManagedGoalOrThrow(db, profileId, rawArgs.goalId))
         : goals.length === 1
           ? goals[0]
           : null;
-      if (rawArgs.goalId && !goal) {
-        throw new OperationError("INVALID_ARGUMENT", `Goal not found: ${rawArgs.goalId}`);
-      }
 
       const resumable = listResumableSessions(db, goal?.id);
       const bookmarksByGoal = new Map<string, number | null>();
@@ -393,6 +420,37 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
 
       case "teach_codebase":
         return (await universal.teachCodebase(parsed.data)) as unknown as Record<string, unknown>;
+
+      case "study_onboard": {
+        const { action, ...rest } = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_onboard.parse>;
+        return (action === "propose"
+          ? onboarding.propose(rest)
+          : onboarding.confirm(rest)) as unknown as Record<string, unknown>;
+      }
+
+      case "study_profile": {
+        const { action, ...rest } = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_profile.parse>;
+        if (action === "list") return profiles.list() as unknown as Record<string, unknown>;
+        if (action === "current") return profiles.current(rest) as unknown as Record<string, unknown>;
+        if (action === "select") {
+          if (!rest.profile) {
+            throw new OperationError("INVALID_ARGUMENT", "profile is required for study_profile(action='select').");
+          }
+          resolveManagedProfileOrThrow(rest.profile, dataDir);
+          tracked.ensureOwnership();
+          return profiles.select({ profile: rest.profile, ...(rest.now !== undefined ? { now: rest.now } : {}) }) as unknown as Record<string, unknown>;
+        }
+        return profiles.goals(withDefaultProfile(rest)) as unknown as Record<string, unknown>;
+      }
+
+      case "study_capture": {
+        const { action, ...rest } = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_capture.parse>;
+        if (action === "list_repos") return capture.listRepos() as unknown as Record<string, unknown>;
+        if (action === "propose") {
+          return (await capture.propose(withDefaultProfile(rest))) as unknown as Record<string, unknown>;
+        }
+        return (await capture.confirm(withDefaultProfile(rest))) as unknown as Record<string, unknown>;
+      }
 
       case "study_resume": {
         const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_resume.parse>);
@@ -604,8 +662,15 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     contract,
     tracked,
     universal,
+    profiles,
     getTools() {
-      return catalog;
+      const repos = universal.getConfiguredRepos();
+      const key = repos.join("\0");
+      if (cachedCatalogKey !== key) {
+        cachedCatalog = buildPublicToolCatalog(repos);
+        cachedCatalogKey = key;
+      }
+      return cachedCatalog;
     },
     async callTool(name: string, rawArgs?: unknown): Promise<Record<string, unknown>> {
       if (closed) {

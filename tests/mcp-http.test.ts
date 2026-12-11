@@ -124,6 +124,9 @@ describe("Learning OS canonical Streamable HTTP MCP server", () => {
     expect(listBody.result.tools.map((t) => t.name)).toEqual([
       "teach_topic",
       "teach_codebase",
+      "study_onboard",
+      "study_profile",
+      "study_capture",
       "study_resume",
       "study_open",
       "study_respond",
