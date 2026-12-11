@@ -2,6 +2,22 @@
 
 Proposals only. These items do not authorize implementation.
 
+## Check required package resources against the privacy policy
+
+The Layer 6 integration includes the first-use and recovery guides in the
+candidate. A privacy-test input still classifies the recovery guide as private.
+The package test catches the stale input after the full Core suite runs.
+Propose one cross-contract check that accepts every required public resource
+and rejects representative internal files. Preserve source-tracking checks.
+
+## Reduce profile-fixture cost if Node 22 contention recurs
+
+One two-worker Node 22 run exceeds the unchanged five-second limit while
+creating two empty profiles. All 22 operator tests pass with one worker.
+Propose measuring profile initialization within test fixtures if CI repeats
+the failure. Reduce fixture cost at its owner. Keep state assertions and
+timeouts unchanged.
+
 ## Generate current evaluation coverage from the scenario registry
 
 The teaching-quality audit found current documentation describing sixteen tracked

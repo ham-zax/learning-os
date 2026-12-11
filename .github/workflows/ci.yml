@@ -23,21 +23,26 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - run: npm run build
+      - run: npm test -- --maxWorkers=2
       - run: npm run test:package-artifacts
       - run: npm run verify:courses
       - run: npm run check:entry
-      - run: npm run build
-      - run: npm run check:package
       - run: npm audit --omit=dev --audit-level=high
       - name: Verify installed package without development dependencies
         shell: bash
         run: |
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
-          mkdir "$RUNNER_TEMP/package-smoke"
-          cd "$RUNNER_TEMP/package-smoke"
-          npm init -y
-          node -e 'const fs = require("node:fs"); const p = JSON.parse(fs.readFileSync("package.json", "utf8")); p.allowScripts = { "better-sqlite3@12.10.0": true }; fs.writeFileSync("package.json", JSON.stringify(p));'
-          npm install --omit=dev "$RUNNER_TEMP/learning-os-0.1.0.tgz"
-          ./node_modules/.bin/tutor --help
-          node node_modules/learning-os/dist/kernel-cli.js --db "$RUNNER_TEMP/smoke.db" methods
+          pack_dir="$(mktemp -d "$RUNNER_TEMP/learning-os-pack.XXXXXX")"
+          npm pack --ignore-scripts --json --pack-destination "$pack_dir" > "$pack_dir/pack.json"
+          npm run check:package -- "$pack_dir/pack.json"
+          tarball="$(node -p 'require(process.argv[1])[0].filename' "$pack_dir/pack.json")"
+
+          install_dir="$(mktemp -d "$RUNNER_TEMP/learning-os-install.XXXXXX")"
+          node -e '
+            const pkg = require("./package.json");
+            const sqlite = "better-sqlite3@" + pkg.dependencies["better-sqlite3"];
+            console.log(JSON.stringify({ private: true, allowScripts: { [sqlite]: true } }));
+          ' > "$install_dir/package.json"
+          cd "$install_dir" || exit
+          npm install --omit=dev "$pack_dir/$tarball"
+          node "$GITHUB_WORKSPACE/scripts/installed-smoke.mjs" "$install_dir/node_modules/learning-os"

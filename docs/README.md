@@ -1,5 +1,7 @@
 # Learning OS documentation
 
+Start with [First use](first-use.md) for the installed candidate. Older checkout guides below are historical references.
+
 Learning OS is easiest to use through an AI agent that can access the repository/folder. Start with the learner-facing guides; architecture and ADRs are for people extending the kernel or integrating another teacher client.
 
 ## Start learning

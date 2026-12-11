@@ -1,5 +1,7 @@
 # Customizing Learning OS
 
+Historical checkout reference. Use [First use](first-use.md) for current installation and operation. Check customization against the current schemas.
+
 Learning OS is meant to be adapted. The durable learning kernel stays small; most personal customization belongs in local configuration, the reusable `knowledge/` catalog, onboarding inputs, and the teacher experience around the kernel.
 
 Use this guide if you want to turn the repository into your own interview coach, programming curriculum, codebase-learning system, or technical study environment.

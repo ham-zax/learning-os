@@ -4,19 +4,16 @@
  * CLI entry point for Learning OS.
  *
  * Commands:
- *   tutor <topic>              Auto-detect: session or ingestion mode
- *   tutor ingest <topic>       Run ingestion pipeline
- *   tutor init <topic> <file>  Initialize a topic from a manifest JSON
- *   tutor gaps                 Show skill gaps from job-hunter
- *   tutor interview <topic>    Start interview drill
- *   tutor goal <topic>         Configure/list active goal objectives
- *   tutor continue <topic>     Resume work or select one next action
- *   tutor today <topic>        Build today's evidence-driven mission
- *   tutor onboard              Structured offline onboarding fallback
- *   tutor profile <command>    Create/list/select learner profiles
- *   tutor due                  Show due objectives
- *   tutor stats                Show objective-level topic summary
- *   tutor sync                 Sync gaps and signals
+ *   learning-os setup          Inspect installation and MCP configuration
+ *   learning-os doctor         Check installation and store health
+ *   learning-os status         Show evidence and pending work
+ *   learning-os report         Write a private progress report
+ *   learning-os study <tool>    Invoke the canonical learning operations
+ *   learning-os repo <command>  Manage authorized pinned source
+ *   learning-os profile        Manage learner profiles
+ *   learning-os store          Inspect, back up, or restore a store
+ *
+ * Run learning-os --help for the complete operator command list.
  */
 
 import { readFileSync } from "node:fs";
@@ -131,6 +128,9 @@ import {
   updateRepositoryRevision,
 } from "./operations/repo-registry.js";
 import { createLearningOsRuntime } from "./runtime.js";
+import { registerOperatorCommands } from "./operator/commands.js";
+import { readPackageVersion } from "./operator/setup.js";
+import { registerProgressCommands } from "./progress-cli.js";
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -850,9 +850,9 @@ async function runDesignDrill(
 const program = new Command();
 
 program
-  .name("tutor")
-  .description("AI tutor with spaced repetition, interview prep, and ecosystem integration")
-  .version("0.1.0")
+  .name("learning-os")
+  .description("Learning OS for local study, interview practice, and MCP operation")
+  .version(readPackageVersion())
   .option("--profile <id>", "Use a learner profile for this command")
   .option(
     "--data-dir <path>",
@@ -862,6 +862,9 @@ program
     "--repos-config <path>",
     "Explicit registered repositories config JSON path (overrides LEARNING_OS_REPOS_CONFIG)",
   );
+
+registerOperatorCommands(program, () => resolveKnowledgeDir(loadConfig().knowledge_dir));
+registerProgressCommands(program);
 
 const profileCommand = program.command("profile").description("Manage learner profiles");
 
@@ -939,7 +942,7 @@ profileCommand
       const profiles = listProfiles(profileStoreOptions());
       const active = getActiveProfile(profileStoreOptions());
       if (profiles.length === 0) {
-        warn("No learner profiles exist yet. Create one with `tutor profile create <name>`.");
+        warn("No learner profiles exist yet. Create one with `learning-os profile create <name>`.");
         return;
       }
       header("Learner Profiles");
@@ -955,7 +958,7 @@ profileCommand
 
 profileCommand
   .command("use")
-  .description("Select the learner profile used by ordinary tutor commands")
+  .description("Select the learner profile used by ordinary learning commands")
   .argument("<id>", "Profile ID")
   .action((id: string) => {
     try {
@@ -1189,7 +1192,7 @@ program
                   "(not assumed remaining).",
               );
             }
-            console.log(`Run: tutor continue ${goal} --minutes <n> or --one-episode`);
+            console.log(`Run: learning-os continue ${goal} --minutes <n> or --one-episode`);
             break;
           }
           case "recommend": {
@@ -1526,7 +1529,7 @@ program
           const active = getGoalObjectives(db, goalId);
           if (active.length === 0) {
             warn(
-              "\n  No active goal objectives. Configure one with `tutor goal <topic> <objective>`.",
+              "\n  No active goal objectives. Configure one with `learning-os goal <topic> <objective>`.",
             );
           } else if (mission.deferredPracticalObjectiveIds.length > 0) {
             info("\n  Practical objectives are deferred by your conversation-only choice; their goal requirements remain open.");
@@ -1661,7 +1664,7 @@ program
       const topics = listTopics(db);
 
       if (goals.length === 0 && topics.length === 0) {
-        warn("No goals or topics found. Run `tutor onboard` or `tutor ingest <topic>` to get started.");
+        warn("No goals or topics found. Run `learning-os onboard` or `learning-os ingest <topic>` to get started.");
         return;
       }
 

@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Agent-native, local-first learning system with durable learner state, evidence-driven progress, adaptive technical study, and interview preparation",
   "bin": {
-    "tutor": "./dist/cli.js",
+    "learning-os": "./dist/cli.js",
     "learning-os-mcp": "./dist/mcp-server.js",
     "learning-os-mcp-http": "./dist/mcp-http.js"
   },
@@ -19,7 +19,7 @@
     "tutor:fast": "node dist/cli.js",
     "verify:courses": "tsx scripts/verify-courses.ts",
     "check:entry": "node scripts/check-entry-prompt.mjs",
-    "prepublishOnly": "npm run typecheck && npm test && npm run test:package-artifacts && npm run verify:courses && npm run check:entry && npm run build && npm run check:package",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test -- --maxWorkers=2 && npm run test:package-artifacts && npm run verify:courses && npm run check:entry && npm run check:package",
     "pack:new": "tsx src/knowledge/new-pack.ts",
     "kernel": "tsx src/kernel-cli.ts",
     "kernel:fast": "node dist/kernel-cli.js",
@@ -71,6 +71,8 @@
   },
   "files": [
     "dist",
+    "docs/first-use.md",
+    "docs/operations.md",
     "knowledge/manifest.json",
     "knowledge/backend-systems",
     "knowledge/frontend-revision",

@@ -1,5 +1,7 @@
 # Getting started with Learning OS
 
+Historical checkout guide. Use [First use](first-use.md) for the current installed candidate, external learner stores, and client configuration.
+
 Learning OS is a local-first, agent-native learning product for technical study. The recommended experience is to give a capable AI agent access to this repository/folder and learn through normal conversation while Learning OS owns durable learner state, evidence, sequencing, and review timing.
 
 This guide takes you from a fresh clone to an agent-operated learner profile, a resumable study action, and a safe learner-state checkpoint. The CLI remains available as an offline fallback and administrative surface.

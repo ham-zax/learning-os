@@ -1,5 +1,7 @@
 # Agent & Chat Session Quick Start
 
+Historical client instructions. The current runtime exposes fifteen tools. Use [First use](first-use.md) for current setup and confirmed onboarding.
+
 Connect Learning OS either through the **5-tool MCP server** (`node dist/mcp-server.js`) or by opening a local folder agent directly in `/home/ubuntu/repo/learning-os`.
 
 - **Ordinary question:** ask directly (for example, *"Explain JavaScript closures"*). No profile lookup or saved state is needed.
