@@ -123,13 +123,16 @@ export async function handleJsonRpcMessage(
       return { jsonrpc: "2.0", id, result: {} };
 
     case "tools/list":
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          tools: runtime.getTools(),
-        },
-      };
+      try {
+        return { jsonrpc: "2.0", id, result: { tools: runtime.getTools() } };
+      } catch (error) {
+        const safeError = error instanceof OperationError && error.code === "INVALID_CONFIG"
+          ? error : new OperationError("OPERATION_FAILED", "Tool catalog unavailable.");
+        return {
+          jsonrpc: "2.0", id,
+          error: { code: -32603, message: "Tool catalog unavailable.", data: serializeOperationError(safeError, "mcp:tools/list") },
+        };
+      }
 
     case "tools/call": {
       const toolName = typeof params.name === "string" ? params.name : "";
@@ -219,11 +222,13 @@ export function startStdioServer(options: LearningOsRuntimeOptions = {}): { clos
       if (response !== null) {
         process.stdout.write(`${JSON.stringify(response)}\n`);
       }
+    }).catch(() => {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error." } })}\n`);
     });
   });
 
   rl.once("close", () => {
-    void queue.finally(close);
+    void queue.then(close, close);
   });
   process.once("SIGINT", close);
   process.once("SIGTERM", close);

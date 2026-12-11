@@ -50,7 +50,7 @@ describe("shared runtime configuration", () => {
     expect(resolveRuntimeConfig({ ...opts, dataDir: "explicit-store" })).toMatchObject({ dataDir: explicitDir, dataDirSource: "explicit", knowledgeRoot, knowledgeRootSource: "env" });
     expect(resolveRuntimeDataDir(opts)).toBe(envDir);
     expect(resolveRuntimeDataDir({ ...opts, env: {} })).toBe(join(root, "packaged-data"));
-    expect(resolveRuntimeDataDir({ cwd: root, env: {} })).toBe(join(root, "data"));
+    expect(resolveRuntimeDataDir({ cwd: root, env: { XDG_DATA_HOME: root } })).toBe(join(root, "learning-os"));
     expect(resolveRuntimeDataDir({ ...opts, env: { LEARNING_OS_DATA_DIR: " " } })).toBe(join(root, "packaged-data"));
     expect(resolveRuntimeDataDir({ ...opts, dataDir: " store " })).toBe(join(root, " store "));
     expect(resolveRuntimeKnowledgeRoot({ cwd: root, env, knowledgeRoot: "override" })).toBe(join(root, "override"));
@@ -83,7 +83,8 @@ describe("shared runtime configuration", () => {
     expect(JSON.parse(run(cli, ["--data-dir", explicitDir, "study", "study_status"])).profile).toBe("explicit");
     const noEnv = { ...env };
     delete noEnv.LEARNING_OS_DATA_DIR;
-    expect(JSON.parse(run(cli, ["study", "study_status"], noEnv)).profile).toBe("fallback");
+    noEnv.XDG_DATA_HOME = root;
+    expect(JSON.parse(run(cli, ["store", "info", "--json"], noEnv)).runtime.dataDir).toBe(join(root, "learning-os"));
     const snapshot = join(root, "snapshot");
     const target = join(root, "restored");
     run(cli, ["--data-dir", explicitDir, "store", "backup", snapshot]);
@@ -184,7 +185,8 @@ describe("shared runtime configuration", () => {
     await onboard(["onboard"], envDir, "Env learner");
     const noEnv = { ...env };
     delete noEnv.LEARNING_OS_DATA_DIR;
-    await onboard(["onboard"], join(root, "data"), "Fallback learner", noEnv);
+    noEnv.XDG_DATA_HOME = root;
+    await onboard(["onboard"], join(root, "learning-os"), "Fallback learner", noEnv);
     expect(listProfiles({ dataDir: envDir }).map(p => p.displayName)).not.toContain("Global flag learner");
   }, 45000);
 });

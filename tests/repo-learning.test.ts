@@ -357,13 +357,14 @@ describe("grounded repository capture", () => {
       expect(getGoalObjective(db, goalId, objectiveId)?.preparation_strategy).toBe("learn");
       expect(getConcept(db, captured.conceptId)?.tags).toContain("watched-fix");
       expect(db.prepare("SELECT * FROM evidence_events").all()).toEqual([]);
-      const prompts = ["Find the initial balance returned for a new ledger.", "Find why a ledger ignores its opening deposit.", "Find why two accounts start with the same balance."];
+      const prompts = ["Find the initial balance returned for a new ledger.", "A negative deposit becomes a positive initial balance. Locate the broken data flow.", "A copied account inherits a stale amount from shared state. Identify the wrong owner."];
       vi.useFakeTimers({ toFake: ["Date"] });
       for (const [index, prompt] of prompts.entries()) {
         vi.setSystemTime(new Date(Date.UTC(2026, 11, 12 + index)));
         const id = `ledger-debug-${index}`;
         kernel.registerChallenge({
           id, version: 1, publicPrompt: prompt, taskForm: "debugging", deliveryContext: "practice",
+          taskIdentity: { familyId: ["direct-initialization", "signed-opening", "copied-account-state"][index]! },
           targets: [{ objectiveId, novelty: index === 0 ? "same" : "variant", criterionIds: ["mechanism"] }],
           rubric: { id: `${id}-rubric`, version: 1, criteria: [{ id: "mechanism", objectiveId, required: true, description: "Identifies the constant balance." }] },
           verification: { required: false, basis: "frozen_rubric" },

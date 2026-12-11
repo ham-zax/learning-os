@@ -33,6 +33,7 @@ import {
   advanceObjectiveReviewCard,
   rebuildObjectiveReviewCard,
 } from "../scheduler/index.js";
+import { hasDeclaredTaskIdentity, taskSurface } from "./task-identity.js";
 import { parseRequestInput } from "../errors.js";
 import {
   advanceSessionToFeedback,
@@ -43,7 +44,7 @@ import {
   syncSessionAfterEvidenceChange,
 } from "./foundation.js";
 
-const PROJECTOR_VERSION = "v2";
+export const EVIDENCE_PROJECTOR_VERSION = "v3";
 const WEAKNESS_PROJECTOR_VERSION = "v2";
 const DURABILITY_FLOOR_SECONDS = 7 * 24 * 60 * 60;
 
@@ -1036,20 +1037,26 @@ function maxReadiness(
   return readinessRank(left) >= readinessRank(right) ? left : right;
 }
 
-function computeTransferState(events: EvidenceEvent[]): ObjectiveProjection["transfer_state"] {
-  const qualifying = events.filter(
-    (event) =>
-      event.novelty === "transfer" &&
-      event.hint_level === 0 &&
-      event.retrieval_valid &&
-      event.result !== "ungradable",
-  );
+function computeTransferState(db: Database.Database, events: EvidenceEvent[]): ObjectiveProjection["transfer_state"] {
+  const surfaces = new Set<string>();
+  const families = new Set<string>();
+  const qualifying: EvidenceEvent[] = [];
+  for (const event of events) {
+    const task = getChallenge(db, event.task_id, event.task_version);
+    if (!task) continue;
+    const surface = taskSurface(task.publicPrompt);
+    const identity = task.taskIdentity;
+    if (event.novelty === "transfer" && event.hint_level === 0 && event.retrieval_valid && event.result !== "ungradable" &&
+        hasDeclaredTaskIdentity(identity) && identity.transferBasis && !surfaces.has(surface) && !families.has(identity.familyId)) {
+      qualifying.push(event);
+    }
+    surfaces.add(surface);
+    if (hasDeclaredTaskIdentity(identity)) families.add(identity.familyId);
+  }
   if (qualifying.length === 0) return "untested";
   const latest = qualifying.at(-1)!;
   if (latest.result === "correct") return "demonstrated";
-  return qualifying.slice(0, -1).some((event) => event.result === "correct")
-    ? "contradicted"
-    : "not_demonstrated";
+  return qualifying.slice(0, -1).some(event => event.result === "correct") ? "contradicted" : "not_demonstrated";
 }
 
 function computeDurabilityState(
@@ -1073,6 +1080,7 @@ function computeDurabilityState(
 }
 
 function computeProjection(
+  db: Database.Database,
   objectiveId: string,
   events: EvidenceEvent[],
   observations: EffectiveObservation[],
@@ -1117,8 +1125,12 @@ function computeProjection(
     currentReadiness = !hasGradable ? "unknown" : !hasUsefulSuccess ? "exposed" : "guided";
     if (hasUsefulSuccess && latestUnaided.length === 2 && blockingMisconceptionCount === 0) {
       const [previous, latest] = latestUnaided;
-      if (previous.result === "correct" && latest.result === "correct" &&
-          (previous.task_id !== latest.task_id || previous.task_version !== latest.task_version)) {
+      const previousTask = getChallenge(db, previous.task_id, previous.task_version);
+      const latestTask = getChallenge(db, latest.task_id, latest.task_version);
+      const previousFamily = previousTask?.taskIdentity?.familyId ?? "unproven";
+      const latestFamily = latestTask?.taskIdentity?.familyId ?? "unproven";
+      if (previous.result === "correct" && latest.result === "correct" && previousFamily !== latestFamily &&
+          hasDeclaredTaskIdentity(previousTask?.taskIdentity) && hasDeclaredTaskIdentity(latestTask?.taskIdentity) && previousTask && latestTask && taskSurface(previousTask.publicPrompt) !== taskSurface(latestTask.publicPrompt)) {
         currentReadiness = "independent";
       }
     }
@@ -1133,14 +1145,14 @@ function computeProjection(
     objective_id: objectiveId,
     readiness: currentReadiness,
     historical_highest_readiness: historicalHighest,
-    transfer_state: computeTransferState(events),
+    transfer_state: computeTransferState(db, events),
     durability_state: computeDurabilityState(events),
     blocking_misconception_count: blockingMisconceptionCount,
     recent_failure:
       latestGradable !== undefined && latestGradable.result !== "correct" ? 1 : 0,
     last_qualifying_evidence_at: latestGradable?.performed_at ?? null,
     last_event_seq: events.reduce((max, event) => Math.max(max, event.seq), 0),
-    projector_version: PROJECTOR_VERSION,
+    projector_version: EVIDENCE_PROJECTOR_VERSION,
     rebuilt_at: rebuiltAt,
   });
 }
@@ -1248,13 +1260,29 @@ function rebuildWeaknessesInternal(
   );
 }
 
+/** Recompute a current read view without changing historical evidence or cached rows. */
+export function deriveObjectiveProjection(db: Database.Database, objectiveId: string): ObjectiveProjection {
+  const projection = computeProjection(db, objectiveId, getEffectiveEvidenceEventsByObjective(db, objectiveId), getEffectiveClaimObservations(db, objectiveId));
+  const cached = db.prepare("SELECT rebuilt_at FROM objective_projections WHERE objective_id = ?").get(objectiveId) as { rebuilt_at: string } | undefined;
+  return { ...projection, rebuilt_at: cached?.rebuilt_at ?? projection.rebuilt_at };
+}
+
+/** Refresh derived caches on a managed writable open. Evidence and review events stay intact. */
+export function refreshObjectiveProjections(db: Database.Database): void {
+  db.transaction(() => {
+    const rows = db.prepare("SELECT objective_id FROM objective_projections WHERE projector_version != ?")
+      .all(EVIDENCE_PROJECTOR_VERSION) as Array<{ objective_id: string }>;
+    for (const row of rows) persistProjection(db, deriveObjectiveProjection(db, row.objective_id));
+  })();
+}
+
 function rebuildObjectiveStateInternal(
   db: Database.Database,
   objectiveId: string,
 ): { projection: ObjectiveProjection; weaknesses: WeaknessProjection[] } {
   const events = getEffectiveEvidenceEventsByObjective(db, objectiveId);
   const observations = getEffectiveClaimObservations(db, objectiveId);
-  const projection = computeProjection(objectiveId, events, observations);
+  const projection = computeProjection(db, objectiveId, events, observations);
   persistProjection(db, projection);
   const weaknesses = rebuildWeaknessesInternal(db, objectiveId, observations);
   return { projection, weaknesses };

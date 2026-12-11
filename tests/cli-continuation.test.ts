@@ -46,6 +46,7 @@ describe("continue CLI", () => {
   function runContinue(...args: string[]) {
     return runSync(tsxBin, [cliPath, "continue", GOAL_ID, ...args], {
       cwd: root,
+      env: { ...process.env, LEARNING_OS_DATA_DIR: dataDir },
       encoding: "utf8",
     });
   }

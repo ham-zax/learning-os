@@ -141,6 +141,7 @@ describe("curated scaffold presentation", () => {
 
   it("rejects wrong objectives, inactive targets and invalid reconstruction without partial writes", () => {
     const state = fixture();
+    const artifacts = state.db.prepare("SELECT * FROM teaching_artifacts").all();
     try {
       for (const input of [
         { packId: "retries-idempotency-predict", stage: "completion" as const },
@@ -153,7 +154,7 @@ describe("curated scaffold presentation", () => {
       state.kernel.abandonUnsubmittedSession(state.sessionId);
       expect(() => state.kernel.prepareScaffoldPresentation(state.sessionId, { packId, stage: "completion" })).toThrow();
       expect(state.db.prepare("SELECT * FROM exposure_events").all()).toEqual([]);
-      expect(state.db.prepare("SELECT * FROM teaching_artifacts").all()).toEqual([]);
+      expect(state.db.prepare("SELECT * FROM teaching_artifacts").all()).toEqual(artifacts);
     } finally { state.db.close(); }
   });
 
@@ -360,11 +361,12 @@ describe("curated scaffold presentation", () => {
   it.each(["concept", "capability", "taskForm"] as const)(
     "rejects standalone debug %s mismatch before exposure or artifact storage", (mismatch) => {
       const state = debugFixture({ mismatch });
+      const artifacts = state.db.prepare("SELECT * FROM teaching_artifacts").all();
       try {
         expect(() => state.kernel.prepareScaffoldPresentation(state.sessionId,
           { packId: debugPackId, stage: "completion" })).toThrow(/Scaffold/);
         expect(state.db.prepare("SELECT * FROM exposure_events").all()).toEqual([]);
-        expect(state.db.prepare("SELECT * FROM teaching_artifacts").all()).toEqual([]);
+        expect(state.db.prepare("SELECT * FROM teaching_artifacts").all()).toEqual(artifacts);
       } finally { state.db.close(); }
     });
 

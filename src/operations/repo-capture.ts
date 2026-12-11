@@ -5,9 +5,10 @@ import { z } from "zod";
 import { createConcept, createGoal, createTopic, getConcept, getGoal, getGoalObjective, getTopic, listGoals, setGoalObjective } from "../db/database.js";
 import { OperationError, parseRequestInput } from "../errors.js";
 import { createLearningObjective, getLearningObjective } from "../kernel/foundation.js";
+import { saveRepositoryCaptureContext } from "../kernel/capture-context.js";
 import { isAllowedBlobPath, readPinnedBlobExcerpt } from "../knowledge/source-access.js";
 import { getActiveProfile, listProfiles, openProfileDatabase, resolveProfile } from "../profile/index.js";
-import { resolveRuntimeDataDir, type ReposConfig } from "../runtime-config.js";
+import { DEFAULT_MAX_SOURCE_BYTES, resolveRuntimeDataDir, type ReposConfig } from "../runtime-config.js";
 
 const DEFAULT_TOPIC_NAME = "Repository Captures";
 const DEFAULT_TOPIC_ID = "repo-captures";
@@ -23,8 +24,8 @@ const captureFields = {
   path: text,
   startLine: z.number().int().positive().optional(),
   endLine: z.number().int().positive().optional(),
-  title: text,
-  problem: text,
+  title: text.max(200),
+  problem: text.max(4096),
   capability: z.enum(["explain", "predict", "implement", "debug", "design"]).optional(),
   watchedFix: z.boolean().default(false),
   topicName: text.default(DEFAULT_TOPIC_NAME),
@@ -103,11 +104,12 @@ function captureDetails(input: CaptureInput, source: PinnedSource, profileId: st
   };
 }
 
-export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApply }: {
+export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApply, maxSourceBytes = DEFAULT_MAX_SOURCE_BYTES }: {
   dataDir: string;
   knowledgeRoot: string;
   getReposConfig: () => ReposConfig;
   beforeApply?: () => void;
+  maxSourceBytes?: number;
 }) {
   const profileOptions = { dataDir: resolveRuntimeDataDir({ dataDir }) };
 
@@ -145,7 +147,7 @@ export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApp
     async propose(rawInput: unknown) {
       const input = parseRequestInput(RepoCaptureProposeSchema, rawInput, { label: "repository capture proposal" });
       const config = structuredClone(getReposConfig());
-      const source = await readPinnedBlobExcerpt({ ...input, reposConfig: config });
+      const source = await readPinnedBlobExcerpt({ ...input, reposConfig: config, maxSourceBytes });
       if (source.status === "error") throw new OperationError(source.code, source.reason);
       const profileId = input.profile === undefined ? getActiveProfile(profileOptions)?.id ?? null : explicitProfile(input.profile);
       const goalId = profileId === null ? null : previewGoal(profileId, input.goalId);
@@ -165,7 +167,7 @@ export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApp
       const input = parseRequestInput(RepoCaptureConfirmSchema, rawInput, { label: "repository capture confirmation" });
       // Use fresh snapshot entries so confirmation rechecks Git even for unchanged config.
       const config = structuredClone(getReposConfig());
-      const source = await readPinnedBlobExcerpt({ ...input, reposConfig: config });
+      const source = await readPinnedBlobExcerpt({ ...input, reposConfig: config, maxSourceBytes });
       if (source.status === "error") staleCapture();
       const registration = JSON.stringify(config.repos[source.repo]);
       const live = getReposConfig().repos;
@@ -211,6 +213,7 @@ export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApp
             });
           }
           if (!objective) createLearningObjective(db, { id: objectiveId, conceptId, capabilityId: capability });
+          saveRepositoryCaptureContext(db, { version: 1, objectiveId, problem: input.problem, watchedFix, provenance });
           const link = getGoalObjective(db, goalId, objectiveId);
           const linkMatches = link?.is_active === true && link.importance === "core" && link.target_readiness === "independent" &&
             link.require_transfer && link.require_durability && link.preparation_strategy === strategy;

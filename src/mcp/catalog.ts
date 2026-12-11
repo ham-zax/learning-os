@@ -14,6 +14,7 @@ import {
   EvidenceRevisionAction,
   ObjectiveAssessmentResultSchema,
   PracticalWorkPreference,
+  TaskIdentitySchema,
 } from "../db/types.js";
 import {
   MissingConceptMaterializationSchema,
@@ -80,6 +81,7 @@ export const StudyOpenSchema = z.object({
   promptText: z.string().min(1).max(2048),
   contextText: z.string().min(1).max(4096).optional(),
   criteria: z.array(CriterionInputSchema).min(1).max(5),
+  taskIdentity: TaskIdentitySchema.optional(),
   minutes: positiveInt.optional(),
 }).strict();
 
@@ -229,7 +231,7 @@ export const StudyCaptureSchema = z.object({
   startLine: positiveInt.optional(),
   endLine: positiveInt.optional(),
   title: nonBlank.optional(),
-  problem: nonBlank.optional(),
+  problem: nonBlank.max(4096).optional(),
   capability: z.enum(["explain", "predict", "implement", "debug", "design"]).optional(),
   watchedFix: z.boolean().optional(),
   topicName: nonBlank.optional(),

@@ -1,0 +1,31 @@
+# Oracle remediation package
+
+Baseline: Core main b191ad42e5c56fb4c81211cb148ba349d225108f, clean at task start. Lab main 1fae5a6584c44af28dd3079753160e4b063892b0. No deployment, service changes, personal learner data edits, or model evaluation.
+
+## Scope and evidence
+
+Required pre-Layer-6 scope: Oracle F1–F6 plus three additional reproduced defects: malformed repository configuration terminates stdio, onboarding loses prerequisites on concept reuse, and capture ignores the configured byte budget. These are nine required corrections. Already authorized runtime identity and telemetry fixes (F7/F8), plus documentation alignment (F9), remain adjacent completion work. Preserve the intentional compact JSON Schema references and existing Feynman guidance. The independent report and its disposable runtime probes supply baseline counterexamples. Source inspection confirms each owning boundary. This is a set of independent causes, with shared capture/evidence and profile/onboarding seams.
+
+Baseline read-set: runtime-config.ts, runtime.ts, mcp-server.ts, profile/index.ts, onboarding/apply.ts, operations/onboarding.ts, operations/repo-capture.ts, operations/source-routing.ts, operations/tracked-operations.ts, operations/tracked-projection.ts, operations/episode.ts, kernel/foundation.ts, kernel/evidence.ts, db/types.ts, db/schema.ts, teaching contract, operational docs, and their runtime/onboarding/repository/kernel tests.
+
+Decision: code-change. Configuration or teacher instructions cannot enforce evidence, retain discarded targets, or reconcile interrupted publication. Keep the existing owners. No production runtime, generic migration framework, compatibility dispatcher, or alternate scheduler is added. Schema 24 remains unchanged. Immutable teaching artifacts can retain small, typed capture and task-identity records without recording assessment evidence.
+
+TDD route: mode off, decision skipped, diagnostic reproduction plus meaningful regression tests. No automatic strict RED gate. Every changed boundary needs a regression and downstream checks. Tests use disposable stores and synthetic repositories. The full suite runs once after integration, then repeats only for relevant failures or new changes.
+
+## Interfaces and implementation
+
+1. Runtime bootstrap: one external OS/XDG data default, existing explicit/environment precedence. Lazy live repository configuration must fail closed per request and recover after repair. Stdio catches catalog and queue failures. Runtime identity uses explicit option, explicit environment, immutable manifest, then deterministic executable digest. Telemetry rejects safely without blocking durable results. One isolated Claive worker implements this slice under an exact brief. Parent reviews and integrates it.
+2. Capture: a kernel-owned immutable context record links objective, bounded learner problem, exact source provenance, and watched-fix flag. Changed target reuse conflicts explicitly. Recommendation and resumed phases expose the context. Proposal and confirmation both use the resolved source byte budget.
+3. Known exposure: kernel attempt opening atomically applies the captured watched-fix exposure until an exposed assessment commits. Rejection, abandonment and another pending attempt cannot consume the condition. Reuse the exposure append primitive, including original source provenance. The automatic event records an already observed solution, not new coaching. Later unaided attempts remain eligible. Capture itself adds no evidence event or review card.
+4. Task promotion: authored operations accept optional `taskIdentity` with stable `familyId` and optional `transferBasis`. Rewording alone must retain its family. Missing identity remains one unproven family for that objective, rather than a unique operation identity. Freeze identity with the challenge. Independent promotion needs distinct declared families and distinct actual task surfaces. Changed-surface transfer requires explicit basis and rejects exact surface reuse. Preserve ordinary repeated retrieval and review scheduling. Semantic truth of a supplied basis remains a teacher judgment, which tests cannot certify.
+5. Onboarding: profile creation accepts an optional owned initializer and confirmation key. Complete its goal transaction before registry publication. A private provisioning marker permits only the same confirmed operation to resume its own unpublished directory. Never adopt arbitrary unregistered profiles. Compatible completed work replays. Preserve existing profiles and evidence. Move selection after successful goal commit. Reject reused concepts with conflicting prerequisite sets before publishing a new goal.
+6. Source routing: a shared exclusion decision precedes repository cues, handles explicit source refusals and plurals, and remains independent of repository order. No repository-name exceptions.
+7. Documentation: align current runtime, source, journal, default-store, capture, task identity, and deployment instructions. Record remaining hosted-client qualification separately. Do not claim model compliance or human learning gains.
+
+## Verification and delivery
+
+Focused regressions cover omitted assistance across restart/clients, later unaided work, task-family and surface controls, capture context recovery and conflicting reuse, byte limits, prerequisite conflict rollback, child crashes and registry publication failures, configuration corruption/repair, stable external defaults, exact runtime identity, async sinks, and source refusals.
+
+Run typecheck, build, the Core suite with two workers, package-artifact helpers, course verification, entry check and package privacy. Install a real tarball outside the checkout. Exercise installed CLI, stdio and authenticated HTTP. Run Lab deterministic evaluation against a fresh artifact pinned to the final committed Core revision. Do not open sealed holdouts. Node 22 coverage is conditional on availability.
+
+Review every diff against the owner and acceptance behavior. Commit the complete local remediation package after passing checks. Update Lab's Core pin only after final Core identity exists, with deterministic artifact checks. Do not push or deploy. Deliver a closure ledger that distinguishes repaired mechanics, remaining semantic limits, and deployment qualification.

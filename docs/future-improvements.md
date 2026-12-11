@@ -47,8 +47,22 @@ or make Jev a delivery gate. The observed result covers a small development set.
 
 ## Reuse the frozen Lab crash tests for store recovery
 
+The Oracle remediation adds twelve direct and restored crash cases to Core.
+Passing a separate pinned artifact into that check remains a proposal.
+
 The store tests checked journal bytes. The Layer 1 review had to adapt the frozen
 Lab crash tests to check replay after restore. Propose a disposable recovery
 check that reuses those tests with a supplied pinned Core artifact. Use the same
 package fixture for CLI checks so required teaching resources come from the
 package manifest.
+
+## Make compiled-runtime test prerequisites explicit
+
+The Oracle remediation run found that some recovery tests import `dist` while
+other tests import source. A test-only run can therefore check stale compiled
+code. Propose a test prerequisite that checks build freshness before tests that
+spawn the compiled runtime. Preserve the existing package and CI checks.
+
+The same run found test assertions that treated every teaching artifact as an
+exposure artifact. Tests now compare failure-state snapshots or follow exposure
+foreign keys. Future artifact tests must name the relationship they check.

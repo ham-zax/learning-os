@@ -209,6 +209,7 @@ export function buildCalibratedPredictionChallenge(input: BuildCalibratedChallen
     version: input.version ?? 1,
     timeBudgetMinutes: input.timeBudgetMinutes,
     publicPrompt: `${pack.environment}\n\n\`\`\`js\n${code}\n\`\`\`\n\n${item.question}`,
+    taskIdentity: { familyId: `${input.packId}:${item.id}`, ...(item.novelty === "transfer" ? { transferBasis: item.surface } : {}) },
     taskForm: intent.taskForm,
     deliveryContext: intent.deliveryContext,
     targets: [{ objectiveId: intent.objectiveId, novelty: intent.novelty,

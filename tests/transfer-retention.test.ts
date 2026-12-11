@@ -26,6 +26,9 @@ describe("repair followed by selected transfer and scheduled retention", () => {
       }
       function open(intent: ChallengeIntent, id: string, prompt: string) {
         kernel.registerChallenge({ ...template, id, publicPrompt: prompt, taskForm: intent.taskForm,
+          taskIdentity: { familyId: id, ...(intent.novelty === "transfer" ? {
+            transferBasis: "Request completion races replace local synchronous-prefix ordering.",
+          } : {}) },
           deliveryContext: intent.deliveryContext,
           targets: [{ objectiveId: OBJECTIVE_ID, novelty: intent.novelty, criterionIds: ["mechanism"] }],
         }, intent);

@@ -24,9 +24,12 @@ import {
 } from "../onboarding/types.js";
 import {
   deriveProfileId,
+  completeProfileInitialization,
+  hasPendingProfileInitialization,
   getActiveProfile,
   getProfile,
   openProfileDatabase,
+  selectProfile,
 } from "../profile/index.js";
 
 const nonBlank = z.string().trim().min(1);
@@ -340,6 +343,13 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
       try {
         const context = getDurablePreparationContext(db, goalId);
         if (context && matchesPreparation(context, proposal, prepared.normalizedIntake, activation)) {
+          if (hasPendingProfileInitialization(existing, profileStore)) {
+            beforeApply?.();
+            if ((input.selectProfile ?? (getActiveProfile(profileStore) === null)) && getActiveProfile(profileStore)?.id !== profileId) {
+              selectProfile(profileId, profileStore);
+            }
+            completeProfileInitialization(existing, profileStore);
+          }
           return {
             status: "provisioned" as const,
             alreadyApplied: true,

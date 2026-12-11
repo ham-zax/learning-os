@@ -68,7 +68,8 @@ describe("post-submission exposure causality", () => {
       expect(event.retrieval_valid).toBe(true);
       expect(event.delay_seconds).toBe(8 * 86400);
       expect(assessed.projections[0]).toMatchObject({
-        readiness: "independent",
+        // Delayed retrieval of the same surface proves retention, not distinct-task independence.
+        readiness: "guided",
         durability_state: "demonstrated",
       });
       expect(getReviewEventsByObjective(db, OBJECTIVE_ID)).toHaveLength(2);

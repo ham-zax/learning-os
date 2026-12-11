@@ -162,10 +162,10 @@ function resume(scope: Scope = {}, options: Args = {}) {
   });
 }
 
-async function open(scope: Scope, prompt: string) {
+async function open(scope: Scope, prompt: string, taskIdentity?: { familyId: string; transferBasis?: string }) {
   const recommendation = phase(await resume(scope), "recommendation");
   const output = await call("study_open", {
-    ...scope, intentBinding: recommendation.intentBinding, promptText: prompt, criteria: [criterion],
+    ...scope, intentBinding: recommendation.intentBinding, promptText: prompt, criteria: [criterion], taskIdentity,
   });
   const state = phase(output, "awaiting_response");
   expect(state.prompt.question).toBe(prompt);
@@ -588,13 +588,13 @@ describe("Layer 5 product journeys", () => {
     const scope = { profile: learner.profile, goalId };
     vi.useFakeTimers({ toFake: ["Date"] });
     const cases = [
-      { prompt: "What fixes a ledger that starts with the wrong fixed amount?", answer: "Replace the fixed 42 with the supplied opening balance." },
-      { prompt: "Why does the ledger ignore an opening deposit of 17?", answer: "The function returns the literal 42 instead of the deposit argument." },
-      { prompt: "Why do two accounts with different inputs start at the same amount?", answer: "The return statement uses one constant for both accounts." },
+      { familyId: "direct-initialization", prompt: "What fixes a ledger that starts with the wrong fixed amount?", answer: "Replace the fixed 42 with the supplied opening balance." },
+      { familyId: "signed-opening", prompt: "A negative opening deposit produces a positive balance. Locate the broken data flow.", answer: "The return value ignores the signed opening parameter." },
+      { familyId: "copied-account-state", prompt: "Copying an account reuses an older account's opening amount. Identify the owner of the stale state.", answer: "The initializer reuses shared state instead of the new account input." },
     ];
     for (const [index, scenario] of cases.entries()) {
       vi.setSystemTime(new Date(Date.UTC(2026, 11, 12 + index, 9)));
-      const episode = await open(scope, scenario.prompt);
+      const episode = await open(scope, scenario.prompt, { familyId: scenario.familyId });
       expect(episode.objectiveId).toBe(objectiveId);
       if (index === 0) {
         const walkthrough = await assist(episode, scenario.answer, "solution_walkthrough");
@@ -602,7 +602,7 @@ describe("Layer 5 product journeys", () => {
         expect(evidence(learner.profile)).toEqual([]);
         expect(database(learner.profile, db => db.prepare(
           "SELECT exposure_type FROM exposure_events WHERE attempt_id = ?",
-        ).all(episode.attemptId))).toEqual([{ exposure_type: "solution_walkthrough" }]);
+        ).all(episode.attemptId))).toEqual([{ exposure_type: "solution_walkthrough" }, { exposure_type: "solution_walkthrough" }]);
       }
       await finish(episode, scenario.answer);
       expect(database(learner.profile, db => db.prepare(

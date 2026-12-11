@@ -270,6 +270,7 @@ describe("teacher evaluation scenarios", () => {
     const db = createDatabase(path);
     try {
       const kernel = createTeacherKernel(db);
+      const artifactsBefore = db.prepare("SELECT id, content FROM teaching_artifacts ORDER BY id").all();
       expect(() => kernel.recordExposure(prepared.sessionId, {
         attemptId: prepared.attemptId, objectiveIds: [prepared.objectiveId],
         exposureType: "corrective_feedback_shown",
@@ -278,7 +279,7 @@ describe("teacher evaluation scenarios", () => {
         reconstructionQuestion: { contextText: "Context", promptText: " ", questionChunking: "default" },
       })).toThrow("Subquestion prompt must not be empty");
       expect(db.prepare("SELECT COUNT(*) AS n FROM exposure_events").get()).toEqual({ n: 0 });
-      expect(db.prepare("SELECT COUNT(*) AS n FROM teaching_artifacts").get()).toEqual({ n: 0 });
+      expect(db.prepare("SELECT id, content FROM teaching_artifacts ORDER BY id").all()).toEqual(artifactsBefore);
       // The valid question would have been inserted before content validation:
       // failure must still undo the whole outer transaction/savepoint.
       expect(() => kernel.recordExposure(prepared.sessionId, {
@@ -616,7 +617,7 @@ describe("advisory reply heuristics", () => {
     const db = createDatabase(path);
     let body: string;
     try {
-      body = (db.prepare("SELECT content FROM teaching_artifacts").get() as { content: string }).content;
+      body = (db.prepare("SELECT artifact.content FROM exposure_events exposure JOIN teaching_artifacts artifact ON artifact.id = exposure.teaching_artifact_id ORDER BY exposure.seq DESC LIMIT 1").get() as { content: string }).content;
     } finally {
       db.close();
     }

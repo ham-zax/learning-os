@@ -264,54 +264,93 @@ export function getProfile(
   return profile ? toLearnerProfile(profile) : null;
 }
 
+export interface ProfileInitialization {
+  /** Identity of the confirmed operation that owns an unpublished profile. */
+  key: string;
+  initialize: (db: Database.Database, profile: LearnerProfile) => void;
+}
+
 export function createProfile(
   input: CreateProfileInput,
   options: ProfileStoreOptions = {},
+  initialization?: ProfileInitialization,
 ): LearnerProfile {
   const displayName = input.displayName.trim();
-  if (displayName.length === 0) {
-    throw new Error("Profile display name must not be empty.");
-  }
+  if (displayName.length === 0) throw new Error("Profile display name must not be empty.");
   const description = input.description?.trim() || null;
   const id = input.id === undefined ? deriveProfileId(displayName) : assertProfileId(input.id);
+  if (initialization && !/^[a-f0-9]{64}$/u.test(initialization.key)) {
+    throw new Error("Invalid profile initialization identity.");
+  }
   const paths = profilePaths(options);
-
   return withRegistryLock(paths, () => {
     const registry = loadRegistry(paths);
-    if (registry.profiles.some((profile) => profile.id === id)) {
-      throw new Error(`Profile already exists: ${id}`);
-    }
-
+    if (registry.profiles.some(profile => profile.id === id)) throw new Error(`Profile already exists: ${id}`);
     const profileDir = managedProfileDirectory(paths, id);
-    if (existsSync(profileDir)) {
-      throw new Error(
-        `Profile directory already exists without a registry entry; refusing to adopt or overwrite it: ${id}`,
-      );
+    const markerPath = join(profileDir, ".provisioning.json");
+    const createdDirectory = !existsSync(profileDir);
+    let profile: RegistryProfile = { id, displayName, createdAt: new Date().toISOString(), description };
+    if (!createdDirectory) {
+      // A retry can recover only its own private, unpublished allocation.
+      // Ordinary profile creation never adopts existing directories.
+      if (!initialization || !lstatSync(profileDir).isDirectory() || !existsSync(markerPath) ||
+          !lstatSync(markerPath).isFile()) {
+        throw new Error(`Profile directory already exists without a registry entry; refusing to adopt or overwrite it: ${id}`);
+      }
+      const marker = JSON.parse(readFileSync(markerPath, "utf8")) as { version?: unknown; key?: unknown; profile?: unknown };
+      const saved = parseRegistryProfile(marker.profile);
+      if (marker.version !== 1 || marker.key !== initialization.key || saved.id !== id ||
+          saved.displayName !== displayName || saved.description !== description) {
+        throw new Error(`Unpublished profile belongs to a different provisioning operation: ${id}`);
+      }
+      profile = saved;
+      const databasePath = managedDatabasePath(paths, id);
+      if (existsSync(databasePath) && !lstatSync(databasePath).isFile()) throw new Error("Unsafe provisioning database path.");
+    } else {
+      mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     }
-
-    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     try {
+      if (initialization && createdDirectory) {
+        writeFileSync(markerPath, JSON.stringify({ version: 1, key: initialization.key, profile }), { mode: 0o600, flag: "wx" });
+        syncFile(markerPath);
+        syncFile(profileDir);
+      }
       const db = createDatabase(managedDatabasePath(paths, id));
-      db.close();
-
-      const profile: RegistryProfile = {
-        id,
-        displayName,
-        createdAt: new Date().toISOString(),
-        description,
-      };
+      try { initialization?.initialize(db, toLearnerProfile(profile)); } finally { db.close(); }
       registry.profiles.push(profile);
       registry.profiles.sort((left, right) => left.id.localeCompare(right.id));
       saveRegistry(paths, registry);
       return toLearnerProfile(profile);
     } catch (error) {
-      // A directory fsync can fail after the registry rename has published it.
-      // Preserve a registered database rather than leave a dangling registry entry.
-      if (!loadRegistry(paths).profiles.some((profile) => profile.id === id)) {
+      // Publication may succeed before directory sync reports an error.
+      // Never remove published state or a recovered allocation on failure.
+      if (createdDirectory && !loadRegistry(paths).profiles.some(candidate => candidate.id === id)) {
         rmSync(profileDir, { recursive: true, force: true });
       }
       throw error;
     }
+  });
+}
+
+export function hasPendingProfileInitialization(profile: LearnerProfile, options: ProfileStoreOptions = {}): boolean {
+  const markerPath = join(managedProfileDirectory(profilePaths(options), profile.id), ".provisioning.json");
+  if (!existsSync(markerPath)) return false;
+  if (!lstatSync(markerPath).isFile()) throw new Error("Unsafe profile initialization marker.");
+  const marker = JSON.parse(readFileSync(markerPath, "utf8")) as { version?: unknown; profile?: unknown };
+  const saved = parseRegistryProfile(marker.profile);
+  if (marker.version !== 1 || saved.id !== profile.id || saved.createdAt !== profile.createdAt) {
+    throw new Error("Profile initialization identity mismatch.");
+  }
+  return true;
+}
+
+export function completeProfileInitialization(profile: LearnerProfile, options: ProfileStoreOptions = {}): void {
+  const paths = profilePaths(options);
+  withRegistryLock(paths, () => {
+    if (!hasPendingProfileInitialization(profile, options)) return;
+    const directory = managedProfileDirectory(paths, profile.id);
+    rmSync(join(directory, ".provisioning.json"));
+    syncFile(directory);
   });
 }
 
@@ -765,6 +804,9 @@ export async function backupLearnerStore(snapshotDir: string, options: ProfileSt
     // commits to an earlier profile while a later one is being backed up.
     for (const profile of registry.profiles) {
       requireDirectory(managedProfileDirectory(paths, profile.id));
+      if (existsSync(join(managedProfileDirectory(paths, profile.id), ".provisioning.json"))) {
+        throw new Error("Profile provisioning is incomplete; retry its confirmed onboarding before backup.");
+      }
       const path = managedDatabasePath(paths, profile.id);
       requireRegularFile(path);
       for (const suffix of ["-wal", "-shm", "-journal"]) {

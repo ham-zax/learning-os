@@ -23,6 +23,7 @@ import {
 } from "./db/database.js";
 import type { Concept } from "./db/types.js";
 import { getDueObjectives } from "./scheduler/index.js";
+import { getObjectiveProjection } from "./kernel/foundation.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -82,26 +83,11 @@ export function getTopicSummary(
   }
 
   const totalConcepts = getConceptsByTopic(db, topicId).length;
-  const readinessRows = db
-    .prepare(
-      `SELECT projection.readiness, COUNT(*) AS count
-       FROM objective_projections projection
-       JOIN learning_objectives objective ON objective.id = projection.objective_id
-       JOIN concepts concept ON concept.id = objective.concept_id
-       WHERE concept.topic_id = ?
-       GROUP BY projection.readiness`,
-    )
-    .all(topicId) as Array<{
-    readiness: "unknown" | "exposed" | "guided" | "independent";
-    count: number;
-  }>;
-  const readiness = {
-    unknown: 0,
-    exposed: 0,
-    guided: 0,
-    independent: 0,
-  };
-  for (const row of readinessRows) readiness[row.readiness] = row.count;
+  const objectiveIds = db.prepare(`SELECT objective.id FROM learning_objectives objective
+    JOIN concepts concept ON concept.id = objective.concept_id WHERE concept.topic_id = ?`)
+    .all(topicId) as Array<{ id: string }>;
+  const readiness = { unknown: 0, exposed: 0, guided: 0, independent: 0 };
+  for (const row of objectiveIds) readiness[getObjectiveProjection(db, row.id)?.readiness ?? "unknown"]++;
   const totalObjectives = Object.values(readiness).reduce((sum, count) => sum + count, 0);
 
   const now = new Date().toISOString();
@@ -140,25 +126,10 @@ export function getGoalSummary(
     )
     .get(goalId) as { total: number; active: number };
 
-  const readinessRows = db
-    .prepare(
-      `SELECT projection.readiness, COUNT(*) AS count
-       FROM objective_projections projection
-       JOIN goal_objectives membership ON membership.objective_id = projection.objective_id
-       WHERE membership.goal_id = ? AND membership.is_active = 1
-       GROUP BY projection.readiness`,
-    )
-    .all(goalId) as Array<{
-    readiness: "unknown" | "exposed" | "guided" | "independent";
-    count: number;
-  }>;
-  const readiness = {
-    unknown: 0,
-    exposed: 0,
-    guided: 0,
-    independent: 0,
-  };
-  for (const row of readinessRows) readiness[row.readiness] = row.count;
+  const objectiveIds = db.prepare(`SELECT objective_id AS id FROM goal_objectives
+    WHERE goal_id = ? AND is_active = 1`).all(goalId) as Array<{ id: string }>;
+  const readiness = { unknown: 0, exposed: 0, guided: 0, independent: 0 };
+  for (const row of objectiveIds) readiness[getObjectiveProjection(db, row.id)?.readiness ?? "unknown"]++;
 
   const now = new Date().toISOString();
   const dueRows = db

@@ -1,6 +1,6 @@
 # Local operation and recovery
 
-Learning OS is a trusted, single-host, agent-operated SQLite kernel. Anyone who can invoke its CLI, import its modules, or access the repository can read or change learner state. Profile selection is routing, not authentication or an authorization boundary. Keep the checkout private and control OS/repository access. Deploying these commands behind an untrusted network API requires a separate authenticated, authorized service boundary; this repository does not supply one.
+Learning OS is a trusted, single-host, agent-operated SQLite kernel. Anyone who can invoke its CLI, import its modules, or access the repository can read or change learner state. Profile selection is routing, not authentication or an authorization boundary. Keep the checkout private and control OS/repository access. Core supplies stdio and authenticated HTTP MCP through one canonical runtime. Hosted HTTP requires a strong bearer token or secret path and checks Origin. That credential grants access to the trusted operator realm. Profiles are not separate authorization realms.
 
 ## Verify and package
 
@@ -16,11 +16,29 @@ All runtime entry points (`tutor` CLI, `kernel-cli`, stdio MCP, Streamable HTTP 
 
 1. Explicit flag or programmatic option (`--data-dir <path>` / `{ dataDir }`)
 2. Environment variable `LEARNING_OS_DATA_DIR` (and `LEARNING_OS_KNOWLEDGE_ROOT` for curriculum packs)
-3. Local fallback (`./data` for CLI/workspace; package-relative `data/` for `kernel-cli` and MCP tools)
+3. The same external OS user-data directory for every entry point (`$XDG_DATA_HOME/learning-os` or `~/.local/share/learning-os` on Linux)
 
-Relative paths resolve from the caller's working directory. Blank environment values use the fallback. Blank explicit options fail. CLI curriculum reads can use the installed packs if local `./knowledge` is absent. Manual ingestion defaults to a local `./knowledge` output directory.
+Explicit relative paths resolve from the caller's working directory. Changing the working directory does not change the default learner store. Blank environment values use the external default. Blank explicit options fail. CLI curriculum reads can use the installed packs if local `./knowledge` is absent. Manual ingestion defaults to a local `./knowledge` output directory.
 
 **Authoritative personal store policy:** Personal learner state belongs in **one** designated external directory outside any Git checkout (for example the XDG default `~/.local/share/learning-os` or an explicit deployment store configured via `LEARNING_OS_DATA_DIR`), never split across a repository checkout and multiple independent deployment stores. Run `tutor store info [--json]` to inspect the active data directory, its resolution source (`explicit | env | fallback`), whether it sits inside a Git checkout, registered profiles, and any operation journal state.
+
+Existing stores do not move automatically. Keep `LEARNING_OS_DATA_DIR` explicit until a backed-up migration finishes. Never remove the old store merely because a different default now resolves.
+
+Runtime identity resolves from an explicit runtime option, `LEARNING_OS_CORE_REVISION`, the artifact's `MANIFEST.json`, or a deterministic digest of executable modules and contract identity. Identical installations share a digest. Changed executable content changes it. Package version alone does not identify a runtime. Reconcile pending intents before changing revision or contract.
+
+A malformed live repository configuration returns a structured error. Source access fails closed until the operator repairs the file. The same stdio process can answer subsequent requests and reload the repaired configuration. Telemetry callbacks are best effort. Throws and rejected promises cannot change the operation outcome.
+
+## Confirmed learning targets and task evidence
+
+A repository capture stores a bounded learner problem, immutable source provenance, and its watched-fix condition. It stores no source-file excerpt and creates no assessment evidence. Reconfirming the same target is safe. A different target under the same title conflicts explicitly. Choose a distinct title rather than silently replacing the target. Both proposal and confirmation enforce the configured source byte budget.
+
+Attempts for a captured watched fix record its known solution exposure atomically until an exposed assessment commits, even when the teacher omits `study_assist`. Rejection, abandonment and pending attempts do not consume the condition. Later unaided attempts remain eligible. The automatic event records prior observation. It does not provide coaching in an interview or mock.
+
+Authored task identity is separate from operation identity. Supply `taskIdentity.familyId` as a stable substantive family. Rewordings and repeated tasks retain their family. Missing identity remains unproven for distinct-task promotion while normal retrieval still updates scheduling. Transfer also requires `taskIdentity.transferBasis`, a teacher judgment about changed conditions. Exact surface reuse cannot qualify as changed-surface evidence. Text comparison does not establish semantic novelty. New independent successes require distinct declared families and distinct surfaces.
+
+Schema 24 remains unchanged. Immutable teaching artifacts retain capture and task metadata. Current projection reads reconstruct older cached projections with the current evidence rules without rewriting historical events. Corrections and invalidations continue through the existing evidence revision operation.
+
+New profile onboarding initializes its complete goal before registry publication. A private `.provisioning.json` marker permits the same confirmed operation to resume its own unpublished directory after interruption. It never authorizes adopting an unrelated profile. Retry the original confirmation to finish provisioning. Whole-store backup refuses an unfinished published initialization. Completed confirmation replay does not repeat profile-selection changes.
 
 ## Health, coordinated store backups, and non-destructive migration
 
@@ -46,7 +64,7 @@ Restore rejects checksum, integrity, foreign-key, and current-schema mismatches.
 
 ### Coordinated store snapshots (registry + SQLite + operation journal)
 
-When backing up or migrating an entire deployment store (including Lab's `intent-bindings.json` operation journal), use coordinated store snapshots rather than copying individual files:
+When backing up or migrating an entire deployment store (including Core's `intent-bindings.json` operation journal), use coordinated store snapshots rather than copying individual files:
 
 ```bash
 npm run tutor -- --data-dir /path/to/store store info
@@ -54,11 +72,11 @@ npm run tutor -- --data-dir /path/to/store store backup /private/backups/store-2
 npm run tutor -- store restore /private/backups/store-2026-12-11 /home/user/.local/share/learning-os
 ```
 
-**Before a whole-store backup, stop all writers to that store.** Stop its backend and any CLI or other process that can change learner data. The registry lock covers registry changes. SQLite writers and the Lab journal have separate coordination. Backup refuses a present journal lock. Resolve stale ownership offline and preserve live locks.
+**Before a whole-store backup, stop all writers to that store.** Stop its backend and any CLI or other process that can change learner data. The registry lock covers registry changes. SQLite writers and the Core journal have separate coordination. Backup refuses a present journal lock. Resolve stale ownership offline and preserve live locks.
 
-Backup captures `profiles/registry.json`, each registered database through SQLite's backup API, and the optional version 2 Lab journal at `intent-bindings.json`. SQLite backup includes committed WAL state. Backup rejects missing databases and unregistered profile directories. It checks the current schema, integrity, foreign keys, and journal references needed for replay. It also checks registry and journal bytes and SQLite data versions for changes during capture. These checks depend on operator-enforced writer quiescence.
+Backup captures `profiles/registry.json`, each registered database through SQLite's backup API, and the optional version 2 Core journal at `intent-bindings.json`. SQLite backup includes committed WAL state. Backup rejects missing databases and unregistered profile directories. It checks the current schema, integrity, foreign keys, and journal references needed for replay. It also checks registry and journal bytes and SQLite data versions for changes during capture. These checks depend on operator-enforced writer quiescence.
 
-Restore checks the manifest, file checksums and managed state before publishing to a fresh or empty target. Keep the target quiescent until restoration completes. The matching Lab backend and pinned Core reconcile pending operations against the restored databases. Check reconciliation before serving clients. Snapshots cover the managed store layout. Preserve any extra files or custom journal paths separately.
+Restore checks the manifest, file checksums and managed state before publishing to a fresh or empty target. Keep the target quiescent until restoration completes. The matching pinned Core runtime reconciles pending operations against the restored databases. Check reconciliation before serving clients. Snapshots cover the managed store layout. Preserve any extra files or custom journal paths separately.
 
 Migration remains operator-gated. Snapshot the checkout `./data` store after the operator authorizes downtime. Restore it to a new external directory. Check each profile with `profile doctor` and keep the original store for rollback. Change the deployment's `LEARNING_OS_DATA_DIR` only after the cutover gates pass. Untracking `data/profiles/*` requires a separate authorized change.
 

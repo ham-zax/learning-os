@@ -343,6 +343,12 @@ export const VerificationSpecSchema = z.object({
 }).strict();
 export type VerificationSpec = z.infer<typeof VerificationSpecSchema>;
 
+export const TaskIdentitySchema = z.object({
+  familyId: z.string().trim().min(1).max(128),
+  transferBasis: z.string().trim().min(1).max(1024).optional(),
+}).strict();
+export type TaskIdentity = z.infer<typeof TaskIdentitySchema>;
+
 export const ChallengeSpecSchema = z.object({
   id: z.string().min(1),
   version: z.number().int().positive(),
@@ -357,6 +363,7 @@ export const ChallengeSpecSchema = z.object({
   verification: VerificationSpecSchema,
   gradingBasis: VerificationBasis.optional(),
   privateSolutionRef: z.string().min(1).nullable().optional(),
+  taskIdentity: TaskIdentitySchema.optional(),
 }).strict();
 export type ChallengeSpec = z.infer<typeof ChallengeSpecSchema>;
 export type ChallengeSpecInput = z.input<typeof ChallengeSpecSchema>;

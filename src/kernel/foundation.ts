@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { getRepositoryCaptureContext, repositoryCaptureRef } from "./capture-context.js";
+import { hasDeclaredTaskIdentity, readTaskIdentity, saveTaskIdentity, taskSurface } from "./task-identity.js";
+import { deriveObjectiveProjection, EVIDENCE_PROJECTOR_VERSION } from "./evidence.js";
 import type Database from "better-sqlite3";
 import { answerAttemptSubquestion, getAttemptSubquestions, getIncompleteSplitCriterionIds, openAttemptSubquestion } from "./questions.js";
 import type { OpenAttemptSubquestionInput } from "./questions.js";
@@ -42,6 +45,7 @@ import type {
 } from "../db/types.js";
 import {
   clearGoalParkedSession,
+  getConcept,
   getActiveGoalStudyFocusEpisode,
   getGoalObjective,
   getGoalObjectives,
@@ -286,6 +290,18 @@ function validateChallengeAgainstAuthoringContract(
       `Challenge novelty does not match authoring contract: ${spec.targets[0].novelty}/${contract.novelty}`,
     );
   }
+  if (contract.novelty === "transfer" && (!hasDeclaredTaskIdentity(spec.taskIdentity) || !spec.taskIdentity.transferBasis)) {
+    throw new OperationError("TRANSFER_BASIS_REQUIRED", "Describe the changed conditions and retain a stable task family before opening transfer work.");
+  }
+  if (contract.requiresChangedSurface) {
+    for (const previous of contract.avoidRecentChallenges) {
+      const earlier = getChallenge(db, previous.challengeId, previous.version);
+      if (earlier && (taskSurface(earlier.publicPrompt) === taskSurface(spec.publicPrompt) ||
+          (contract.novelty === "transfer" && spec.taskIdentity !== undefined && earlier.taskIdentity?.familyId === spec.taskIdentity.familyId))) {
+        throw new OperationError("TASK_SURFACE_REUSED", "Transfer work must change the task surface and task family.");
+      }
+    }
+  }
   const objective = LearningObjectiveSchema.parse(
     db.prepare(`SELECT * FROM learning_objectives WHERE id = ?`).get(contract.objectiveId),
   );
@@ -379,9 +395,9 @@ export function createLearningObjective(
     ).run(id, conceptId, capabilityId, now, now);
 
     db.prepare(
-      `INSERT INTO objective_projections (objective_id, rebuilt_at)
-       VALUES (?, ?)`,
-    ).run(id, now);
+      `INSERT INTO objective_projections (objective_id, rebuilt_at, projector_version)
+       VALUES (?, ?, ?)`,
+    ).run(id, now, EVIDENCE_PROJECTOR_VERSION);
   })();
 
   return getLearningObjective(db, id)!;
@@ -404,7 +420,9 @@ export function getObjectiveProjection(
   const row = db
     .prepare(`SELECT * FROM objective_projections WHERE objective_id = ?`)
     .get(objectiveId);
-  return row === undefined ? undefined : ObjectiveProjectionSchema.parse(row);
+  if (row === undefined) return undefined;
+  const projection = ObjectiveProjectionSchema.parse(row);
+  return projection.projector_version === EVIDENCE_PROJECTOR_VERSION ? projection : deriveObjectiveProjection(db, objectiveId);
 }
 
 export interface RecordTeachingRequestInput {
@@ -434,7 +452,8 @@ export function registerChallenge(
   input: ChallengeSpecInput,
   intent?: ChallengeIntent,
 ): ChallengeSpec {
-  const spec = parseRequestInput(ChallengeSpecSchema, input, { label: "challenge" });
+  const parsed = parseRequestInput(ChallengeSpecSchema, input, { label: "challenge" });
+  const spec = { ...parsed, taskIdentity: parsed.taskIdentity ?? { familyId: "unproven" } };
   const authoringContract = intent === undefined
     ? null
     : challengeAuthoringContract(
@@ -490,6 +509,7 @@ export function registerChallenge(
       validateChallengeAgainstAuthoringContract(db, spec, authoringContract);
     }
 
+    if (spec.taskIdentity) saveTaskIdentity(db, spec.id, spec.version, spec.taskIdentity);
     const now = new Date().toISOString();
     db.prepare(
       `INSERT INTO challenge_versions (
@@ -658,6 +678,7 @@ export function getChallenge(
     },
     gradingBasis: parent.grading_basis,
     privateSolutionRef: parent.private_solution_ref,
+    taskIdentity: readTaskIdentity(db, challengeId, version),
   });
 }
 
@@ -771,6 +792,28 @@ export function openAttempt(
        WHERE id = ?`,
     ).run(challenge.id, challenge.version, attempt.id, sessionId);
 
+    for (const target of challenge.targets) {
+      const capture = getRepositoryCaptureContext(db, target.objectiveId);
+      const objective = getLearningObjective(db, target.objectiveId)!;
+      const concept = getConcept(db, objective.concept_id)!;
+      if (!capture?.watchedFix && !concept.tags.includes("watched-fix")) continue;
+      const sourceRef = repositoryCaptureRef(target.objectiveId);
+      if (db.prepare(`SELECT 1 FROM exposure_events exposure
+        JOIN evidence_events evidence ON evidence.attempt_id = exposure.attempt_id
+          AND evidence.objective_id = exposure.objective_id
+        WHERE exposure.objective_id = ? AND exposure.source_ref = ? LIMIT 1`)
+        .get(target.objectiveId, sourceRef)) continue;
+      // This records a previously observed solution. It provides no new coaching,
+      // including when the first subsequent attempt uses interview or mock mode.
+      // Rejection, abandonment and another pending attempt cannot consume it.
+      appendExposureEvents(db, {
+        objectiveIds: [target.objectiveId], sessionId, challengeId: challenge.id,
+        challengeVersion: challenge.version, attemptId: attempt.id,
+        exposureType: "solution_walkthrough", sourceRef,
+        content: capture?.problem ?? `Previously watched solution for ${concept.title}.`,
+        format: "text", occurredAt: attempt.started_at,
+      });
+    }
     return {
       attempt,
       challenge: learnerVisibleChallenge(challenge),
@@ -1037,6 +1080,60 @@ export function getHintObservationsForAttempt(
   return HintObservationSchema.array().parse(rows);
 }
 
+function appendExposureEvents(db: Database.Database, input: {
+  objectiveIds: readonly string[];
+  sessionId: number | null;
+  challengeId: string | null;
+  challengeVersion: number | null;
+  attemptId?: number;
+  exposureType: ExposureEvent["exposure_type"];
+  sourceRef?: string;
+  content: string;
+  format: "text" | "markdown";
+  occurredAt: string;
+}): ExposureEvent[] {
+  const { sessionId, challengeId, challengeVersion, exposureType, content, format, occurredAt } = input;
+  const teachingArtifactId = randomUUID();
+  db.prepare(
+    `INSERT INTO teaching_artifacts (id, content, content_format, created_at)
+     VALUES (?, ?, ?, ?)`,
+  ).run(teachingArtifactId, content, format, occurredAt);
+
+  const insert = db.prepare(
+    `INSERT INTO exposure_events (
+       objective_id,
+       session_id,
+       challenge_id,
+       challenge_version,
+       attempt_id,
+       exposure_type,
+       source_ref,
+       teaching_artifact_id,
+       occurred_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+
+  const events: ExposureEvent[] = [];
+  for (const objectiveId of input.objectiveIds) {
+    const info = insert.run(
+      objectiveId,
+      sessionId,
+      challengeId,
+      challengeVersion,
+      input.attemptId ?? null,
+      exposureType,
+      input.sourceRef ?? null,
+      teachingArtifactId,
+      occurredAt,
+    );
+    const row = db
+      .prepare(`SELECT * FROM exposure_events WHERE seq = ?`)
+      .get(Number(info.lastInsertRowid));
+    events.push(ExposureEventSchema.parse(row));
+  }
+  return events;
+}
+
 export function recordExposure(
   db: Database.Database,
   sessionId: number | null,
@@ -1176,45 +1273,11 @@ export function recordExposure(
     const occurredAt = new Date(occurredAtMs).toISOString();
     const content = requireNonEmpty(input.teachingMaterial.content, "Teaching artifact content");
     const format = TeachingArtifactFormat.parse(input.teachingMaterial.format ?? "markdown");
-    const teachingArtifactId = randomUUID();
-    db.prepare(
-      `INSERT INTO teaching_artifacts (id, content, content_format, created_at)
-       VALUES (?, ?, ?, ?)`,
-    ).run(teachingArtifactId, content, format, occurredAt);
-
-    const insert = db.prepare(
-      `INSERT INTO exposure_events (
-         objective_id,
-         session_id,
-         challenge_id,
-         challenge_version,
-         attempt_id,
-         exposure_type,
-         source_ref,
-         teaching_artifact_id,
-         occurred_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-
-    const events: ExposureEvent[] = [];
-    for (const objectiveId of input.objectiveIds) {
-      const info = insert.run(
-        objectiveId,
-        sessionId,
-        challengeId,
-        challengeVersion,
-        input.attemptId ?? null,
-        exposureType,
-        input.sourceRef ?? null,
-        teachingArtifactId,
-        occurredAt,
-      );
-      const row = db
-        .prepare(`SELECT * FROM exposure_events WHERE seq = ?`)
-        .get(Number(info.lastInsertRowid));
-      events.push(ExposureEventSchema.parse(row));
-    }
-    return events;
+    return appendExposureEvents(db, {
+      objectiveIds: input.objectiveIds, sessionId, challengeId, challengeVersion,
+      attemptId: input.attemptId, exposureType, sourceRef: input.sourceRef,
+      content, format, occurredAt,
+    });
   })();
 }
 

@@ -31,6 +31,7 @@ import {
   EvidenceRevisionAction,
   ObjectiveAssessmentResultSchema,
   PracticalWorkPreference,
+  TaskIdentitySchema,
   type Attempt,
   type ChallengeSpec,
   type ChallengeSpecInput,
@@ -87,6 +88,7 @@ import {
   computeRelianceSummary,
   projectAttemptState,
   projectSessionState,
+  withRepositoryCaptureContext,
   resolveVerificationOutput,
   type TrackedSessionState,
 } from "./tracked-projection.js";
@@ -121,6 +123,7 @@ const openSchema = z.object({
   intentBinding: text.transform(value => value.trim()),
   promptText: text.transform(value => value.trim()),
   contextText: text.transform(value => value.trim()).optional(),
+  taskIdentity: TaskIdentitySchema.optional(),
   criteria: z.array(criterionSchema).min(1).max(5).refine(items => new Set(items.map(item => item.id)).size === items.length),
   minutes: positive.optional(),
 }).strict();
@@ -686,7 +689,7 @@ export function createTrackedOperations({
     if (!contractMatches(binding)) fail("STALE_INTENT");
     const { intent, effective, anchor } = bindingState(binding);
     const criteria = input.criteria.map(({ id, description, claimIds }) => ({ id, description, ...(claimIds?.length ? { claimIds } : {}) }));
-    const payloadHash = hashPayload({ promptText: input.promptText, contextText: input.contextText ?? null, criteria, minutes: input.minutes ?? null });
+    const payloadHash = hashPayload({ promptText: input.promptText, contextText: input.contextText ?? null, criteria, taskIdentity: input.taskIdentity ?? null, minutes: input.minutes ?? null });
     const { operationId, existing, blocked } = store.openOperationFor(binding);
     if (blocked) fail("BINDING_CONFLICT");
     const previous = reconcile(existing);
@@ -702,6 +705,7 @@ export function createTrackedOperations({
       ? `${input.contextText}\n\n${input.promptText}` : input.promptText;
     const challengeSpec: ChallengeSpecInput = {
       id: challengeId, version: 1, publicPrompt, taskForm: intent.taskForm, deliveryContext: intent.deliveryContext,
+      taskIdentity: input.taskIdentity ?? { familyId: `unproven:${hashPayload(intent.objectiveId)}` },
       timeBudgetMinutes: input.minutes ?? effective.minutes,
       targets: [{ objectiveId: intent.objectiveId, novelty: intent.novelty, criterionIds: criteria.map(item => item.id) }],
       rubric: { id: `${challengeId}-rubric`, version: 1, criteria: criteria.map(item => ({
@@ -840,7 +844,7 @@ export function createTrackedOperations({
           knowledgeRoot,
           autoCloseCompleteFeedback: true,
         });
-        return { profile, state };
+        return { profile, state: withRepositoryCaptureContext(db, state) };
       }
       const replacement = journal().pendingReplacement(profile, goalId, binding => replacementVerdict(db, kernel, binding, goalId, input.practicalWork));
       if (replacement?.binding) {
@@ -860,7 +864,7 @@ export function createTrackedOperations({
           pedagogy: kernel.getPedagogyRecommendation(intent),
           bookmark: continuation.bookmark ?? null,
         };
-        return { profile, state };
+        return { profile, state: withRepositoryCaptureContext(db, state) };
       }
       const staleReplacementCleared = replacement?.status === "stale" ? true : undefined;
       if (resumeParked === undefined && continuation.kind !== "needs_budget") {
@@ -872,7 +876,7 @@ export function createTrackedOperations({
             knowledgeRoot,
             autoCloseCompleteFeedback: true,
           });
-          return { profile, state };
+          return { profile, state: withRepositoryCaptureContext(db, state) };
         }
       }
       if (continuation.kind === "needs_budget") {
@@ -929,7 +933,7 @@ export function createTrackedOperations({
           knowledgeRoot,
           expectedAttemptId: opened.attempt.id,
         });
-        return { profile, state };
+        return { profile, state: withRepositoryCaptureContext(db, state) };
       }
       const binding = journal().issue({
         source: "recommendation",
@@ -964,7 +968,7 @@ export function createTrackedOperations({
         calibratedMatch: calibratedMatch ?? null,
         ...(staleReplacementCleared ? { staleReplacementCleared } : {}),
       };
-      return { profile, state };
+      return { profile, state: withRepositoryCaptureContext(db, state) };
     });
   }
 

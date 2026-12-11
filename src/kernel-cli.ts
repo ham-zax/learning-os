@@ -22,7 +22,6 @@ import { openProfileDatabase } from "./profile/index.js";
 import { createTeacherKernel } from "./teacher.js";
 import { OperationError, serializeOperationError } from "./errors.js";
 import {
-  PACKAGED_DATA_DIR,
   PACKAGED_KNOWLEDGE_DIR,
   resolveRuntimeDataDir,
   resolveRuntimeKnowledgeRoot,
@@ -68,7 +67,6 @@ function main(): void {
 
   const dataDir = resolveRuntimeDataDir({
     dataDir: explicitDataDir,
-    fallbackDataDir: PACKAGED_DATA_DIR,
   });
   const knowledgeRoot = resolveRuntimeKnowledgeRoot({
     fallbackKnowledgeRoot: PACKAGED_KNOWLEDGE_DIR,

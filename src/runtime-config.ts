@@ -1,7 +1,6 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { OperationError } from "./errors.js";
 import { PACKAGED_KNOWLEDGE_DIR } from "./knowledge/resolve-concept-file.js";
@@ -13,7 +12,6 @@ export const LEARNING_OS_MAX_EXCERPTS_ENV = "LEARNING_OS_MAX_EXCERPTS";
 export const LEARNING_OS_MAX_SOURCE_BYTES_ENV = "LEARNING_OS_MAX_SOURCE_BYTES";
 export const DEFAULT_MAX_EXCERPTS = 3;
 export const DEFAULT_MAX_SOURCE_BYTES = 12 * 1024;
-export const PACKAGED_DATA_DIR = fileURLToPath(new URL("../data", import.meta.url));
 export { PACKAGED_KNOWLEDGE_DIR } from "./knowledge/resolve-concept-file.js";
 
 export const COMMIT_ID_RE = /^[a-f0-9]{40}$/u;
@@ -118,7 +116,7 @@ export function resolveRuntimeDataDirWithSource(
   if (fromEnv?.trim()) {
     return { path: resolve(base, fromEnv), source: "env" };
   }
-  const fallback = options.fallbackDataDir || "data";
+  const fallback = options.fallbackDataDir || defaultUserDataDir(env);
   return { path: resolve(base, fallback), source: "fallback" };
 }
 
@@ -172,12 +170,13 @@ export function resolveMcpRuntimeContextFromEnv(
 ) {
   return {
     ...(overrides.allowDbPath === undefined ? {} : { allowDbPath: overrides.allowDbPath }),
-    dataDir: resolveRuntimeDataDir({ ...overrides, env, fallbackDataDir: PACKAGED_DATA_DIR }),
+    dataDir: resolveRuntimeDataDir({ ...overrides, env }),
     knowledgeRoot: resolveRuntimeKnowledgeRoot({ ...overrides, env, fallbackKnowledgeRoot: PACKAGED_KNOWLEDGE_DIR }),
   };
 }
 
 export interface ResolveUniversalTeachingConfigOptions {
+  getReposConfig?: () => ReposConfig;
   knowledgeRoot?: string;
   reposConfig?: ReposConfig;
   reposConfigPath?: string;
@@ -272,17 +271,14 @@ export function createReposConfigReader(options: ReposConfigPathOptions & { repo
     return { configPath, isLive: false, getReposConfig: () => config };
   }
 
-  let cached: { version: string | null; config: ReposConfig } | undefined;
   return {
     configPath,
     isLive: true,
     getReposConfig() {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const version = reposConfigFileVersion(configPath);
-        if (cached?.version === version) return cached.config;
         const config = version === null ? { repos: {} } : loadReposConfig(configPath);
         if (reposConfigFileVersion(configPath) !== version) continue;
-        cached = { version, config };
         return config;
       }
       throw new OperationError("INVALID_CONFIG", "The repos config changed while reading it. Try again.", true);
@@ -290,9 +286,9 @@ export function createReposConfigReader(options: ReposConfigPathOptions & { repo
   };
 }
 
-export function resolveUniversalTeachingConfig(
+export function resolveUniversalTeachingPathsAndLimits(
   options: ResolveUniversalTeachingConfigOptions = {},
-): UniversalTeachingConfig {
+): Omit<UniversalTeachingConfig, "reposConfig"> {
   const env = options.env ?? process.env;
   const knowledge = resolveRuntimeKnowledgeRootWithSource({
     knowledgeRoot: options.knowledgeRoot,
@@ -300,10 +296,6 @@ export function resolveUniversalTeachingConfig(
     cwd: options.cwd,
     fallbackKnowledgeRoot: options.fallbackKnowledgeRoot ?? PACKAGED_KNOWLEDGE_DIR,
   });
-
-  const reposConfig = options.reposConfig === undefined
-    ? loadReposConfig(resolveReposConfigPath(options).path ?? undefined)
-    : parseReposConfig(options.reposConfig);
 
   const maxExcerpts = parseBoundedPositiveLimit(
     options.maxExcerpts ?? env[LEARNING_OS_MAX_EXCERPTS_ENV],
@@ -317,9 +309,21 @@ export function resolveUniversalTeachingConfig(
   return {
     knowledgeRoot: knowledge.path,
     knowledgeRootSource: knowledge.source,
-    reposConfig,
     maxExcerpts,
     maxSourceBytes,
+  };
+}
+
+export function resolveUniversalTeachingConfig(options: ResolveUniversalTeachingConfigOptions = {}): UniversalTeachingConfig {
+  if (options.getReposConfig) {
+    const getReposConfig = options.getReposConfig;
+    return { ...resolveUniversalTeachingPathsAndLimits(options), get reposConfig() { return getReposConfig(); } };
+  }
+  return {
+    ...resolveUniversalTeachingPathsAndLimits(options),
+    reposConfig: options.reposConfig === undefined
+      ? loadReposConfig(resolveReposConfigPath(options).path ?? undefined)
+      : parseReposConfig(options.reposConfig),
   };
 }
 

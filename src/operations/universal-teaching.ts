@@ -35,7 +35,7 @@ import {
   type ResolvedTeachingPreferences,
   type TeachingPreferences,
 } from "../teacher-guidance.js";
-import { configuredRepoNames, resolveSourceRoute } from "./source-routing.js";
+import { configuredRepoNames, excludesRepositorySources, resolveSourceRoute } from "./source-routing.js";
 
 export type TeachTopicInput = z.input<typeof TeachTopicSchema>;
 export type TeachCodebaseInput = z.input<typeof TeachCodebaseSchema>;
@@ -188,7 +188,9 @@ export function createUniversalTeachingOperations(
       const requestedModeHint = requestedPreferences.modeHint;
       const hasRequestedPreferences = Object.values(requestedPreferences).some((value) => value !== undefined);
 
-      const route = resolveSourceRoute(getReposConfig(), question);
+      const route = excludesRepositorySources(question)
+        ? { kind: "general_or_curriculum" as const }
+        : resolveSourceRoute(getReposConfig(), question);
       if (route.kind === "registered_repository") {
         return {
           mode: "redirect_to_codebase",
@@ -268,6 +270,9 @@ export function createUniversalTeachingOperations(
         parseInput(TeachCodebaseSchema, rawInput);
       const repo = rawRepo.trim();
       const question = rawQuestion.trim();
+      if (excludesRepositorySources(question)) {
+        throw new OperationError("SOURCE_EXCLUDED", "The learner excludes repository sources. Use general teaching for this request.");
+      }
       const teachingPreferences = resolveTeachingPreferences(preferences);
 
       const retrieved = await retrieveCodebaseExcerpts({

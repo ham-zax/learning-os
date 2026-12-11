@@ -405,7 +405,7 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     expect(settings.interactionPreferences.questionChunking).toBe("atomic");
     expect(settings.practicalWork.preference).toBe("conversation_only");
 
-    const opened2 = service!.open(request(recommend()));
+    const opened2 = service!.open({ ...request(recommend()), promptText: "Explain the relationship when another operation delays the triggering event." });
     const parked = service!.park({ note: "Paused mid-way", nextMove: "Finish later" });
     expect(parked.receipt.bookmark?.parkedSessionId).toBe(opened2.receipt.sessionId);
     const unparked = service!.unpark({ note: "Ready again" });

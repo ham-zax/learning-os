@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
 import {
@@ -26,6 +27,7 @@ import {
 } from "../kernel/foundation.js";
 import {
   createProfile,
+  completeProfileInitialization,
   deriveProfileId,
   discardCreatedProfile,
   getActiveProfile,
@@ -513,7 +515,8 @@ function ensureConcept(db: Database.Database, concept: MaterializedConcept): voi
   }
   const sameCatalogConcept = concept.source === "knowledge_catalog" && existing.source_id === concept.sourceId;
   if (existing.topic_id !== concept.topicId || existing.source !== concept.source ||
-      (existing.title !== concept.title && !sameCatalogConcept)) {
+      (existing.title !== concept.title && !sameCatalogConcept) ||
+      !isDeepStrictEqual(uniqueStrings(existing.prerequisites), uniqueStrings(concept.prerequisites))) {
     throw new Error(`Existing concept metadata conflicts with onboarding materialization: ${concept.conceptId}`);
   }
 }
@@ -816,18 +819,15 @@ export function applyConfirmedOnboarding(
   const target = goalTarget(proposal);
   const purpose = proposal.purpose;
   let createdProfile: LearnerProfile | undefined;
-  try {
-    const profile = existingProfile ?? (createdProfile = createProfile(
-      { ...input.profile, id: profileId }, input.profileStore,
-    ));
-    const db = openProfileDatabase(profile.id, input.profileStore);
-    let result: AppliedOnboardingResult;
-    try {
-      result = db.transaction(() => {
-        const goalId = explicitGoalId ?? goalIdFor(profileId, activation.concepts, existingProfile ? db : undefined);
-        if (explicitGoalId && getGoal(db, explicitGoalId)) {
-          throw new Error(`Goal already exists: ${explicitGoalId}`);
-        }
+  const applyToDatabase = (db: Database.Database, profile: LearnerProfile): AppliedOnboardingResult => db.transaction(() => {
+    const goalId = explicitGoalId ?? goalIdFor(profileId, activation.concepts, existingProfile ? db : undefined);
+    const previous = getDurablePreparationContext(db, goalId);
+    if (previous) {
+      if (existingProfile) throw new Error(`Goal already exists: ${goalId}`);
+      // Only a matching unpublished initialization can reach this retry path.
+      return { profile, goalId, activatedObjectives: activation.activatedObjectives,
+        ...summarizeOnboardingProgress(previous, activation.diagnostics) };
+    }
         createGoal(db, {
           id: goalId,
           name: `Preparation: ${target}`,
@@ -865,23 +865,31 @@ export function applyConfirmedOnboarding(
           });
         }
 
-        const context = getDurablePreparationContext(db, goalId)!;
-        const progress = summarizeOnboardingProgress(context, activation.diagnostics);
-        if (existingProfile && input.selectAfterApply === true) selectProfile(profile.id, input.profileStore);
-        return { profile, goalId, activatedObjectives: activation.activatedObjectives, ...progress };
-      }).immediate();
-    } finally {
-      db.close();
+    const context = getDurablePreparationContext(db, goalId)!;
+    return { profile, goalId, activatedObjectives: activation.activatedObjectives,
+      ...summarizeOnboardingProgress(context, activation.diagnostics) };
+  }).immediate();
+  try {
+    let result: AppliedOnboardingResult | undefined;
+    const profile = existingProfile ?? (createdProfile = createProfile(
+      { ...input.profile, id: profileId }, input.profileStore, {
+        key: createHash("sha256").update(JSON.stringify({ profileId, explicitGoalId, normalizedIntake, activation, planningNow: input.planningNow })).digest("hex"),
+        initialize: (db, preparedProfile) => { result = applyToDatabase(db, preparedProfile); },
+      },
+    ));
+    if (existingProfile) {
+      const db = openProfileDatabase(profile.id, input.profileStore);
+      try { result = applyToDatabase(db, profile); } finally { db.close(); }
     }
-    if (createdProfile && (input.selectAfterApply ?? getActiveProfile(input.profileStore) === null)) {
+    if (input.selectAfterApply ?? (createdProfile !== undefined && getActiveProfile(input.profileStore) === null)) {
       selectProfile(profile.id, input.profileStore);
     }
-    return result;
+    if (createdProfile) completeProfileInitialization(createdProfile, input.profileStore);
+    return result!;
   } catch (error) {
     if (createdProfile) {
-      try {
-        discardCreatedProfile(createdProfile, input.profileStore);
-      } catch (cleanupError) {
+      try { discardCreatedProfile(createdProfile, input.profileStore); }
+      catch (cleanupError) {
         const original = error instanceof Error ? error.message : String(error);
         const cleanup = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
         throw new Error(`${original} Provisioning cleanup also failed: ${cleanup}`);

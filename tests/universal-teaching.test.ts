@@ -66,7 +66,7 @@ describe("Universal teaching consolidation", () => {
 
   describe("Authoritative teaching contract and directive assembly", () => {
     it("loads slices and ad-hoc directives from the single canonical Core contract", () => {
-      expect(teachingContractVersion).toBe("1.4.0");
+      expect(teachingContractVersion).toBe("1.4.1");
       expect(teachingContractSha256).toMatch(/^[a-f0-9]{64}$/);
       expect(getTeachingContractSlice("unknown_situation")).toEqual([]);
       expect(getTeachingContractSlice("adhoc_source_privacy").length).toBeGreaterThan(0);

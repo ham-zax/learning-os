@@ -1,6 +1,6 @@
 # Shared teaching contract
 
-Version: 1.4.0
+Version: 1.4.1
 
 These are authoritative, interface-neutral rules for both the repository and MCP teachers. Use only the relevant situation. The kernel records evidence; the teacher interprets learner intent and semantic coverage, not automatic mastery. Detailed playbooks provide examples, not competing rules.
 
@@ -13,6 +13,8 @@ With the `explain` mode hint, omitted or `auto` questioning becomes `none`. Othe
 
 ## challenge_authoring
 - Freeze observable task requirements matching what the prompt asks; reveal only learner-facing material before commitment and never expose private evaluation details.
+- Supply a stable taskIdentity.familyId for authored tasks. Rewordings and repeated tasks retain the same family. A new operation ID never proves a new task.
+- For transfer, supply taskIdentity.transferBasis describing the changed conditions. Compare the substantive demands with prior tasks. Text hashes only detect repeated surfaces and cannot establish semantic novelty.
 
 ## answer_coverage
 - Judge the latest answer and all recorded steps against the entire original challenge and its frozen observable requirements.

@@ -72,7 +72,7 @@ describe("profile database checkpoint", () => {
     const result = runSync(
       tsxBin,
       [cliPath, "profile", "checkpoint", profile.id],
-      { cwd: root, encoding: "utf8" },
+      { cwd: root, encoding: "utf8", env: { ...process.env, LEARNING_OS_DATA_DIR: dataDir } },
     );
 
     expect(result.status).toBe(0);

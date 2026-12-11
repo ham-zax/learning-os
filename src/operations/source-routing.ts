@@ -6,9 +6,21 @@ export type SourceRouteDecision =
   | { kind: "clarify_ambiguous"; candidates: string[]; reason: string };
 
 const NON_REPO_DISCLAIMER =
-  /\bnot\s+(?:(?:a|an|the|our|your|this)\s+)?(?:software\s+(?:project|repo(?:sitory)?|codebase)|repo(?:sitory)?|codebase)\b/iu;
+  /\bnot\s+(?:(?:a|an|the|our|your|this)\s+)?(?:software\s+(?:project|(?:repos?|repositor(?:y|ies))|codebase)|(?:repos?|repositor(?:y|ies))|codebase)\b/iu;
 const REPOSITORY_CUE =
-  /\b(?:repo(?:sitory)?|codebase|source\s+(?:code|files?)|(?:renderer|compiler)\s+code|package\.json|tsconfig(?:\.json)?|pull\s+request)\b|\b(?:src|packages|apps|lib)\//iu;
+  /\b(?:(?:repos?|repositor(?:y|ies))|codebase|source\s+(?:code|files?)|(?:renderer|compiler)\s+code|package\.json|tsconfig(?:\.json)?|pull\s+request)\b|\b(?:src|packages|apps|lib)\//iu;
+const SOURCE_REFERENCE = "(?:repos?|repositor(?:y|ies)|codebases?|(?:private\\s+)?sources?(?:\\s+(?:code|files?|excerpts?))?)";
+const SOURCE_EXCLUSION = new RegExp(
+  "\\b(?:without|avoid|exclude|skip|never|do\\s+not|don['’]t)\\b(?:\\s+[\\p{L}'’-]+){0,7}\\s+" + SOURCE_REFERENCE + "\\b|" +
+  "\\bnot\\s+(?:from|using|through)(?:\\s+[\\p{L}'’-]+){0,5}\\s+" + SOURCE_REFERENCE + "\\b",
+  "iu",
+);
+
+/** Resolve explicit source constraints before positive repository cues. */
+export function excludesRepositorySources(question: string): boolean {
+  return NON_REPO_DISCLAIMER.test(question) || SOURCE_EXCLUSION.test(question);
+}
+
 const FILE_REFERENCE = /\b(?:[\w.-]+\/)*[\w.-]+\.(?:[cm]?js|jsx|tsx?|json|py|rs|go|toml|ya?ml)\b/giu;
 const SOFTWARE_TERMS = [
   "git", "commits?", "branches?", "typescript", "javascript", "python", "rust",
@@ -76,7 +88,7 @@ export function resolveSourceRoute(
 ): SourceRouteDecision {
   const general = { kind: "general_or_curriculum" } as const;
   const names = configuredRepoNames(reposConfig).sort();
-  if (!reposConfig || !names.length || NON_REPO_DISCLAIMER.test(question)) return general;
+  if (!reposConfig || !names.length || excludesRepositorySources(question)) return general;
   if (names.some((name) => usesGeneralFraming(question, name))) return general;
 
   const registeredNameTokens = new Set(names.flatMap(identifierTokens));
@@ -94,7 +106,7 @@ export function resolveSourceRoute(
       mention: new RegExp(name, "giu"),
       boundSoftwareCue: new RegExp(
         name + "(?:['’]s)?\\s+(?:(?!(?:in|of|for|to|is|was|with|at)\\b)[\\p{L}-]+\\s+){0,2}" +
-          "(?:" + SOFTWARE_TERMS + "|repo(?:sitory)?|codebase)\\b",
+          "(?:" + SOFTWARE_TERMS + "|(?:repos?|repositor(?:y|ies))|codebase)\\b",
         "iu",
       ),
     };

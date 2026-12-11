@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
+import { refreshObjectiveProjections } from "../kernel/evidence.js";
 import {
   GoalObjectiveSchema,
   GoalPreparationSchema,
@@ -92,6 +93,7 @@ export function createDatabase(dbPath: string): Database.Database {
 
   try {
     initializeCurrentSchema(db);
+    refreshObjectiveProjections(db);
     return db;
   } catch (error) {
     db.close();

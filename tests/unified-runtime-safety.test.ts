@@ -9,7 +9,7 @@ import { createConcept, createDatabase, createGoal, createTopic, setGoalObjectiv
 import { createLearningObjective } from "../src/kernel/foundation.js";
 import { createLearningOsHttpServer } from "../src/mcp-http.js";
 import { parseIntentJournal } from "../src/operations/intent-store.js";
-import { createProfile, openProfileDatabase, selectProfile } from "../src/profile/index.js";
+import { backupLearnerStore, restoreLearnerStore, createProfile, openProfileDatabase, selectProfile } from "../src/profile/index.js";
 import { createLearningOsRuntime } from "../src/runtime.js";
 import { createKernelFixture } from "./helpers/kernel-fixture.js";
 
@@ -66,12 +66,13 @@ function seedTxProfile(dataDir: string, id: string) {
 }
 
 describe("Unified Core runtime safety, crash recovery, and transport guarantees", () => {
+  for (const restoreSnapshot of [false, true]) {
   for (const kind of ["open", "reject"] as const) {
     for (const stage of ["journal_prepared", "core_committed", "journal_completed"] as const) {
-      it(`reconciles a real child-process crash during ${kind} at ${stage}`, async () => {
+      it(`reconciles a ${restoreSnapshot ? "restored" : "direct"} child-process crash during ${kind} at ${stage}`, async () => {
         const root = makeTempDir(`los-crash-${kind}-${stage}-`);
-        const dataDir = join(root, "data");
-        const journal = join(dataDir, "intent-bindings.json");
+        let dataDir = join(root, "data");
+        let journal = join(dataDir, "intent-bindings.json");
         seedProfile(dataDir, "learner");
 
         const runtimeUrl = pathToFileURL(join(repoRoot, "dist", "runtime.js")).href;
@@ -87,7 +88,7 @@ const runtime = createLearningOsRuntime({
   bindingStorePath: ${JSON.stringify(journal)},
   onOperationBoundary(k, s) {
     if (k === ${JSON.stringify(kind)} && s === ${JSON.stringify(stage)}) {
-      process.exit(83);
+      process.kill(process.pid, "SIGKILL");
     }
   },
 });
@@ -116,12 +117,21 @@ runtime.close();
 `,
         );
 
-        const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+        const exitSignal = await new Promise<NodeJS.Signals | null>((resolveExit, rejectExit) => {
           const child = spawn(process.execPath, [scriptPath], { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] });
           child.on("error", rejectExit);
-          child.on("exit", (code) => resolveExit(code));
+          child.on("exit", (_code, signal) => resolveExit(signal));
         });
-        expect(exitCode).toBe(83);
+        expect(exitSignal).toBe("SIGKILL");
+        if (restoreSnapshot) {
+          // Remove only the dead synthetic child's lock before snapshotting.
+          rmSync(journal + ".lock");
+          const snapshot = join(root, "snapshot");
+          await backupLearnerStore(snapshot, { dataDir });
+          dataDir = join(root, "restored");
+          restoreLearnerStore(snapshot, dataDir);
+          journal = join(dataDir, "intent-bindings.json");
+        }
 
         // Fresh runtime reconciles pending journal entry on startup
         const recovered = createLearningOsRuntime({
@@ -169,6 +179,8 @@ runtime.close();
         }
       }, 15000);
     }
+  }
+
   }
 
   it.each(["interview", "mock"] as const)(

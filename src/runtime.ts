@@ -17,7 +17,7 @@ import {
 import { ChallengeRejectionReason } from "./db/types.js";
 import { OperationError } from "./errors.js";
 import { getWeaknessProjections } from "./kernel/evidence.js";
-import { listResumableSessions } from "./kernel/foundation.js";
+import { getObjectiveProjection, listResumableSessions } from "./kernel/foundation.js";
 import {
   buildPublicToolCatalog,
   PUBLIC_TOOL_SCHEMAS,
@@ -51,12 +51,12 @@ import {
 import type { RevisionNoteScope } from "./revision-notes.js";
 import {
   createReposConfigReader,
-  PACKAGED_DATA_DIR,
   PACKAGED_KNOWLEDGE_DIR,
   resolveRuntimeDataDir,
-  resolveUniversalTeachingConfig,
+  resolveUniversalTeachingPathsAndLimits,
   type ReposConfig,
 } from "./runtime-config.js";
+import { resolveRuntimeIdentity } from "./runtime-identity.js";
 import { getDueObjectives } from "./scheduler/index.js";
 import {
   getTrackedPhaseGuidance,
@@ -102,7 +102,7 @@ export interface LearningOsRuntimeOptions {
   /** Testing hook only. */
   onOperationBoundary?: TrackedOperationsOptions["onOperationBoundary"];
   /** Safe structured telemetry sink (never receives learner responses, secrets, or source content). */
-  onEvent?: (event: RuntimeEvent) => void;
+  onEvent?: (event: RuntimeEvent) => void | Promise<void>;
 }
 
 export interface LearningOsRuntime {
@@ -156,9 +156,8 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     dataDir: options.dataDir,
     env,
     cwd: options.cwd,
-    fallbackDataDir: PACKAGED_DATA_DIR,
   });
-  const universalConfig = resolveUniversalTeachingConfig({
+  const universalConfig = resolveUniversalTeachingPathsAndLimits({
     knowledgeRoot: options.knowledgeRoot,
     reposConfig: options.reposConfig,
     reposConfigPath: options.reposConfigPath,
@@ -169,11 +168,11 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     fallbackKnowledgeRoot: PACKAGED_KNOWLEDGE_DIR,
   });
   const knowledgeRoot = universalConfig.knowledgeRoot;
-  const coreRevision = options.coreRevision?.trim() || `learning-os@${PACKAGE_VERSION}`;
+  const coreRevision = resolveRuntimeIdentity({ explicit: options.coreRevision, env, version: PACKAGE_VERSION, contract: teachingContractSha256 });
   const bindingStorePath = resolve(options.bindingStorePath ?? join(dataDir, "intent-bindings.json"));
   const defaultProfile = options.defaultProfile?.trim() || env.LEARNING_OS_DEFAULT_PROFILE?.trim() || undefined;
   const emit = (event: RuntimeEvent) => {
-    try { options.onEvent?.(event); } catch { /* Telemetry cannot change a durable outcome. */ }
+    try { void Promise.resolve(options.onEvent?.(event)).catch(() => {}); } catch { /* Telemetry cannot change a durable outcome. */ }
   };
 
   const reposReader = createReposConfigReader({
@@ -223,6 +222,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     knowledgeRoot,
     getReposConfig: () => reposReader.getReposConfig(),
     beforeApply: tracked.ensureOwnership,
+    maxSourceBytes: universalConfig.maxSourceBytes,
   });
 
   let closed = false;
@@ -292,9 +292,8 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
           guided: 0,
           independent: 0,
         };
-        const stmt = db.prepare("SELECT readiness FROM objective_projections WHERE objective_id = ?");
         for (const obj of activeObjectives) {
-          const proj = stmt.get(obj.objective_id) as { readiness: string } | undefined;
+          const proj = getObjectiveProjection(db, obj.objective_id);
           const key = proj?.readiness ?? "unknown";
           byReadiness[key] = (byReadiness[key] ?? 0) + 1;
           activeWeaknesses.push(...getWeaknessProjections(db, obj.objective_id).filter(w => w.lifecycle !== "resolved"));

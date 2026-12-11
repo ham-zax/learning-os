@@ -60,7 +60,12 @@ describe("assessment replay equivalence", () => {
       for (let day = 1; day <= 40; day++) {
         vi.setSystemTime(new Date(Date.UTC(2026, 0, day)));
         const id = `surface-${day % 3}`;
-        if (day <= 3) registerChallenge(db, { ...template, id });
+        if (day <= 3) registerChallenge(db, { ...template, id,
+          publicPrompt: ["Explain a dependency failure and its effect on the caller.",
+            "Explain how copying state changes which owner sees an update.",
+            "Explain how a hidden input changes a mechanism's result."][day % 3],
+          taskIdentity: { familyId: ["dependency-failure", "copied-state", "hidden-input"][day % 3] },
+        });
         const session = createSession(db, { topicId: GOAL_ID, mode: "practice" });
         const { attempt } = openAttempt(db, id, 1, session.id);
         submitAttempt(db, attempt.id, { responseText: "A mechanism." });
@@ -77,8 +82,8 @@ describe("assessment replay equivalence", () => {
           ((event.hint_level >= 1 && event.hint_level <= 4) || (event.hint_level === 0 && event.retrieval_valid)));
         const unaided = gradable.filter(event => event.hint_level === 0 && event.retrieval_valid).slice(-2);
         let readiness = !gradable.length ? "unknown" : !useful ? "exposed" : "guided";
-        if (useful && unaided.length === 2 && unaided.every(event => event.result === "correct") &&
-            (unaided[0].task_id !== unaided[1].task_id || unaided[0].task_version !== unaided[1].task_version)) {
+        // The fixture cycles three explicitly declared, different task families.
+        if (useful && unaided.length === 2 && unaided.every(event => event.result === "correct")) {
           readiness = "independent";
         }
         if (rank.indexOf(readiness) > rank.indexOf(historical)) historical = readiness;

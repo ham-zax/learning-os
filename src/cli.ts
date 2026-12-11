@@ -856,7 +856,7 @@ program
   .option("--profile <id>", "Use a learner profile for this command")
   .option(
     "--data-dir <path>",
-    "Explicit learner data directory (overrides LEARNING_OS_DATA_DIR and local ./data)",
+    "Explicit learner data directory (overrides LEARNING_OS_DATA_DIR and the user data directory)",
   )
   .option(
     "--repos-config <path>",
@@ -1093,7 +1093,7 @@ program
   .description("Run structured offline onboarding and create a profile only after confirmation")
   .option(
     "--data-dir <path>",
-    "Explicit learner data directory (overrides LEARNING_OS_DATA_DIR and local ./data)",
+    "Explicit learner data directory (overrides LEARNING_OS_DATA_DIR and the user data directory)",
   )
   .action(async (opts: { dataDir?: string }) => {
     try {

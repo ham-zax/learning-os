@@ -5,6 +5,7 @@
  * awaiting_assessment phase.
  */
 import type Database from "better-sqlite3";
+import { getRepositoryCaptureContext, type RepositoryCaptureContext } from "../kernel/capture-context.js";
 import {
   getGoalBookmark,
   getPracticalWorkPolicy,
@@ -255,6 +256,7 @@ export function readCorrectionTargets(db: Database.Database, attemptId: number, 
 }
 
 export interface TrackedStateBase {
+  captureContext?: RepositoryCaptureContext[];
   profile: string;
   goalId: string;
   sessionId: number | null;
@@ -384,7 +386,27 @@ export type TrackedSessionState =
  * SQLite. Never leaks private rubric criteria or calibration before the
  * awaiting_assessment phase.
  */
+export function withRepositoryCaptureContext(db: Database.Database, state: TrackedSessionState): TrackedSessionState {
+  const objectiveIds = "intent" in state ? [state.intent.objectiveId]
+    : "objectiveIds" in state ? state.objectiveIds
+    : state.attemptId === null ? [] : (db.prepare(`
+      SELECT target.objective_id FROM attempts attempt
+      JOIN challenge_targets target ON target.challenge_id = attempt.challenge_id AND target.version = attempt.challenge_version
+      WHERE attempt.id = ?`).all(state.attemptId) as { objective_id: string }[]).map(row => row.objective_id);
+  const captureContext = objectiveIds.map(id => getRepositoryCaptureContext(db, id))
+    .filter((context): context is RepositoryCaptureContext => context !== null);
+  return captureContext.length ? { ...state, captureContext } : state;
+}
+
 export function projectSessionState(
+  db: Database.Database,
+  kernel: TeacherKernel,
+  options: Parameters<typeof projectSavedSessionState>[2],
+): TrackedSessionState {
+  return withRepositoryCaptureContext(db, projectSavedSessionState(db, kernel, options));
+}
+
+function projectSavedSessionState(
   db: Database.Database,
   kernel: TeacherKernel,
   options: {
