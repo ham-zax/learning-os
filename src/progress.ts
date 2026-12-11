@@ -18,7 +18,7 @@ import {
 import { getLearningObjective, listResumableSessions } from "./kernel/foundation.js";
 import { resolveManagedProfileOrThrow } from "./operations/profile-operations.js";
 import { computeRelianceSummary } from "./operations/tracked-projection.js";
-import { resolveRuntimeDataDir } from "./runtime-config.js";
+import { resolveRuntimeDataDir, resolveRuntimeProfileId } from "./runtime-config.js";
 import { getObjectiveReviewCard } from "./scheduler/index.js";
 
 interface ProgressOptions {
@@ -143,7 +143,7 @@ export function collectProgress(options: ProgressOptions = {}) {
   const base = { asOf, requestedGoalId: options.goal ?? null };
   let profile;
   try {
-    profile = resolveManagedProfileOrThrow(options.profile, dataDir);
+    profile = resolveManagedProfileOrThrow(resolveRuntimeProfileId(options.profile), dataDir);
   } catch (error) {
     if (error instanceof OperationError && error.code === "NO_PROFILES" && options.goal === undefined) {
       return { ...base, profile: null, goals: [] };
@@ -166,7 +166,7 @@ export function collectProgress(options: ProgressOptions = {}) {
     });
   } catch (error) {
     if (error instanceof OperationError) throw error;
-    throw new Error("Could not read a stable profile snapshot. Close other study commands and retry.", { cause: error });
+    throw new Error("Could not read a stable profile snapshot. Retry when database writes are idle.", { cause: error });
   }
   return { ...base, profile: { id: profile.id, displayName: profile.displayName }, goals };
 }

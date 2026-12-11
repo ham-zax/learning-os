@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
+  lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
@@ -14,6 +14,7 @@ import { getActiveProfile, inspectLearnerStore, listProfiles } from "../profile/
 import {
   createReposConfigReader, PACKAGED_KNOWLEDGE_DIR, resolveProspectivePath, resolveReposConfigPath,
   resolveRuntimeConfig,
+  resolveRuntimeProfileId,
 } from "../runtime-config.js";
 import { resolveRuntimeIdentity } from "../runtime-identity.js";
 import { teachingContractSha256, teachingContractVersion } from "../teacher-guidance.js";
@@ -56,39 +57,6 @@ function withTemporaryStore<T>(dataDir: string, operation: (path: string) => T):
   } finally {
     rmSync(temporary, { recursive: true, force: true });
   }
-}
-
-function fileVersion(path: string): string | null {
-  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  if (!stat) return null;
-  if (!stat.isFile()) throw new Error("Unsafe database file.");
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-}
-
-function snapshotHealth(dataDir: string, profileId: string) {
-  const source = join(dataDir, "profiles", profileId, "tutor.db");
-  const files = [source, source + "-wal", source + "-journal"];
-  if (!optionalStat(join(dataDir, "profiles", profileId))?.isDirectory()) throw new Error("Unsafe profile directory.");
-  const versions = files.map(fileVersion);
-  if (!versions[0]) throw new Error("Database is missing.");
-  // Opening even a read-only WAL database can create or change its SHM file.
-  // Copy the database and journals, then let SQLite open only the private copies.
-  return withTemporaryStore(dataDir, temporary => {
-    const directory = join(temporary, "profiles", profileId);
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const target = join(directory, "tutor.db");
-    const targets = [target, target + "-wal", target + "-journal"];
-    for (const [index, path] of files.entries()) {
-      if (versions[index] !== null) copyFileSync(path, targets[index]!);
-    }
-    if (files.some((path, index) => fileVersion(path) !== versions[index])) return null;
-    writeFileSync(join(temporary, "profiles", "registry.json"), JSON.stringify({
-      version: 1,
-      activeProfileId: profileId,
-      profiles: [{ id: profileId, displayName: "Doctor", description: null, createdAt: new Date(0).toISOString() }],
-    }), { mode: 0o600, flag: "wx" });
-    return inspectProfileHealth(profileId, { dataDir: temporary });
-  });
 }
 
 function inspectJournal(dataDir: string, registered: ReadonlySet<string> | undefined, report: (check: Check) => void) {
@@ -140,7 +108,7 @@ function inspectJournal(dataDir: string, registered: ReadonlySet<string> | undef
 function inspectStore(runtime: ReturnType<typeof resolveRuntimeConfig>, options: DoctorOptions, report: (check: Check) => void) {
   const { dataDir, dataDirSource } = runtime;
   const target = { path: dataDir, source: dataDirSource };
-  const selected = options.profile ?? (options.env ?? process.env).LEARNING_OS_DEFAULT_PROFILE?.trim();
+  const selected = resolveRuntimeProfileId(options.profile, { env: options.env });
   try {
     const stat = statSync(dataDir, { throwIfNoEntry: false });
     if (stat && !stat.isDirectory()) throw new Error();
@@ -204,6 +172,12 @@ function inspectStore(runtime: ReturnType<typeof resolveRuntimeConfig>, options:
       message: "No active profile is selected.",
     });
   }
+  if (selected || active) {
+    const effective = selected ?? active;
+    report({ id: "effective_profile", state: effective && profiles.includes(effective) ? "healthy" : "blocked",
+      message: "Profile routing uses explicit input, configured default, then active selection.",
+      details: { profileId: effective, source: options.profile !== undefined ? "explicit" : selected ? "configured_default" : "active" } });
+  }
   if (selected) {
     report({
       id: "profile_override", state: profiles.includes(selected) ? "healthy" : "blocked",
@@ -220,11 +194,7 @@ function inspectStore(runtime: ReturnType<typeof resolveRuntimeConfig>, options:
           details: { profileId: id },
         });
       }
-      const health = snapshotHealth(dataDir, id);
-      if (health === null) {
-        report({ id: "profile", state: "blocked", message: "The database changed during inspection. Retry when idle.", details: { profileId: id } });
-        continue;
-      }
+      const health = inspectProfileHealth(id, { dataDir });
       report({
         id: "profile", state: health.healthy ? "healthy" : "failed",
         message: health.healthy ? "Profile database schema and integrity checks passed." : "Profile database schema or integrity checks failed.",
@@ -234,8 +204,11 @@ function inspectStore(runtime: ReturnType<typeof resolveRuntimeConfig>, options:
           foreignKeyViolationCount: health.foreignKeyViolationCount,
         },
       });
-    } catch {
-      report({ id: "profile", state: "failed", message: "The profile database could not be inspected.", details: { profileId: id } });
+    } catch (error) {
+      const changed = (error as NodeJS.ErrnoException).code === "PROFILE_CHANGED_DURING_INSPECTION";
+      report({ id: "profile", state: changed ? "blocked" : "failed",
+        message: changed ? "The database changed during inspection. Retry when idle." : "The profile database could not be inspected.",
+        details: { profileId: id } });
     }
   }
   if (unregistered.length) {

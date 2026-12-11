@@ -85,6 +85,8 @@ learning-os study study_onboard "$confirmation"
 
 ## Select a profile and goal
 
+Profile routing uses an explicit profile argument first, then `LEARNING_OS_DEFAULT_PROFILE`, then the active selection. Status, reports, diagnostics and runtime calls use this order. Reads preserve active selection. Set a default in each client's environment when needed.
+
 List profiles and select the profile you want to use. Use the actual profile ID from the output.
 
 ```bash

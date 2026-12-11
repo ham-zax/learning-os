@@ -78,6 +78,23 @@ describe("operator doctor", () => {
     ]));
   });
 
+  it("keeps profile doctor inspection free of SQLite sidecars", () => {
+    createProfile({ id: "profile", displayName: "Profile" }, { dataDir });
+    const directory = join(dataDir, "profiles", "profile");
+    const path = join(directory, "tutor.db");
+    const before = readdirSync(directory);
+    const bytes = readFileSync(path);
+    const timestamp = statSync(path, { bigint: true }).mtimeNs;
+    const result = spawnSync(process.execPath, [...cliArgs, "--data-dir", dataDir, "profile", "doctor", "profile"], {
+      cwd: repo, encoding: "utf8", env: { ...process.env, LEARNING_OS_REPOS_CONFIG: undefined },
+    });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).healthy).toBe(true);
+    expect(readdirSync(directory)).toEqual(before);
+    expect(readFileSync(path)).toEqual(bytes);
+    expect(statSync(path, { bigint: true }).mtimeNs).toBe(timestamp);
+  });
+
   it("blocks published and unpublished provisioning markers without reading their content", async () => {
     createProfile({ id: "published", displayName: "Private Display Name" }, { dataDir });
     const published = join(dataDir, "profiles", "published", ".provisioning.json");

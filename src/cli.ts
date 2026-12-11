@@ -2010,6 +2010,7 @@ for (const toolDef of PUBLIC_CLI_TOOLS) {
       const runtime = createLearningOsRuntime({
         dataDir: resolveCliDataDir(),
         knowledgeRoot: resolveCliKnowledgeRoot(),
+        deferTrackedStartup: true,
         ...(cliReposConfigOverride() ? { reposConfigPath: cliReposConfigOverride() } : {}),
       });
       try {

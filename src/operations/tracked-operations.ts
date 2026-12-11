@@ -534,6 +534,7 @@ export interface TrackedOperationsOptions {
   coreRevision: string;
   bindingStorePath: string;
   teachingContractSha256?: string;
+  deferOwnership?: boolean;
   /** Injection only for disposable failure/expiry probes. */
   intentStore?: ReturnType<typeof createIntentStore> | null;
   onOperationBoundary?: (kind: "open" | "reject", stage: "journal_prepared" | "core_committed" | "journal_completed") => void;
@@ -546,6 +547,7 @@ export function createTrackedOperations({
   bindingStorePath,
   teachingContractSha256 = DEFAULT_TEACHING_CONTRACT_SHA256,
   intentStore,
+  deferOwnership = false,
   onOperationBoundary = () => {},
 }: TrackedOperationsOptions) {
   let ownedStore = intentStore ?? undefined;
@@ -558,12 +560,21 @@ export function createTrackedOperations({
 
   function acquireStore() {
     if (closed) fail("RUNTIME_CLOSED", "Tracked operations are closed.");
-    return ownedStore ??= createIntentStore({ path: bindingStorePath, coreRevision, teachingContractSha256 });
+    try {
+      return ownedStore ??= createIntentStore({ path: bindingStorePath, coreRevision, teachingContractSha256 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "INTENT_STORE_LOCKED") {
+        throw new OperationError("INTENT_STORE_LOCKED", "The intent journal is already owned by another runtime.", true, {
+          recovery: "Use the connected HTTP server for tracked work. Use learning-os doctor, status, report, or store info for read-only inspection.",
+        });
+      }
+      throw error;
+    }
   }
 
-  // Explanation-only use of an empty store needs no learner files. Existing
-  // stores retain exclusive ownership from startup, including crash recovery.
-  if (!ownedStore && hasExistingState()) acquireStore();
+  // Hosted writers recover on startup. Ad-hoc sessions acquire and recover
+  // the same exclusive guard when their first tracked operation begins.
+  if (!ownedStore && !deferOwnership && hasExistingState()) acquireStore();
 
   function journal() {
     if (closed) fail("RUNTIME_CLOSED", "Tracked operations are closed.");

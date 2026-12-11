@@ -63,6 +63,15 @@ export interface RuntimeConfig {
   defaultUserDataDir: string;
 }
 
+/** Shared profile routing. Active selection remains the managed profile resolver's fallback. */
+export function resolveRuntimeProfileId(
+  profile?: string,
+  options: { defaultProfile?: string; env?: NodeJS.ProcessEnv } = {},
+): string | undefined {
+  return profile ?? (options.defaultProfile?.trim() ||
+    (options.env ?? process.env).LEARNING_OS_DEFAULT_PROFILE?.trim() || undefined);
+}
+
 /**
  * Canonical OS/XDG user data directory outside any Git checkout.
  * Operators migrating personal learner state out of a repository checkout

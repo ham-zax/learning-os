@@ -80,9 +80,22 @@ Backup captures `profiles/registry.json`, each registered database through SQLit
 
 Restore checks the manifest, file checksums and managed state before publishing to a fresh or empty target. Keep the target quiescent until restoration completes. The matching pinned Core runtime reconciles pending operations against the restored databases. Check reconciliation before serving clients. Snapshots cover the managed store layout. Preserve any extra files or custom journal paths separately.
 
-For a historical checkout store, obtain owner approval for downtime. Check an external backup and a test restore before any change to Git tracking. Obtain separate approval for untracking. Keep the original store for rollback. Change the deployment's `LEARNING_OS_DATA_DIR` only after the cutover checks pass. [Release cleanup manifest](release-cleanup-manifest.md)
+For a historical checkout store, obtain owner approval for downtime. Check an external backup and a test restore before any change to Git tracking. Obtain separate approval for untracking. Keep the original store for rollback. Change the deployment's `LEARNING_OS_DATA_DIR` only after the cutover checks pass. The source checkout contains the private-review inventory in `docs/release-cleanup-manifest.md`.
 
 The registry coordination database `registry.json.lock.db` is persistent and ignored by Git. The shared version-2 intent journal uses a separate persistent `intent-bindings.json.guard.db` SQLite ownership lock plus the legacy `intent-bindings.json.lock` marker. Never remove the guard while a process may hold it. A dead PID with a well-formed marker can be recovered automatically; an unreadable marker requires offline operator investigation. Neither coordination database belongs in a snapshot. Old and new backend versions must never write the same store concurrently. Never delete it while any Learning OS process is running: SQLite uses it to serialize writers. A busy error is retryable after the current writer finishes; terminating a crashed/suspended writer releases its operating-system lock. Use one canonical writer and local storage, not independent copies of the same profile on multiple machines or unsupported network filesystems.
+
+The HTTP server acquires tracked-store ownership and reconciles its journal at startup. CLI and stdio sessions defer this work until a tracked call. Explanation tools use the same runtime without acquiring tracked ownership. Once tracked work starts, that session retains ownership until close. Conflicting tracked calls return `INTENT_STORE_LOCKED`. Use the connected HTTP server for tracked work while it runs.
+
+Use the following commands from another terminal for operator inspection while the server runs. They preserve learner-store files and active selection. `profile doctor <id>` uses the same safe diagnostic reader. SQLite coordination files belong to runtime ownership, not learner evidence.
+
+```bash
+learning-os --data-dir /path/to/store doctor --json
+learning-os --data-dir /path/to/store status --json
+learning-os --data-dir /path/to/store report --out /private/reports/progress.html
+learning-os --data-dir /path/to/store store info --json
+```
+
+If the database changes during inspection, retry when writes are idle. These commands do not stop the server or remove its guard.
 
 ## Deployment ownership and service retirement criteria
 

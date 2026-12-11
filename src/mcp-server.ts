@@ -183,7 +183,7 @@ export async function handleJsonRpcMessage(
 }
 
 export function startStdioServer(options: LearningOsRuntimeOptions = {}): { close: () => void } {
-  const runtime = createLearningOsRuntime(options);
+  const runtime = createLearningOsRuntime({ deferTrackedStartup: true, ...options });
   const rl = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,

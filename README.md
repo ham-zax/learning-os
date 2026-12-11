@@ -18,8 +18,8 @@ Keep profiles, databases, reports, and backups in private directories outside Gi
 
 ## Develop and integrate
 
-- Read the agent instructions and run the checks for your change. [AGENTS.md](AGENTS.md)
+- In a source checkout, read `AGENTS.md` and run its checks before changing code.
 - Use the maintained teacher skill when you connect a compatible agent. [Teacher skill](skills/learning-os-teacher/SKILL.md)
-- Read the runtime architecture and contracts before changing learner-state behavior. [Architecture](docs/architecture.md) · [Kernel contracts](docs/kernel-contracts.md)
+- In a source checkout, read `docs/architecture.md` and `docs/kernel-contracts.md` before changing learner-state behavior.
 
-Learning OS evolved from `alienz-dev/generic-tutor` and uses FSRS for review scheduling. [Project sources](docs/research/source-comparison.md) · [MIT License](LICENSE)
+Learning OS evolved from `alienz-dev/generic-tutor` and uses FSRS for review scheduling. The source checkout records project history in `docs/research/source-comparison.md`. [MIT License](LICENSE)

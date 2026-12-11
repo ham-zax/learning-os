@@ -53,6 +53,7 @@ import {
   createReposConfigReader,
   PACKAGED_KNOWLEDGE_DIR,
   resolveRuntimeDataDir,
+  resolveRuntimeProfileId,
   resolveUniversalTeachingPathsAndLimits,
   type ReposConfig,
 } from "./runtime-config.js";
@@ -93,6 +94,8 @@ export interface LearningOsRuntimeOptions {
   bindingStorePath?: string;
   coreRevision?: string;
   defaultProfile?: string;
+  /** Defer tracked ownership for ad-hoc CLI and stdio sessions. Tracked calls still acquire the guard. */
+  deferTrackedStartup?: boolean;
   maxExcerpts?: number;
   maxSourceBytes?: number;
   env?: NodeJS.ProcessEnv;
@@ -170,7 +173,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
   const knowledgeRoot = universalConfig.knowledgeRoot;
   const coreRevision = resolveRuntimeIdentity({ explicit: options.coreRevision, env, version: PACKAGE_VERSION, contract: teachingContractSha256 });
   const bindingStorePath = resolve(options.bindingStorePath ?? join(dataDir, "intent-bindings.json"));
-  const defaultProfile = options.defaultProfile?.trim() || env.LEARNING_OS_DEFAULT_PROFILE?.trim() || undefined;
+  const defaultProfile = resolveRuntimeProfileId(undefined, { defaultProfile: options.defaultProfile, env });
   const emit = (event: RuntimeEvent) => {
     try { void Promise.resolve(options.onEvent?.(event)).catch(() => {}); } catch { /* Telemetry cannot change a durable outcome. */ }
   };
@@ -196,10 +199,11 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     bindingStorePath,
     intentStore: options.intentStore,
     onOperationBoundary: options.onOperationBoundary,
+    deferOwnership: options.deferTrackedStartup,
   });
 
   try {
-    tracked.recoverPending(undefined, (operation, error, elapsedMs) => {
+    if (!options.deferTrackedStartup) tracked.recoverPending(undefined, (operation, error, elapsedMs) => {
       emit?.({
         event: "journal_recovery",
         action: operation.kind,

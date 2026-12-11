@@ -110,6 +110,33 @@ limit. The MCP instruction body, contract and tool catalog remain unchanged.
 The final tarball SHA-256 is 6c150f014be624b4348e0c037c5c817abc075b0e0b9befb1bade12dce00a78f5.
 Private logs retain the failed entry check and both package identities.
 
+## Final targeted closure
+
+The owner accepts the Layer 6 architecture and adds bounded qualification
+corrections. The independent installed review finds legacy profile-doctor
+sidecars and five broken package links. Profile health now owns the safe
+private-copy inspection path for both diagnostic interfaces. Internal guides
+remain outside the package. Packaged links identify source-only material.
+
+A synthetic probe reproduces active-versus-configured profile disagreement.
+Runtime status selects the configured profile while status and diagnostics
+select the active profile. A shared routing helper now applies explicit input,
+configured default, then active selection. Reads preserve registry selection.
+
+HTTP startup keeps exclusive ownership and recovery. CLI and stdio sessions
+defer tracked startup and recover under the same exclusive guard on their
+first tracked call. Explanation-only teaching can run while HTTP owns the
+store. Read-only operator commands preserve store files while an owner runs.
+The runtime remains the sole production dispatcher.
+
+Nineteen targeted checks pass serially without changing timeout limits.
+The final full gates and independent two-Node qualification must run against
+the new artifact. The original strict filesystem failure remains in private
+evidence. Distinguish coordination files from persistent learner-state changes.
+
+The owner separately commits AGENTS.md and justfile as 583de6592051a48cd4508fd8b5c234176e80a9cc.
+Preserve that commit. Do not mix its files into the closure commit.
+
 Change necessity: setup, aggregate diagnostics and safe progress presentation
 are missing product surfaces. Documentation alone cannot supply their checks.
 New operator and progress modules own these surfaces. The existing CLI receives
