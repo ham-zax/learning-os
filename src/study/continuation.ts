@@ -126,6 +126,7 @@ export type StudyContinuation = {
 } & (
   | {
       kind: "resume";
+      reason: "reconstruction_required" | "unresolved_submitted_work" | "active_session";
       commitment: ResumeCommitment;
       presentation: QuestionPresentation;
       feedback: SessionFeedback;
@@ -359,6 +360,7 @@ export function getStudyContinuation(
     const allowedActions = deriveResumeAllowedActions(commitment, feedback);
     return {
       kind: "resume",
+      reason: requiredReconstruction ? "reconstruction_required" : unresolvedSubmitted ? "unresolved_submitted_work" : "active_session",
       commitment,
       presentation,
       feedback,

@@ -34,13 +34,13 @@ export interface IntentBinding extends BindingFields {
   consumedBy: string | null;
 }
 
-interface Receipt extends Payload {
+export interface Receipt extends Payload {
   profile: string;
   attemptId: number;
   sessionId: number;
 }
 
-type OperationInput = {
+export type OperationInput = {
   operationId: string;
   profile: string;
   payloadHash: string;

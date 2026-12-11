@@ -6,13 +6,14 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { createTeacherWorkspace } from "../src/workspace.js";
 import { callLearningOsTool } from "../src/mcp/tools.js";
 import { openProfileDatabase } from "../src/profile/index.js";
-import type { ChallengeIntent } from "../src/selection/types.js";
+import { createTrackedOperations } from "../src/operations/tracked-operations.js";
 import type { OnboardingIntake } from "../src/onboarding/types.js";
 
 const knowledgeRoot = resolve(fileURLToPath(new URL("../knowledge", import.meta.url)));
 let root: string;
+let operations: ReturnType<typeof createTrackedOperations> | undefined;
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), "learning-os-economics-")); });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => { operations?.close(); operations = undefined; rmSync(root, { recursive: true, force: true }); });
 
 it("provisions a custom non-technical subject and preserves assistance, commitment, review and continuation semantics", () => {
   const dataDir = join(root, "data");
@@ -35,6 +36,7 @@ it("provisions a custom non-technical subject and preserves assistance, commitme
   expect(workspace.listProfiles()).toEqual([]);
   workspace.applyConfirmedOnboarding(apply);
   const profile = "economics";
+  operations = createTrackedOperations({ ...context, coreRevision: "economics-fixture", bindingStorePath: join(dataDir, "intent-bindings.json") });
   const tool = (name: string, args: Record<string, unknown> = {}) => callLearningOsTool(name, { profile, ...args }, context);
   expect(tool("study_status")).toMatchObject({ profile, goal: { totalActiveObjectives: 4, byReadiness: { unknown: 4 } }, dueCount: 0 });
   const prompts: Record<string, [string, string]> = {
@@ -45,27 +47,22 @@ it("provisions a custom non-technical subject and preserves assistance, commitme
   };
   const cases = ["exposed", "hinted", "unaided"] as const;
   const results: { objectiveId: string; response: string; attemptId: number; retrieval: number; readiness: string }[] = [];
-  for (const [index, assistance] of cases.entries()) {
-    const rec = tool("study_next", { oneEpisode: true });
+  for (const assistance of cases) {
+    const rec = operations.resume({ profile, oneEpisode: true });
     expect(rec).toMatchObject({ continuation: { kind: "recommend", item: { intent: { taskForm: "explanation", capabilityId: "explain" } } }, calibratedMatch: null, availableScaffolds: [] });
-    const intent = (rec.continuation as { item: { intent: ChallengeIntent } }).item.intent;
+    if (!("intentBinding" in rec) || !rec.intentBinding || rec.continuation?.kind !== "recommend") throw new Error("Expected a bound economics recommendation.");
+    const intent = rec.continuation.item.intent;
     const [prompt, response] = prompts[intent.conceptId]!;
-    const id = "economics-synthetic-" + index;
-    const opened = tool("study_next", {
-      oneEpisode: true, promptText: prompt,
-      challengeSpec: {
-        id, version: 1, publicPrompt: prompt, taskForm: intent.taskForm, deliveryContext: intent.deliveryContext,
-        targets: [{ objectiveId: intent.objectiveId, novelty: intent.novelty, criterionIds: ["mechanism"] }],
-        rubric: { id: id + "-rubric", version: 1, criteria: [{ id: "mechanism", objectiveId: intent.objectiveId, required: true, description: "Explains the relevant economic relationship." }] },
-        verification: { required: false, basis: "frozen_rubric" }, gradingBasis: "frozen_rubric",
-      },
+    const opened = operations.open({
+      profile, intentBinding: rec.intentBinding, promptText: prompt,
+      criteria: [{ id: "mechanism", description: "Explains the relevant economic relationship." }],
     });
-    expect(opened.kind).toBe("opened");
-    const attemptId = (opened.attempt as { id: number }).id;
-    const sessionId = (opened.session as { id: number }).id;
-    const questionSeq = (opened.presentation as { seq: number }).seq;
-    const resumed = tool("study_next", { oneEpisode: true });
-    expect(resumed).toMatchObject({ continuation: { kind: "resume" } });
+    const { attemptId, sessionId } = opened.receipt;
+    if (opened.state.status !== "awaiting_response" || opened.state.presentation.kind !== "question") throw new Error("Expected a frozen question.");
+    const questionSeq = opened.state.presentation.seq;
+    const resumed = operations.resume({ profile, oneEpisode: true });
+    expect(resumed).toMatchObject({ continuation: { kind: "resume", commitment: { attemptId, totalCriteria: 1 } } });
+    expect(JSON.stringify(resumed)).not.toContain("Explains the relevant economic relationship.");
     if (assistance === "exposed") tool("study_submit", { action: "teach_first", attemptId, sessionId, learnerRequestText: "Explain the answer first (synthetic fixture).", objectiveIds: [intent.objectiveId], exposureType: "solution_walkthrough", content: response });
     if (assistance === "hinted") tool("study_help", { kind: "hint", attemptId, level: 3, scope: { objectiveId: intent.objectiveId } });
     const answer = { action: "commit", attemptId, questionSeq, responseText: response };
@@ -94,5 +91,5 @@ it("provisions a custom non-technical subject and preserves assistance, commitme
     expect(db.pragma("foreign_key_check")).toEqual([]);
   } finally { db.close(); }
   expect(tool("study_status")).toMatchObject({ goal: { byReadiness: { unknown: 1, exposed: 1, guided: 2, independent: 0 } } });
-  expect(tool("study_next", { oneEpisode: true })).toMatchObject({ continuation: { kind: "recommend" } });
+  expect(operations.resume({ profile, oneEpisode: true })).toMatchObject({ continuation: { kind: "recommend" } });
 });

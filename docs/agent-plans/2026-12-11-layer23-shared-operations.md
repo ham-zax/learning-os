@@ -1,6 +1,6 @@
 # Layers 2–3 — Shared operation ownership, increment 1
 
-Status: isolated candidate; no live cutover or release qualification.
+Status: isolated development candidate; no live cutover or release qualification. Increment 1 was verified and committed; increment 2 replaces the split tracked-operation executor.
 
 ## Baseline and scope
 
@@ -19,7 +19,7 @@ Status: isolated candidate; no live cutover or release qualification.
 
 ## Decision gates not waived
 
-- D1: no catalog change in this increment; retain 5-tool Core and 20-tool Lab interfaces. The later 7-tool default + opt-in compatibility preset remains a proposal.
+- D1 (updated by the user's explicit direction during increment 2): compatibility is not a design target. Aim for one coherent operation model and one runtime interface. Current catalogs remain only as development and integration test entry points until replacement; neither historical names, counts, nor response shapes are acceptance requirements. Do not build a permanent compatibility preset merely to retain them.
 - D2: preserve completed receipts and pending reconciliation format. The existing revision guard rejects bindings issued for another Core revision; the live cutover requires an explicit policy to reconcile/expire or transfer in-flight bindings. A format-compatible file is not proof of cross-revision token replay.
 - D3–D7 remain separate product decisions. No migration, repo capture, new onboarding tool, service retirement, or public packaging change here.
 - Preserve evidence semantics, FSRS, strict performance modes, pre-submit privacy and existing phase-safe Lab responses. No schema migration.
@@ -29,4 +29,13 @@ Status: isolated candidate; no live cutover or release qualification.
 - Core tests and package checks; existing Economics and store-recovery regression.
 - Lab full loopback suite with the new Core, including six actual open/reject crash boundaries, stale/replacement handling, and phase-safe responses.
 - Verify a frozen version-2 journal can be read by the new owner; distinguish source parity from actual pinned artifact verification.
-- Do not merge/deploy if any recovery or safety regression remains. Next increment: bound operation executor and recovery receipts, then phase-safe shared projections and transport consolidation. Assessment retry behavior is not closed by this increment.
+- Do not merge/deploy if any recovery or safety regression remains.
+
+## Increment 2 — one tracked-operation executor
+
+- Core's `operations/tracked-operations.ts` owns recommendation authorization, binding validation, bound opening, rejection, replacement renewal/cancellation, and journal reconciliation. Its methods accept operation inputs and return domain data, not JSON-RPC messages or tool names. Lab's prior executor and write-transaction wrapper are deleted.
+- `operations/episode.ts` is the shared opening primitive for authored and calibrated challenges; both existing entry paths use it. The continuation authority supplies the blocking reason instead of a second continuation selector in Lab.
+- Open returns a stable receipt plus freshly derived state and an explicit replay flag. New open journal records contain only stable identity and public prompt, not cached instructional or session projections. A repeated rejection is a historical receipt, not a new replacement authorization. Session policy is read from the live saved session, not a stale opening response.
+- New tracked resume withholds rubric criteria before submission, and calibrated-open response excludes the private calibration and entire challenge object. The remaining low-level Core reads and Lab assessment/step adapters are still internal teacher-facing mechanisms; they are not the final phase-safe public interface.
+- Recovery guidance uses domain actions, not historical MCP tool names. Existing integration tests are updated for intentional contract changes and retain no-duplicate-write, stale intent, privacy, and recovery assertions.
+- User direction: do not introduce legacy aliases or parallel compatibility executors. The next increment should move assessment, answer/step/repair, assistance and feedback projection into the same operation authority, eliminate the transport round trips and the alternate tracked runtime, then choose a single public schema. Assessment retry correctness is still outstanding. Deployment remains a separate decision.

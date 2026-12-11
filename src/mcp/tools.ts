@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
 import { z } from "zod";
@@ -20,12 +19,11 @@ import { OperationError, parseRequestInput } from "../errors.js";
 import { getResponseGuidance, getTeachingGuidance } from "../teacher-guidance.js";
 import { commitAttemptResponse, getAttempt } from "../kernel/foundation.js";
 import {
-  buildCalibratedPredictionChallenge,
   findCalibratedPredictionCase,
-  loadCalibratedPredictionPack,
   verifyPackagedPredictionChallenge,
 } from "../knowledge/challenge-calibration.js";
 import { ScaffoldStageSchema } from "../knowledge/scaffolds.js";
+import { matchingScaffoldPacks, openCalibratedEpisode, openStudyEpisode } from "../operations/episode.js";
 import { getActiveProfile, listProfiles, openProfileDatabase } from "../profile/index.js";
 import { getDueObjectives } from "../scheduler/index.js";
 import {
@@ -837,15 +835,6 @@ function resolveSingleGoalIdOrThrow(db: Database.Database, explicitGoalId?: stri
   throw new OperationError("INVALID_ARGUMENT", "No goals found in this profile.");
 }
 
-function stripQuestionSuffix(publicPrompt: string, question: string): string {
-  const suffix = `\n\n${question}`;
-  if (publicPrompt.endsWith(suffix)) {
-    const trimmed = publicPrompt.slice(0, -suffix.length).trim();
-    if (trimmed.length > 0) return trimmed;
-  }
-  return publicPrompt;
-}
-
 function handleStudyNext(
   rawArgs: unknown,
   context: McpToolRuntimeContext,
@@ -886,13 +875,7 @@ function handleStudyNext(
       const rejected = kernel.getRejectedAttemptReplacementIntent(input.replaceRejectedAttemptId);
       const intent = rejected.replacementIntent;
       const practicalWork = input.practicalWork ?? rejected.session.practical_work ?? undefined;
-      const availableScaffolds = kernel
-        .listScaffoldPacks()
-        .filter(
-          (pack) =>
-            pack.objective.conceptId === intent.conceptId &&
-            pack.objective.capabilityId === intent.capabilityId,
-        );
+      const availableScaffolds = matchingScaffoldPacks(kernel, intent);
       const opened = db.transaction(() => {
         if (input.goalId !== undefined && input.goalId !== intent.goalId) {
           throw new OperationError("INVALID_ARGUMENT", "Replacement goal must match the rejected attempt.");
@@ -907,26 +890,11 @@ function handleStudyNext(
         if (current.kind === "resume") {
           throw new OperationError("CONTINUATION_BLOCKED", "Resolve existing session work before opening a replacement.", true);
         }
-        const challenge = kernel.registerChallenge(input.challengeSpec!, intent);
-        const session = kernel.createSession(
-          intent.goalId,
-          intent.deliveryContext,
-          practicalWork,
-        );
-        const attemptResult = kernel.openAttempt(challenge.id, challenge.version, session.id);
-        const subquestion = kernel.openAttemptSubquestion(attemptResult.attempt.id, {
-          contextText: input.contextText ?? challenge.publicPrompt,
+        return openStudyEpisode(db, kernel, {
+          challenge: input.challengeSpec!, intent, practicalWork,
+          contextText: input.contextText ?? input.challengeSpec!.publicPrompt,
           promptText: input.promptText!,
-          questionChunking: "default",
         });
-        return {
-          session,
-          attempt: attemptResult.attempt,
-          challenge,
-          subquestion,
-          presentation: kernel.getSessionQuestionPresentation(session.id),
-          feedback: kernel.getSessionFeedback(session.id),
-        };
       }).immediate();
       return {
         profile: resolvedProfileId,
@@ -988,48 +956,14 @@ function handleStudyNext(
       intent,
       kernel.getChallenge,
     );
-    const availableScaffolds = kernel
-      .listScaffoldPacks()
-      .filter(
-        (pack) =>
-          pack.objective.conceptId === intent.conceptId &&
-          pack.objective.capabilityId === intent.capabilityId,
-      );
+    const availableScaffolds = matchingScaffoldPacks(kernel, intent);
 
     if (input.autoOpenCalibrated && calibratedMatch) {
-      const challengeId = `calibrated:${calibratedMatch.packId}:${calibratedMatch.caseId}:${randomUUID().slice(0, 8)}`;
-      const pack = loadCalibratedPredictionPack(knowledgeRoot, calibratedMatch.packId);
-      const itemCase = pack.cases.find((c) => c.id === calibratedMatch.caseId)!;
-      const built = buildCalibratedPredictionChallenge({
-        knowledgeRoot,
-        packId: calibratedMatch.packId,
-        intent,
-        caseId: calibratedMatch.caseId,
-        challengeId,
-        timeBudgetMinutes: continuation.item.minutes || undefined,
+      const opened = openCalibratedEpisode(db, kernel, {
+        knowledgeRoot, intent, match: calibratedMatch,
+        practicalWork: continuation.practicalWork.preference,
+        minutes: continuation.item.minutes,
       });
-      const opened = db.transaction(() => {
-        const challenge = kernel.registerChallenge(built.challenge, intent);
-        const session = kernel.createSession(
-          intent.goalId,
-          intent.deliveryContext,
-          continuation.practicalWork.preference,
-        );
-        const attemptResult = kernel.openAttempt(challenge.id, challenge.version, session.id);
-        const subquestion = kernel.openAttemptSubquestion(attemptResult.attempt.id, {
-          contextText: stripQuestionSuffix(challenge.publicPrompt, itemCase.question),
-          promptText: itemCase.question,
-          questionChunking: "default",
-        });
-        return {
-          session,
-          attempt: attemptResult.attempt,
-          challenge,
-          subquestion,
-          presentation: kernel.getSessionQuestionPresentation(session.id),
-          feedback: kernel.getSessionFeedback(session.id),
-        };
-      })();
 
       return {
         profile: resolvedProfileId,
@@ -1039,33 +973,14 @@ function handleStudyNext(
         intent,
         ...opened,
         teachingGuidance: getResponseGuidance(intent.deliveryContext, intent.taskForm === "design" && intent.capabilityId === "design"),
-        teacherOnlyCalibration: built.calibration,
       };
     }
 
     if (input.challengeSpec) {
-      const opened = db.transaction(() => {
-        const challenge = kernel.registerChallenge(input.challengeSpec!, intent);
-        const session = kernel.createSession(
-          intent.goalId,
-          intent.deliveryContext,
-          continuation.practicalWork.preference,
-        );
-        const attemptResult = kernel.openAttempt(challenge.id, challenge.version, session.id);
-        const subquestion = kernel.openAttemptSubquestion(attemptResult.attempt.id, {
-          contextText: input.contextText ?? challenge.publicPrompt,
-          promptText: input.promptText!,
-          questionChunking: "default",
-        });
-        return {
-          session,
-          attempt: attemptResult.attempt,
-          challenge,
-          subquestion,
-          presentation: kernel.getSessionQuestionPresentation(session.id),
-          feedback: kernel.getSessionFeedback(session.id),
-        };
-      })();
+      const opened = openStudyEpisode(db, kernel, {
+        challenge: input.challengeSpec, intent, practicalWork: continuation.practicalWork.preference,
+        contextText: input.contextText ?? input.challengeSpec.publicPrompt, promptText: input.promptText!,
+      });
 
       return {
         profile: resolvedProfileId,

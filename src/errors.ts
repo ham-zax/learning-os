@@ -8,7 +8,7 @@ export interface ValidationIssue {
 }
 
 export class OperationError extends Error {
-  constructor(public readonly code: string, message: string, public readonly retryable = false) {
+  constructor(public readonly code: string, message: string, public readonly retryable = false, public readonly details?: Readonly<Record<string, unknown>>) {
     super(message);
     this.name = "OperationError";
   }
@@ -320,7 +320,7 @@ export function serializeOperationError(error: unknown, operation: string) {
     };
   }
   if (error instanceof OperationError) {
-    return { error: error.message, code: error.code, operation, retryable: error.retryable };
+    return { error: error.message, code: error.code, operation, retryable: error.retryable, ...(error.details ? { details: error.details } : {}) };
   }
   if (error instanceof ZodError) {
     return {
