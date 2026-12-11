@@ -119,10 +119,11 @@ describe("shared runtime configuration", () => {
   }, 20000);
 
   it("honors the environment context over real loopback HTTP while disallowing raw db paths", async () => {
-    const server = createLearningOsHttpServer({ runtimeOptions: { env } });
+    const bearerToken = "runtime-config-loopback-0123456789";
+    const server = createLearningOsHttpServer({ bearerToken, runtimeOptions: { env } });
     await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
     const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/mcp";
-    const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+    const headers = { Authorization: `Bearer ${bearerToken}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
     async function rpc(body: unknown, extra: Record<string, string> = {}) {
       return fetch(url, { method: "POST", headers: { ...headers, ...extra }, body: JSON.stringify(body) });
     }

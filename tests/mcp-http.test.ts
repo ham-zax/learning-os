@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { createConcept, createDatabase, createGoal, createTopic, setGoalObjective } from "../src/db/database.js";
 import { createLearningObjective } from "../src/kernel/foundation.js";
-import { createLearningOsHttpServer, parseHostedHttpConfigFromEnv } from "../src/mcp-http.js";
+import { createHostedListeners, createLearningOsHttpServer, parseHostedHttpConfigFromEnv } from "../src/mcp-http.js";
 import { createProfile, selectProfile } from "../src/profile/index.js";
 
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -53,11 +53,54 @@ function seedManagedDataDir(): string {
 }
 
 describe("Learning OS canonical Streamable HTTP MCP server", () => {
+  it("rejects incomplete authentication before acquiring a learner store", () => {
+    const secret = "secondary-path-secret-0123456789";
+    expect(() => createLearningOsHttpServer()).toThrow(/BEARER_TOKEN/);
+    expect(() => createLearningOsHttpServer({ bearerToken: "short" })).toThrow(/24/);
+    expect(() => createLearningOsHttpServer({ pathSecret: secret, endpointPath: "/mcp" })).toThrow(/configured path secret/);
+    const env = { LEARNING_OS_MCP_BEARER_TOKEN: "primary-token-012345678901234", LEARNING_OS_MCP_SECONDARY_PORT: "3090" };
+    expect(() => createHostedListeners(env)).toThrow(/secondary path secret/);
+    expect(() => createHostedListeners({ ...env, LEARNING_OS_MCP_SECONDARY_PATH_SECRET: secret })).toThrow(/ports must differ/);
+  });
+
+  it("isolates both authentication routes while sharing one tracked runtime", async () => {
+    const dataDir = seedManagedDataDir();
+    const token = "primary-token-012345678901234";
+    const secret = "secondary-path-secret-0123456789";
+    const env = {
+      LEARNING_OS_DATA_DIR: dataDir, LEARNING_OS_KNOWLEDGE_ROOT: knowledgeRoot,
+      LEARNING_OS_MCP_BEARER_TOKEN: token, LEARNING_OS_MCP_SECONDARY_PORT: "3093",
+      LEARNING_OS_MCP_SECONDARY_PATH_SECRET: secret,
+    };
+    const listeners = createHostedListeners(env);
+    const urls: string[] = [];
+    for (const { server } of listeners) {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+      urls.push("http://127.0.0.1:" + (server.address() as AddressInfo).port);
+    }
+    const call = (index: number, path: string, auth = "") => fetch(urls[index] + path, {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: auth },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "study_status", arguments: {} } }),
+    });
+    const path = `/${secret}/mcp`;
+    expect((await call(0, "/mcp")).status).toBe(401);
+    expect((await call(0, path)).status).toBe(404);
+    expect((await call(1, "/mcp", "Bearer " + token)).status).toBe(404);
+    for (const result of [await call(0, "/mcp", "Bearer " + token), await call(1, path)]) {
+      expect(result.status).toBe(200);
+      const rpc = await result.json() as { result: { content: [{ text: string }] } };
+      expect(JSON.parse(rpc.result.content[0].text).profile).toBe("demo");
+    }
+  });
+
   it("handles initialize, notification 202, tools/list, tools/call, SSE-only Accept, Origin validation, and blocks raw dbPath", async () => {
     const dataDir = seedManagedDataDir();
-    const secretPath = "/secret-token-xyz-0123456789/mcp";
+    const pathSecret = "secret-token-xyz-0123456789";
+    const secretPath = `/${pathSecret}/mcp`;
     const { baseUrl } = await startTestServer({
       endpointPath: secretPath,
+      pathSecret,
       allowedOrigins: ["https://allowed.example"],
       runtimeOptions: { dataDir, knowledgeRoot },
     });

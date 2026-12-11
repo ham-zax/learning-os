@@ -30,6 +30,12 @@ Runtime identity resolves from an explicit runtime option, `LEARNING_OS_CORE_REV
 
 A malformed live repository configuration returns a structured error. Source access fails closed until the operator repairs the file. The same stdio process can answer subsequent requests and reload the repaired configuration. Telemetry callbacks are best effort. Throws and rejected promises cannot change the operation outcome.
 
+### Two authenticated client routes
+
+For clients using different authentication methods, run a single `learning-os-mcp-http` process. Configure the primary listener with `LEARNING_OS_MCP_PORT` and `LEARNING_OS_MCP_BEARER_TOKEN`. Set both `LEARNING_OS_MCP_SECONDARY_PORT` and `LEARNING_OS_MCP_SECONDARY_PATH_SECRET` to enable a separate secret-path listener on the same host. Leave the primary `LEARNING_OS_MCP_PATH_SECRET` unset. Both listeners share the same runtime, learner directory, repository permissions and exact Origin allowlist.
+
+Keep both ports on loopback behind HTTPS. Route the primary endpoint to the bearer port and the private `/<secret>/mcp` path to the secondary port. The complete private URL is a credential. Redact request paths, authorization headers and referrers from logs. Never place credentials in a checkout or in a client description. Check that unauthenticated requests to the primary endpoint fail and that each listener rejects the other route before connecting clients.
+
 ## Confirmed learning targets and task evidence
 
 A repository capture stores a bounded learner problem, immutable source provenance, and its watched-fix condition. It stores no source-file excerpt and creates no assessment evidence. Reconfirming the same target is safe. A different target under the same title conflicts explicitly. Choose a distinct title rather than silently replacing the target. Both proposal and confirmation enforce the configured source byte budget.

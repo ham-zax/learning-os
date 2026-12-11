@@ -33,6 +33,7 @@ export interface McpHttpServerOptions {
   port?: number;
   endpointPath?: string;
   bearerToken?: string;
+  pathSecret?: string;
   allowedOrigins?: readonly string[];
   /** Provide an existing runtime (caller owns lifecycle) or runtime options (server owns lifecycle). */
   runtime?: LearningOsRuntime;
@@ -44,6 +45,7 @@ export interface HostedHttpEnvConfig {
   port: number;
   endpointPath: string;
   bearerToken?: string;
+  pathSecret?: string;
   allowedOrigins: string[];
   runtimeOptions: LearningOsRuntimeOptions;
 }
@@ -61,16 +63,7 @@ export function normalizeEndpointPath(rawPath = DEFAULT_ENDPOINT_PATH): string {
   return normalized;
 }
 
-export function parseHostedHttpConfigFromEnv(env: NodeJS.ProcessEnv = process.env): HostedHttpEnvConfig {
-  const host = env.LEARNING_OS_MCP_HOST?.trim() || DEFAULT_HOST;
-  const rawPort = env.LEARNING_OS_MCP_PORT?.trim();
-  const port = rawPort ? Number(rawPort) : DEFAULT_PORT;
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid LEARNING_OS_MCP_PORT: ${String(rawPort)}`);
-  }
-
-  const bearerToken = env.LEARNING_OS_MCP_BEARER_TOKEN?.trim() || undefined;
-  const pathSecret = env.LEARNING_OS_MCP_PATH_SECRET?.trim() || undefined;
+function authenticatedEndpoint(path?: string, bearerToken?: string, pathSecret?: string): string {
   if (bearerToken && !/^[A-Za-z0-9_~.+/=-]{24,}$/u.test(bearerToken)) {
     throw new Error("LEARNING_OS_MCP_BEARER_TOKEN must be at least 24 safe characters.");
   }
@@ -81,6 +74,23 @@ export function parseHostedHttpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     throw new Error("Set a strong LEARNING_OS_MCP_BEARER_TOKEN or LEARNING_OS_MCP_PATH_SECRET before starting the HTTP MCP server.");
   }
 
+  const endpointPath = normalizeEndpointPath(path?.trim() || (pathSecret ? `/${pathSecret}/mcp` : DEFAULT_ENDPOINT_PATH));
+  if (!bearerToken && endpointPath !== `/${pathSecret}/mcp`) {
+    throw new Error("Without a bearer token the MCP path must be /<configured path secret>/mcp.");
+  }
+  return endpointPath;
+}
+
+export function parseHostedHttpConfigFromEnv(env: NodeJS.ProcessEnv = process.env): HostedHttpEnvConfig {
+  const host = env.LEARNING_OS_MCP_HOST?.trim() || DEFAULT_HOST;
+  const rawPort = env.LEARNING_OS_MCP_PORT?.trim();
+  const port = rawPort ? Number(rawPort) : DEFAULT_PORT;
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid LEARNING_OS_MCP_PORT: ${String(rawPort)}`);
+  }
+
+  const bearerToken = env.LEARNING_OS_MCP_BEARER_TOKEN?.trim() || undefined;
+  const pathSecret = env.LEARNING_OS_MCP_PATH_SECRET?.trim() || undefined;
   const allowedOrigins = (env.LEARNING_OS_MCP_ALLOWED_ORIGINS ?? "")
     .split(",")
     .map((value) => value.trim())
@@ -97,22 +107,14 @@ export function parseHostedHttpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     }
   }
 
-  const rawEndpointPath = env.LEARNING_OS_MCP_PATH?.trim()
-    ? env.LEARNING_OS_MCP_PATH.trim()
-    : pathSecret
-      ? `/${pathSecret}/mcp`
-      : DEFAULT_ENDPOINT_PATH;
-
-  const endpointPath = normalizeEndpointPath(rawEndpointPath);
-  if (!bearerToken && endpointPath !== `/${pathSecret}/mcp`) {
-    throw new Error("Without a bearer token the MCP path must be /<configured path secret>/mcp.");
-  }
+  const endpointPath = authenticatedEndpoint(env.LEARNING_OS_MCP_PATH, bearerToken, pathSecret);
 
   return {
     host,
     port,
     endpointPath,
     bearerToken,
+    pathSecret,
     allowedOrigins,
     runtimeOptions: { env },
   };
@@ -214,8 +216,8 @@ function sendResponse(
 }
 
 export function createLearningOsHttpServer(options: McpHttpServerOptions = {}): Server {
-  const endpointPath = normalizeEndpointPath(options.endpointPath ?? DEFAULT_ENDPOINT_PATH);
   const bearerToken = options.bearerToken?.trim() || undefined;
+  const endpointPath = authenticatedEndpoint(options.endpointPath, bearerToken, options.pathSecret?.trim());
   const allowedOrigins = new Set(options.allowedOrigins ?? []);
   const ownsRuntime = !options.runtime;
   const runtime = options.runtime ?? createLearningOsRuntime(options.runtimeOptions);
@@ -376,30 +378,53 @@ export function createLearningOsHttpServer(options: McpHttpServerOptions = {}): 
   return server;
 }
 
-export function startFromEnv(env: NodeJS.ProcessEnv = process.env): Server {
-  const config = parseHostedHttpConfigFromEnv(env);
-  const server = createLearningOsHttpServer({
-    host: config.host,
-    port: config.port,
-    endpointPath: config.endpointPath,
-    bearerToken: config.bearerToken,
-    allowedOrigins: config.allowedOrigins,
-    runtimeOptions: config.runtimeOptions,
-  });
+/** Separate client credentials, one runtime and one journal owner. */
+export function createHostedListeners(env: NodeJS.ProcessEnv) {
+  const primary = parseHostedHttpConfigFromEnv(env);
+  const configs = [primary];
+  const port = env.LEARNING_OS_MCP_SECONDARY_PORT?.trim();
+  const secret = env.LEARNING_OS_MCP_SECONDARY_PATH_SECRET?.trim();
+  if (port || secret) {
+    if (!port || !secret || !primary.bearerToken || primary.pathSecret) {
+      throw new Error("A secondary listener requires a bearer-only primary, a secondary port and a secondary path secret.");
+    }
+    const secondary = parseHostedHttpConfigFromEnv({
+      LEARNING_OS_MCP_HOST: primary.host,
+      LEARNING_OS_MCP_PORT: port,
+      LEARNING_OS_MCP_PATH_SECRET: secret,
+      LEARNING_OS_MCP_ALLOWED_ORIGINS: env.LEARNING_OS_MCP_ALLOWED_ORIGINS,
+    });
+    if (primary.port === secondary.port) throw new Error("MCP listener ports must differ.");
+    configs.push(secondary);
+  }
 
+  const runtime = createLearningOsRuntime(primary.runtimeOptions);
+  let remaining = configs.length;
+  return configs.map(config => {
+    const server = createLearningOsHttpServer({ ...config, runtime });
+    server.once("close", () => {
+      if (--remaining === 0) runtime.close();
+    });
+    const authMode = config.bearerToken ? "bearer" : "secret-path";
+    return { server, host: config.host, port: config.port, authMode };
+  });
+}
+
+export function startFromEnv(env: NodeJS.ProcessEnv = process.env): Server {
+  const listeners = createHostedListeners(env);
   const shutdown = () => {
-    server.close();
+    for (const { server } of listeners) server.close();
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-
-  server.listen(config.port, config.host, () => {
-    const authMode = config.bearerToken ? "bearer" : "secret-path";
-    process.stderr.write(
-      `learning-os Streamable HTTP MCP listening on http://${config.host}:${config.port} (auth=${authMode})\n`,
-    );
-  });
-  return server;
+  for (const { server, port, host, authMode } of listeners) {
+    server.listen(port, host, () => {
+      process.stderr.write(
+        `learning-os Streamable HTTP MCP listening on http://${host}:${port} (auth=${authMode})\n`,
+      );
+    });
+  }
+  return listeners[0]!.server;
 }
 
 const isDirectEntry =
