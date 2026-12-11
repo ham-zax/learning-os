@@ -1,3 +1,16 @@
+// npm 10/11 report an array. npm 12 keys the same records by package name.
+export function singlePackResult(report) {
+  const packages = Array.isArray(report) ? report :
+    report && Object.keys(report).length === 1 && Object.hasOwn(report, "learning-os") ? [report["learning-os"]] : [];
+  const [pkg] = packages;
+  if (packages.length !== 1 || pkg?.name !== "learning-os" || typeof pkg.filename !== "string" ||
+      !/^learning-os-[a-zA-Z0-9.+_-]+\.tgz$/u.test(pkg.filename) || !Array.isArray(pkg.files) ||
+      !pkg.files.length || pkg.files.some(file => typeof file?.path !== "string" || !file.path)) {
+    throw new Error("Expected npm pack --json output for one Learning OS package.");
+  }
+  return pkg;
+}
+
 // tsconfig.json compiles tracked src/**/*.ts with rootDir=src, outDir=dist,
 // declaration/declarationMap/sourceMap enabled. No other dist files are public.
 const generatedSuffixes = [".js", ".js.map", ".d.ts", ".d.ts.map"];

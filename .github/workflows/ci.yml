@@ -35,7 +35,11 @@ jobs:
           pack_dir="$(mktemp -d "$RUNNER_TEMP/learning-os-pack.XXXXXX")"
           npm pack --ignore-scripts --json --pack-destination "$pack_dir" > "$pack_dir/pack.json"
           npm run check:package -- "$pack_dir/pack.json"
-          tarball="$(node -p 'require(process.argv[1])[0].filename' "$pack_dir/pack.json")"
+          tarball="$(node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { singlePackResult } from "./scripts/package-artifacts.mjs";
+            console.log(singlePackResult(JSON.parse(readFileSync(process.argv[1], "utf8"))).filename);
+          ' "$pack_dir/pack.json")"
 
           install_dir="$(mktemp -d "$RUNNER_TEMP/learning-os-install.XXXXXX")"
           node -e '

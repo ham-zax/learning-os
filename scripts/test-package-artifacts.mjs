@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  singlePackResult,
   compiledPackageProblems,
   expectedCompiledFiles,
   packageResourceProblems,
@@ -97,4 +98,17 @@ test("missing resources include both transports, indexed curricula, and teacher 
   assert.ok(missing.includes("docs/first-use.md"));
   assert.ok(missing.includes("docs/operations.md"));
   assert.equal(missing.filter((path) => /^knowledge\/[^/]+\/manifest\.json$/.test(path)).length, 9);
+});
+
+test("pack reports identify one tarball and retain private paths for rejection on npm 10–12", () => {
+  const pkg = { name: "learning-os", filename: "learning-os-0.1.0.tgz", files: [{ path: "data/profiles/private/tutor.db" }] };
+  for (const report of [[pkg], { "learning-os": pkg }]) {
+    const result = singlePackResult(report);
+    assert.equal(result.filename, pkg.filename);
+    assert.deepEqual(packageResourceProblems(result.files.map(file => file.path), []).forbidden, [pkg.files[0].path]);
+  }
+  for (const report of [null, [], [pkg, pkg], { "learning-os": pkg, other: pkg }, { other: pkg },
+    [{ ...pkg, files: [{}] }], [{ ...pkg, filename: "../learning-os-1.tgz" }]]) {
+    assert.throws(() => singlePackResult(report));
+  }
 });
