@@ -82,3 +82,13 @@ spawn the compiled runtime. Preserve the existing package and CI checks.
 The same run found test assertions that treated every teaching artifact as an
 exposure artifact. Tests now compare failure-state snapshots or follow exposure
 foreign keys. Future artifact tests must name the relationship they check.
+
+## Clarify which fields apply to each lifecycle action
+
+The [continuity replay](agent-plans/2026-12-12-teaching-continuity.md) exposed
+an extra retry. A teacher sent `expectedQuestionSeq` with `park`. The public
+schema lists the field, but the operation rejected that combination with
+`INVALID_ARGUMENT`. The next call reached the pending reconstruction guard.
+Propose identifying unsupported fields in the error and listing the fields
+for each action in the tool description. Keep the existing refusal and test
+that neither failed call changes the bookmark or the pending question.
