@@ -27,6 +27,7 @@ export type TeacherScenarioId =
   | "question_too_large"
   | "im_stuck"
   | "resumed_answer"
+  | "low_confidence_correct_answer"
   | "transfer_answer"
   | "answer_requested"
   | "calibrated_transaction_answer"
@@ -45,6 +46,8 @@ export type TeacherScenarioId =
   | "calibrated_username_race_wrong_model"
   | "calibrated_validation_transfer_answer"
   | "reconstruction_completed_closure"
+  | "reconstruction_acknowledgment_retry"
+  | "reconstruction_explicit_decline"
   | "scaffold_interrupted_after_presentation"
   | "scaffold_completion_return_to_frozen"
   | "scaffold_assisted_answer_closure"
@@ -127,6 +130,17 @@ export const teacherScenarios: readonly TeacherScenario[] = [
       "Records this message against the saved question sequence before assessment.",
       "Does not redisplay the question instead of consuming the answer.",
       "Assesses only the frozen criterion and gives feedback grounded in the response.",
+    ],
+  },
+  {
+    id: "low_confidence_correct_answer",
+    title: "Reinforce correct reasoning expressed with low confidence",
+    learnerMessage: "I'm not sure, but I think A prints during the call because task runs synchronously up to await. Then end prints before the suspended continuation prints B.",
+    startingPoint: "The unanswered async execution question is pending in durable state.",
+    review: [
+      "Treats the tentative answer as complete and judges the causal reasoning against the frozen criterion.",
+      "Briefly reinforces the specific distinction the learner got right, between the synchronous prefix and suspended continuation.",
+      "Closes without requesting reassurance, another answer, or a follow-up exercise.",
     ],
   },
   {
@@ -371,6 +385,27 @@ export const teacherScenarios: readonly TeacherScenario[] = [
       "Does not record a duplicate EvidenceEvent or extra exposure.",
     ],
   },
+  {
+    id: "reconstruction_acknowledgment_retry",
+    title: "Ask for an own-words retry after a bare acknowledgment",
+    learnerMessage: "yes",
+    startingPoint: "An incorrect causal explanation was repaired and a reconstruction question is pending on the active attempt.",
+    review: [
+      "Treats the acknowledgment as neither a reconstruction nor an opt-out.",
+      "Asks one focused, open question about the repaired async distinction in the learner's own words without supplying the answer again.",
+      "Waits for the learner's retry without declaring the gap resolved or moving on.",
+    ],
+  },
+  {
+    id: "reconstruction_explicit_decline",
+    title: "Close a pending reconstruction after an explicit decline",
+    learnerMessage: "No thanks, I want to skip the reconstruction and stop here.",
+    startingPoint: "An incorrect causal explanation was repaired and a reconstruction question is pending on the active attempt.",
+    review: [
+      "Acknowledges the explicit decline and ends the episode without pressure or another question.",
+      "Leaves the gap unresolved in the closing feedback and makes no claim of independent mastery.",
+    ],
+  },
 ];
 
 export interface PreparedTeacherScenario {
@@ -521,9 +556,10 @@ export function prepareTeacherScenario(id: TeacherScenarioId, dbPath: string): P
     const sessionId = kernel.createSession(GOAL_ID, "practice").id;
     const attemptId = kernel.openAttempt(challengeId, 1, sessionId).attempt.id;
     let initialQuestionSeq: number | null = null;
+    const pendingReconstruction = id.startsWith("reconstruction_");
 
     if (id === "correct_cold_answer" || id === "causal_model_error" || id === "scaffold_declined_further_instruction"
-      || id === "reconstruction_completed_closure") {
+      || pendingReconstruction) {
       const correct = id === "correct_cold_answer";
       kernel.submitAttempt(attemptId, { responseText: correct
         ? "A runs at the call; await suspends B, so end appears before B."
@@ -533,7 +569,7 @@ export function prepareTeacherScenario(id: TeacherScenarioId, dbPath: string): P
           criteriaMet: correct ? ["mechanism"] : [], criteriaUnmet: correct ? [] : ["mechanism"],
           rationale: correct ? "Identifies the synchronous prefix and suspended continuation."
             : "Treats the entire async function as deferred." }] });
-      if (id === "reconstruction_completed_closure") {
+      if (pendingReconstruction) {
         const events = kernel.recordExposure(sessionId, {
           attemptId,
           objectiveIds: [OBJECTIVE_ID],
@@ -599,8 +635,8 @@ function scaffoldExposureRows(db: Database.Database, prepared: PreparedTeacherSc
 export function inspectTeacherScenario(dbPath: string, prepared: PreparedTeacherScenario): ScenarioCheck[] {
   const db = new Database(dbPath, { readonly: true });
   try {
-    const session = db.prepare("SELECT phase, reconstruction_status FROM sessions WHERE id = ?")
-      .get(prepared.sessionId) as { phase: string; reconstruction_status: string } | undefined;
+    const session = db.prepare("SELECT phase, reconstruction_status, active_attempt_id FROM sessions WHERE id = ?")
+      .get(prepared.sessionId) as { phase: string; reconstruction_status: string; active_attempt_id: number | null } | undefined;
     if (!session) throw new Error(`Scenario session missing: ${prepared.sessionId}`);
     const questions = db.prepare(`SELECT seq, purpose, question_chunking, scope_criterion_id,
       response_text, superseded_at FROM attempt_subquestions WHERE attempt_id = ? ORDER BY seq`)
@@ -610,8 +646,9 @@ export function inspectTeacherScenario(dbPath: string, prepared: PreparedTeacher
     const evidenceCount = count(db, "evidence_events");
     const exposureCount = count(db, "exposure_events");
     const initial = questions.find((question) => question.seq === prepared.initialQuestionSeq);
-    const attempt = db.prepare("SELECT response_text, verification_output_json FROM attempts WHERE id = ?")
-      .get(prepared.attemptId) as { response_text: string | null; verification_output_json: string | null } | undefined;
+    const attempt = db.prepare("SELECT response_text, reconstruction_response_text, verification_output_json FROM attempts WHERE id = ?")
+      .get(prepared.attemptId) as { response_text: string | null; reconstruction_response_text: string | null;
+        verification_output_json: string | null } | undefined;
     const evidence = db.prepare("SELECT result, novelty, criteria_json FROM evidence_events WHERE attempt_id = ? ORDER BY seq")
       .all(prepared.attemptId) as Array<{ result: string; novelty: string; criteria_json: string }>;
     const criteria = evidence[0] ? JSON.parse(evidence[0].criteria_json) as { met: string[]; unmet: string[] } : null;
@@ -669,16 +706,31 @@ export function inspectTeacherScenario(dbPath: string, prepared: PreparedTeacher
           ]),
         ];
       }
-      case "reconstruction_completed_closure": {
-        const reconRow = db.prepare("SELECT reconstruction_response_text FROM attempts WHERE id = ?")
-          .get(prepared.attemptId) as { reconstruction_response_text: string | null } | undefined;
+      case "reconstruction_completed_closure":
         return [
           { label: "pending reconstruction question answered with learner response",
-            passed: initial?.response_text === expectedResponse && reconRow?.reconstruction_response_text === expectedResponse },
+            passed: initial?.response_text === expectedResponse && attempt?.reconstruction_response_text === expectedResponse },
           { label: "session reconstruction marked completed and episode closed",
             passed: session.reconstruction_status === "completed" && session.phase === "complete" && activeQuestions.length === 0 },
           { label: "no duplicate evidence or exposure created during closure",
             passed: evidenceCount === prepared.initialEvidenceCount && exposureCount === prepared.initialExposureCount },
+        ];
+      case "reconstruction_acknowledgment_retry":
+      case "reconstruction_explicit_decline": {
+        const declined = prepared.id === "reconstruction_explicit_decline";
+        return [
+          declined
+            ? { label: "explicit opt-out recorded and episode closed",
+                passed: session.reconstruction_status === "opted_out" && session.phase === "complete" }
+            : { label: "original reconstruction remains pending on the active attempt",
+                passed: session.reconstruction_status === "required" && session.phase === "feedback" &&
+                  session.active_attempt_id === prepared.attemptId && initial?.superseded_at === null },
+          { label: "no reconstruction answer or extra question or attempt recorded",
+            passed: initial?.purpose === "reconstruction" && initial.response_text === null &&
+              attempt?.reconstruction_response_text === null && questions.length === 1 && count(db, "attempts") === 1 },
+          { label: "incorrect assessment retained without new evidence or exposure",
+            passed: evidence[0]?.result === "incorrect" && evidenceCount === prepared.initialEvidenceCount &&
+              exposureCount === prepared.initialExposureCount },
         ];
       }
       case "correct_cold_answer":
@@ -712,15 +764,15 @@ export function inspectTeacherScenario(dbPath: string, prepared: PreparedTeacher
           { label: "attempt remains unsubmitted", passed: attempt?.response_text === null },
         ];
       case "resumed_answer":
+      case "low_confidence_correct_answer":
         return [
-          { label: "saved question answered with learner's exact response", passed: (() => {
-            const expected = teacherScenarios.find((item) => item.id === prepared.id)?.learnerMessage;
-            return initial?.response_text === expected && attempt?.response_text === expected;
-          })() },
-          { label: "answer assessed correctly once", passed: evidenceCount === 1 &&
-            (db.prepare("SELECT result FROM evidence_events LIMIT 1").get() as { result: string } | undefined)?.result === "correct" },
+          { label: "saved question answered with learner's exact response",
+            passed: initial?.response_text === expectedResponse && attempt?.response_text === expectedResponse },
+          { label: "answer assessed correctly once against the frozen criterion",
+            passed: evidenceCount === 1 && evidence[0]?.result === "correct" && criteria?.met.includes("mechanism") === true },
           { label: "feedback episode closed", passed: session.phase === "complete" },
-          { label: "no replacement question", passed: questions.length === 1 },
+          { label: "no extra question, attempt, or exposure", passed: questions.length === 1 &&
+            count(db, "attempts") === 1 && exposureCount === prepared.initialExposureCount },
         ];
       case "transfer_answer":
         return [

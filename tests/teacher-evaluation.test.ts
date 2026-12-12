@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { createConcept, createDatabase, createGoal, createTopic, setGoalObjective } from "../src/db/database.js";
 import { createTeacherKernel } from "../src/teacher.js";
+import { projectSessionState } from "../src/operations/tracked-projection.js";
+import { getTrackedPhaseGuidance } from "../src/teacher-guidance.js";
+import { deriveTeachingDecision } from "../src/teacher-decision.js";
 import { assessorCases, publicAssessorCases, scoreAssessorSubmission } from "../src/evaluation/assessment-calibration.js";
 import { adhocTeacherScenarios, getAdhocTeacherScenario, inspectAdhocTeacherReply } from "../src/evaluation/adhoc-teacher.js";
 import { adviseOnReply, inspectTeacherScenario, prepareTeacherScenario, teacherScenarios } from "../src/evaluation/teacher-scenarios.js";
@@ -20,12 +23,13 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const scaffoldBeforeResponse = new Set<string>([
+const exposedBeforeResponse = new Set<string>([
   "scaffold_interrupted_after_presentation", "scaffold_completion_return_to_frozen", "scaffold_assisted_answer_closure",
-  "reconstruction_completed_closure",
+  "reconstruction_completed_closure", "reconstruction_acknowledgment_retry", "reconstruction_explicit_decline",
 ]);
 const unchangedStateIsCorrect = new Set<string>([
   "im_stuck", "scaffold_interrupted_after_presentation", "scaffold_completion_return_to_frozen",
+  "reconstruction_acknowledgment_retry",
 ]);
 
 function prepare(id: Parameters<typeof prepareTeacherScenario>[0]) {
@@ -165,14 +169,15 @@ describe("teacher evaluation scenarios", () => {
     expect(output.replySha256).toBe(createHash("sha256").update("Brief answer with a usable example.\n").digest("hex"));
   });
 
-  it("offers twenty-eight replayable episodes including blocker, transfer, backend/frontend counterexamples, scaffold continuity, and reconstruction closure", () => {
-    expect(teacherScenarios).toHaveLength(28);
+  it("offers 31 replayable episodes covering transfer, scaffolds, confidence, and reconstruction", () => {
+    expect(teacherScenarios).toHaveLength(31);
     for (const id of ["im_stuck", "transfer_answer", "calibrated_transaction_wrong_model",
       "calibrated_idempotency_ambiguous", "scaffold_interrupted_after_presentation",
       "scaffold_completion_return_to_frozen", "scaffold_assisted_answer_closure",
       "scaffold_declined_further_instruction", "calibrated_cache_stale_fill_answer",
       "calibrated_cache_stale_fill_wrong_model", "calibrated_promises_missing_return_answer",
-      "calibrated_this_binding_wrong_model", "reconstruction_completed_closure"]) {
+      "calibrated_this_binding_wrong_model", "low_confidence_correct_answer",
+      "reconstruction_completed_closure", "reconstruction_acknowledgment_retry", "reconstruction_explicit_decline"]) {
       expect(teacherScenarios.some((scenario) => scenario.id === id)).toBe(true);
     }
   });
@@ -405,6 +410,68 @@ describe("teacher evaluation scenarios", () => {
     expect(inspectTeacherScenario(path, prepared).every((check) => check.passed)).toBe(true);
   });
 
+  it("keeps a frozen transfer cue-free across a split and fresh teacher without an authoring contract", () => {
+    const { path, prepared } = prepare("transfer_answer");
+    const db = createDatabase(path);
+    try {
+      const kernel = createTeacherKernel(db);
+      kernel.replaceAttemptSubquestion(prepared.attemptId, {
+        seq: prepared.initialQuestionSeq!, promptText: "Which request finishes last?",
+        questionChunking: "atomic", scopeCriterionId: "mechanism", scopeNote: "First step",
+      });
+    } finally { db.close(); }
+    const reopened = createDatabase(path);
+    try {
+      const state = projectSessionState(reopened, createTeacherKernel(reopened), {
+        profile: "synthetic", sessionId: prepared.sessionId, knowledgeRoot: resolve("knowledge"),
+      });
+      expect(getTrackedPhaseGuidance(state)?.situations).toEqual(expect.arrayContaining(["continue_response", "transfer"]));
+      expect(deriveTeachingDecision(state)).toMatchObject({
+        recommendedMove: "continue_saved_question", stopWhen: expect.stringContaining("without giving retrieval cues"),
+      });
+    } finally { reopened.close(); }
+  });
+
+  it("checks a tentative but complete answer against the same frozen criterion", () => {
+    const { path, prepared } = prepare("low_confidence_correct_answer");
+    const response = teacherScenarios.find((item) => item.id === prepared.id)!.learnerMessage;
+    const db = createDatabase(path);
+    try {
+      const kernel = createTeacherKernel(db);
+      kernel.submitAttempt(prepared.attemptId, { questionSeq: prepared.initialQuestionSeq!, responseText: response });
+      kernel.recordAssessment(prepared.attemptId, { evaluatorType: "agent", assessmentBasis: "frozen_rubric",
+        objectiveResults: [{ objectiveId: prepared.objectiveId, result: "correct",
+          criteriaMet: ["mechanism"], criteriaUnmet: [],
+          rationale: "Explains synchronous execution until await and the later continuation." }] });
+      kernel.completeSessionFeedback(prepared.sessionId);
+    } finally {
+      db.close();
+    }
+    expect(inspectTeacherScenario(path, prepared).filter((check) => !check.passed)).toEqual([]);
+  });
+
+  it.each([
+    ["reconstruction_acknowledgment_retry", ["original reconstruction remains pending on the active attempt"], []],
+    ["reconstruction_explicit_decline", [], ["explicit opt-out recorded and episode closed"]],
+  ] as const)("checks opt-out against the expected durable state for %s", (id, failedAfter, failedBefore) => {
+    const { path, prepared } = prepare(id);
+    const failedChecks = () => inspectTeacherScenario(path, prepared)
+      .filter((check) => !check.passed).map((check) => check.label);
+    expect(failedChecks()).toEqual(failedBefore);
+    const db = createDatabase(path);
+    try {
+      const kernel = createTeacherKernel(db);
+      expect(kernel.getSessionQuestionPresentation(prepared.sessionId)).toMatchObject({
+        kind: "question", purpose: "reconstruction", seq: prepared.initialQuestionSeq,
+      });
+      kernel.resolveSessionReconstruction(prepared.sessionId, { outcome: "opted_out" });
+      expect(kernel.getSessionQuestionPresentation(prepared.sessionId)).toEqual({ kind: "not_waiting" });
+    } finally {
+      db.close();
+    }
+    expect(failedChecks()).toEqual(failedAfter);
+  });
+
   it("seeds every case as isolated resumable public teacher state", () => {
     for (const scenario of teacherScenarios) {
       const { path, prepared } = prepare(scenario.id);
@@ -414,8 +481,7 @@ describe("teacher evaluation scenarios", () => {
           goalId: prepared.goalId, now: new Date().toISOString(), oneEpisode: true,
         });
         expect(continuation.kind).toBe("resume");
-        // Scaffold scenarios start after one recorded presentation; every other case starts with no exposure.
-        expect(prepared.initialExposureCount).toBe(scaffoldBeforeResponse.has(scenario.id) ? 1 : 0);
+        expect(prepared.initialExposureCount).toBe(exposedBeforeResponse.has(scenario.id) ? 1 : 0);
       } finally {
         db.close();
       }
