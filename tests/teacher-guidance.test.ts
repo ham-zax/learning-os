@@ -33,7 +33,7 @@ describe("shared teaching contract", () => {
   it("uses the authoritative packaged bytes and version", () => {
     const doc = readFileSync(new URL("../skills/learning-os-teacher/references/shared-teaching-contract.md", import.meta.url));
     expect(teachingContractSha256).toBe(createHash("sha256").update(doc).digest("hex"));
-    expect(teachingContractVersion).toBe("1.4.1");
+    expect(teachingContractVersion).toBe("1.5.0");
     const answerCoverage = getTeachingGuidance("answer_coverage").rules.join(" ");
     expect(answerCoverage).toContain("single-criterion atomic split");
     expect(answerCoverage).toContain("Never credit an undemonstrated required point");
@@ -146,15 +146,14 @@ describe("shared teaching contract", () => {
 
       if (effectiveQuestioning === "none") {
         expect(directive, route).toContain("Explain directly at the requested pace and depth without quizzing or asking teaching questions");
-        expect(directive, route).not.toMatch(/inference question|guided inference|prematurely|after two misses/i);
+        expect(directive, route).not.toMatch(/inference question|reasoning question|prematurely|after two misses/i);
       } else {
         expect(directive, route).toContain("stop questioning immediately. Complete the explanation at the requested pace and depth");
         if (effectiveQuestioning === "guided") {
-          expect(directive, route).toContain("Ask one inference question at a time without revealing the answer prematurely");
+          expect(directive, route).toContain("Ask one reasoning or inference question at a time without revealing the answer prematurely");
           expect(directive, route).toContain("when the missing link is obvious or after two misses on the same step");
         } else {
-          expect(directive, route).toContain("Explain directly by default. Use guided inference only if the learner opts in.");
-          expect(directive, route).not.toMatch(/inference question|prematurely|after two misses/i);
+          expect(directive, route).toContain("Narrow lookups: answer directly. Conceptual topics or summaries: ask one reasoning question in the learner's own words before advancing; teach directly on a gap or two misses.");
         }
       }
     }

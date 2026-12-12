@@ -570,12 +570,12 @@ export function buildPublicToolCatalog(configuredRepos: readonly string[] = []):
   return [
     {
       name: "teach_topic",
-      description: "One-off conceptual teaching across any subject without accessing tracked learner databases.",
+      description: "Adaptive non-tracked teaching across any subject. Omit modeHint, questioning, pace, and depth unless the learner explicitly requests direct explanation, no questions, or a specific pace/depth.",
       inputSchema: toPublicInputSchema(TeachTopicSchema),
     },
     {
       name: "teach_codebase",
-      description: `Inspect pinned source excerpts from an approved local repository.${repoHint}`,
+      description: `Inspect pinned source excerpts from an approved local repository; omit preference overrides unless explicitly requested.${repoHint}`,
       inputSchema: toPublicInputSchema(TeachCodebaseSchema),
     },
     {

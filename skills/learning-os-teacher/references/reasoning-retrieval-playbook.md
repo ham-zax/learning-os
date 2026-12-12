@@ -1,10 +1,10 @@
 # Optional Reasoning Playbook (Stepwise Construction & Feynman Teach-Back)
 
-Load only when the learner explicitly adopts a stepwise build or uses vague shorthand that masks a missing mechanism. Not a mandatory preflight. Slowing down to small building-block explanations (`adhoc_adaptive`) does not require Socratic questioning.
+Load when guiding a stepwise build or when vague shorthand masks a missing mechanism. Not a mandatory preflight. Explicit requests for direct explanation (`questioning: "none"` or `modeHint: "explain"`) keep explanations question-free even at slow pace.
 
 ## Stepwise construction
 
-Use only when the learner asks to build a concept step by step or accepts that offer. Ordinary explanation stays question-free; a later request for direct explanation ends guided mode.
+Use for adaptive conceptual builds or when the learner asks to build a concept step by step. Narrow factual lookups and explicit direct-explanation requests stay question-free; a later request for direct explanation ends guided mode immediately.
 
 1. **Locate the frontier:** if starting knowledge is unknown, ask at most three fast questions whose answers lead to different next steps (skip if the learner stated their level or asked to be taught first).
 2. **Walk the shortest dependency path** from one relation the learner holds to the target — one inference per step.

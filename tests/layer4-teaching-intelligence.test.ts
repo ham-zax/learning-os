@@ -195,7 +195,7 @@ function domainNeutral(result: unknown) {
 function noQuiz(lines: string[]) {
   const text = lines.join("\n");
   expect(text).toMatch(/explain directly[^\n]*without quizzing or asking teaching questions/i);
-  expect(text).not.toMatch(/guided inference|inference question|stop questioning immediately/i);
+  expect(text).not.toMatch(/guided inference|inference question|reasoning question|stop questioning immediately/i);
 }
 
 async function recommend(runtime: LearningOsRuntime, deliveryContext = "practice") {
@@ -238,11 +238,11 @@ describe("Layer 4 canonical teaching intelligence", () => {
             } else {
               expect(text).toMatch(/stop questioning immediately/i);
               if (effectiveQuestioning === "guided") {
-                expect(text).toMatch(/ask one inference question at a time without revealing the answer prematurely/i);
+                expect(text).toMatch(/ask one reasoning or inference question at a time without revealing the answer prematurely/i);
                 expect(text).toMatch(/switch to direct teaching[^\n]*after two misses on the same step/i);
               } else {
-                expect(text).toMatch(/explain directly by default\. use guided inference only if the learner opts in/i);
-                expect(text).not.toMatch(/ask one inference question/i);
+                expect(text).toMatch(/narrow lookups: answer directly\. conceptual topics or summaries: ask one reasoning question in the learner's own words before advancing/i);
+                expect(text).toMatch(/teach directly on a gap or two misses/i);
               }
             }
           }

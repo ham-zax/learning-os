@@ -531,7 +531,7 @@ try{await r.callTool('study_onboard',${JSON.stringify(confirmed)});}catch(e){con
     expect(tools.study_respond).toMatch(/verbatim/i);
     expect(tools.study_respond).toMatch(/Feynman/i);
     expect(tools.study_assess).toMatch(/claimObservations/i);
-    expect(teachingContractVersion).toBe("1.4.1");
+    expect(teachingContractVersion).toBe("1.5.0");
 
     const onboardPreview = await runtime.callTool("study_onboard", { action: "propose", ...plan() });
     expect(onboardPreview.confirmationGuidance).toMatch(/explicit learner approval/i);

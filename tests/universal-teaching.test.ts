@@ -66,7 +66,7 @@ describe("Universal teaching consolidation", () => {
 
   describe("Authoritative teaching contract and directive assembly", () => {
     it("loads slices and ad-hoc directives from the single canonical Core contract", () => {
-      expect(teachingContractVersion).toBe("1.4.1");
+      expect(teachingContractVersion).toBe("1.5.0");
       expect(teachingContractSha256).toMatch(/^[a-f0-9]{64}$/);
       expect(getTeachingContractSlice("unknown_situation")).toEqual([]);
       expect(getTeachingContractSlice("adhoc_source_privacy").length).toBeGreaterThan(0);
@@ -151,7 +151,7 @@ describe("Universal teaching consolidation", () => {
       expect(missing.teachingPreferences).toEqual({
         modeHint: "explain", questioning: "guided", pace: "standard", depth: "standard",
       });
-      expect(missing.teachingDirective.join(" ")).toContain("Ask one inference question at a time");
+      expect(missing.teachingDirective.join(" ")).toContain("Ask one reasoning or inference question at a time");
     });
   });
 
