@@ -6,10 +6,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createLearningOsRuntime, type LearningOsRuntime } from "../src/runtime.js";
-import { getActiveProfile, listProfiles, openProfileDatabase } from "../src/profile/index.js";
+import { backupLearnerStore, getActiveProfile, listProfiles, openProfileDatabase } from "../src/profile/index.js";
 import { getGoalSummary, getTopicSummary } from "../src/state.js";
 import { getObjectiveProjection } from "../src/kernel/foundation.js";
 import { taskSurface } from "../src/kernel/task-identity.js";
+import { handleJsonRpcMessage } from "../src/mcp-server.js";
+import { readPinnedBlobExcerpt, retrieveCodebaseExcerpts } from "../src/knowledge/source-access.js";
+import { createReposConfigReader, loadReposConfig } from "../src/runtime-config.js";
+import { teachingContractVersion } from "../src/teacher-guidance.js";
 
 const project = fileURLToPath(new URL("..", import.meta.url));
 const now = "2026-12-11T09:00:00Z";
@@ -291,5 +295,217 @@ try{await r.callTool('study_onboard',${JSON.stringify(confirmed)});}catch(e){con
     expect(child.status, child.stderr).toBe(0); expect(child.stdout).toContain("EIO");
     expect(rows("SELECT id FROM goals")).toHaveLength(1);
     expect(await start().callTool("study_onboard", confirmed)).toMatchObject({ alreadyApplied: true, selectedProfile: "learner" });
+  });
+
+  it("blocks closed and non-owning runtime handles from mutating profile selection (F4)", async () => {
+    const first = start();
+    await first.callTool("study_onboard", await confirmation(first, {
+      ...plan(),
+      target: { mode: "create_profile", id: "alpha", displayName: "Alpha" },
+    }));
+    await first.callTool("study_onboard", await confirmation(first, {
+      ...plan(),
+      target: { mode: "create_profile", id: "beta", displayName: "Beta" },
+    }));
+    await first.callTool("study_profile", { action: "select", profile: "alpha" });
+    const registryPath = join(dataDir, "profiles", "registry.json");
+    const registryBefore = readFileSync(registryPath);
+    first.close();
+
+    const owner = start();
+    expect(() => first.profiles.select({ profile: "beta" })).toThrowError(expect.objectContaining({ code: "RUNTIME_CLOSED" }));
+    expect(() => first.profiles.list()).toThrowError(expect.objectContaining({ code: "RUNTIME_CLOSED" }));
+    expect(() => first.profiles.current()).toThrowError(expect.objectContaining({ code: "RUNTIME_CLOSED" }));
+    expect(() => first.profiles.goals({ profile: "alpha" })).toThrowError(expect.objectContaining({ code: "RUNTIME_CLOSED" }));
+    expect(readFileSync(registryPath)).toEqual(registryBefore);
+    expect(await owner.callTool("study_profile", { action: "current" })).toMatchObject({ activeProfile: { id: "alpha" } });
+
+    const deferred = start({ deferTrackedStartup: true });
+    expect(() => deferred.profiles.select({ profile: "beta" })).toThrowError(expect.objectContaining({ code: "INTENT_STORE_LOCKED" }));
+    expect(readFileSync(registryPath)).toEqual(registryBefore);
+    expect(getActiveProfile({ dataDir })?.id).toBe("alpha");
+  });
+
+  it("recovers interrupted existing-profile selection on replay without overriding later deliberate switches (F5)", async () => {
+    const setup = start();
+    await setup.callTool("study_onboard", await confirmation(setup, {
+      ...plan(),
+      target: { mode: "create_profile", id: "alpha", displayName: "Alpha" },
+    }));
+    await setup.callTool("study_onboard", await confirmation(setup, {
+      ...plan(),
+      target: { mode: "create_profile", id: "beta", displayName: "Beta" },
+    }));
+    await setup.callTool("study_profile", { action: "select", profile: "beta" });
+
+    const existingPlan = {
+      topic: "Monetary Policy",
+      now,
+      target: { mode: "existing_profile", profileId: "alpha" },
+      intake: {
+        targetOutcome: "Explain inflation and interest rates",
+        purpose: "long_term_mastery",
+        availability: { minutesPerDay: 20, daysPerWeek: 3 },
+        mustCover: [{ label: "Inflation", custom: true }],
+      },
+    };
+    const confirmed = { ...(await confirmation(setup, existingPlan)), selectProfile: true };
+    setup.close();
+
+    const registryPath = join(dataDir, "profiles", "registry.json");
+    const script = join(root, "existing-selection-fault.mjs");
+    writeFileSync(script, `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module'; const original=fs.renameSync;
+fs.renameSync=function(from,to){if(to===${JSON.stringify(registryPath)})throw Object.assign(Error('Synthetic registry rename failure'),{code:'EIO'});return original(from,to);};syncBuiltinESMExports();
+const {createLearningOsRuntime}=await import(${JSON.stringify(pathToFileURL(join(project, "src/runtime.ts")).href)});
+const r=createLearningOsRuntime(${JSON.stringify({ dataDir, knowledgeRoot, reposConfig, env: {}, coreRevision: "oracle-fixes" })});
+try{await r.callTool('study_onboard',${JSON.stringify(confirmed)});}catch(e){console.log(e.code);}finally{r.close();}`);
+    const child = spawnSync(process.execPath, ["--import", "tsx", script], { cwd: project, encoding: "utf8" });
+    expect(child.status, child.stderr).toBe(0);
+    expect(child.stdout).toContain("EIO");
+    expect(getActiveProfile({ dataDir })?.id).toBe("beta");
+    await expect(backupLearnerStore(join(root, "blocked-backup"), { dataDir })).rejects.toThrow(/incomplete/i);
+
+    const recovered = start();
+    const replayed = await recovered.callTool("study_onboard", confirmed);
+    expect(replayed).toMatchObject({ status: "provisioned", alreadyApplied: true, selectedProfile: "alpha" });
+    expect(getActiveProfile({ dataDir })?.id).toBe("alpha");
+    const alphaDb = openProfileDatabase("alpha", { dataDir });
+    try {
+      expect(alphaDb.prepare("SELECT id FROM goals").all()).toHaveLength(2);
+    } finally {
+      alphaDb.close();
+    }
+
+    // A later deliberate switch must not be overwritten when the old confirmation is replayed again.
+    await recovered.callTool("study_profile", { action: "select", profile: "beta" });
+    expect(getActiveProfile({ dataDir })?.id).toBe("beta");
+    const laterReplay = await recovered.callTool("study_onboard", confirmed);
+    expect(laterReplay).toMatchObject({ status: "provisioned", alreadyApplied: true, selectedProfile: "beta" });
+    expect(getActiveProfile({ dataDir })?.id).toBe("beta");
+    recovered.close();
+    await expect(backupLearnerStore(join(root, "clean-backup"), { dataDir })).resolves.toMatchObject({
+      manifest: { version: 1 },
+    });
+  });
+
+  it("aligns advertised per-action JSON Schemas with executable validation across multi-action tools (F6)", async () => {
+    const runtime = start();
+    const tools = runtime.getTools();
+    for (const tool of tools) {
+      expect(tool.inputSchema.type, tool.name).toBe("object");
+      expect(tool.inputSchema.additionalProperties, tool.name).toBe(false);
+    }
+    const branchOf = (toolName: string, key: "action" | "kind", val: string) => {
+      const schema = tools.find((t) => t.name === toolName)!.inputSchema as {
+        oneOf?: Array<{ properties: Record<string, unknown>; required?: string[]; additionalProperties?: boolean }>;
+      };
+      expect(Array.isArray(schema.oneOf), toolName).toBe(true);
+      const branch = schema.oneOf!.find((b) => (b.properties[key] as { const?: string })?.const === val);
+      expect(branch, `${toolName}:${val}`).toBeDefined();
+      return branch!;
+    };
+
+    expect(branchOf("study_profile", "action", "select").required).toEqual(["profile"]);
+    expect(branchOf("study_profile", "action", "list").properties).not.toHaveProperty("profile");
+    expect(branchOf("study_capture", "action", "list_repos").properties).not.toHaveProperty("profile");
+    expect(branchOf("study_capture", "action", "propose").required).toEqual(
+      expect.arrayContaining(["repo", "path", "title", "problem"]),
+    );
+    expect(branchOf("study_capture", "action", "propose").required).not.toContain("watchedFix");
+    expect(branchOf("study_respond", "action", "commit").required).toEqual(["responseText"]);
+    expect(branchOf("study_respond", "action", "commit").properties).not.toHaveProperty("followUpQuestion");
+    expect(branchOf("study_assist", "kind", "hint").required).toEqual(["level"]);
+    expect(branchOf("study_repair", "action", "repair").required).toEqual(["attemptId", "explanation"]);
+    expect(branchOf("study_lifecycle", "action", "reject").required).toEqual(
+      expect.arrayContaining(["attemptId", "reason", "defectScope", "detail"]),
+    );
+    expect(branchOf("study_notes", "action", "evidence_receipt").required).toEqual(["objectiveId"]);
+
+    const invalidCases: Array<[string, Record<string, unknown>]> = [
+      ["study_profile", { action: "select" }],
+      ["study_profile", { action: "list", profile: "learner" }],
+      ["study_capture", { action: "propose" }],
+      ["study_capture", { action: "list_repos", profile: "learner" }],
+      ["study_respond", { action: "commit", attemptId: 1, expectedQuestionSeq: 1 }],
+      ["study_respond", { action: "commit", attemptId: 1, expectedQuestionSeq: 1, responseText: "ok", followUpQuestion: "extra" }],
+      ["study_assist", { kind: "hint", attemptId: 1 }],
+      ["study_repair", { action: "repair", attemptId: 1 }],
+      ["study_lifecycle", { action: "reject", attemptId: 1 }],
+      ["study_notes", { action: "evidence_receipt" }],
+    ];
+    for (const [name, args] of invalidCases) {
+      const resp = await handleJsonRpcMessage({
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+      }, runtime);
+      const payload = JSON.parse(((resp?.result as { content: Array<{ text: string }> }).content[0]!).text);
+      expect(resp?.result, `${name}:${JSON.stringify(args)}`).toMatchObject({ isError: true });
+      expect(payload.code, `${name}:${JSON.stringify(args)}`).toBe("INVALID_ARGUMENT");
+    }
+  });
+
+  it("rejects case-colliding repository identifiers consistently at config load and lookup (F9)", async () => {
+    const entry = reposConfig.repos.Mercury!;
+    for (const colliding of [
+      { repos: { mercury: entry, Mercury: entry } },
+      { repos: { Mercury: entry, mercury: entry } },
+    ]) {
+      const configPath = join(root, `repos-${Object.keys(colliding.repos).join("-")}.json`);
+      writeFileSync(configPath, JSON.stringify(colliding));
+      expect(() => loadReposConfig(configPath)).toThrowError(expect.objectContaining({ code: "INVALID_CONFIG" }));
+      expect(() => createReposConfigReader({ reposConfig: colliding })).toThrowError(expect.objectContaining({ code: "INVALID_CONFIG" }));
+      expect(() => start({ reposConfig: colliding })).toThrowError(expect.objectContaining({ code: "INVALID_CONFIG" }));
+
+      for (const query of ["mercury", "Mercury", "MERCURY"]) {
+        expect(await readPinnedBlobExcerpt({ reposConfig: colliding, repo: query, path: "src/balance.ts" }))
+          .toMatchObject({ status: "error", code: "AMBIGUOUS_REPO" });
+        expect(await retrieveCodebaseExcerpts({ reposConfig: colliding, repo: query, focusPath: "src/balance.ts", question: "Explain balance." }))
+          .toMatchObject({ status: "needs_source", reason: expect.stringMatching(/more than one repository/i) });
+      }
+    }
+
+    // Unique registration preserves case-insensitive lookup.
+    expect(await retrieveCodebaseExcerpts({ reposConfig, repo: "mercury", focusPath: "src/balance.ts", question: "Explain balance." }))
+      .toMatchObject({ status: "ok", repo: "Mercury" });
+  });
+
+  it("surfaces consent, watchedFix, verbatim/observation, and Feynman clarify guidance without initialize instructions", async () => {
+    const runtime = start();
+    const tools = Object.fromEntries(runtime.getTools().map((tool) => [tool.name, tool.description]));
+    expect(tools.study_onboard).toMatch(/explicit learner approval/i);
+    expect(tools.study_capture).toMatch(/watchedFix=true/i);
+    expect(tools.study_capture).toMatch(/approval/i);
+    expect(tools.study_respond).toMatch(/verbatim/i);
+    expect(tools.study_respond).toMatch(/Feynman/i);
+    expect(tools.study_assess).toMatch(/claimObservations/i);
+    expect(teachingContractVersion).toBe("1.4.1");
+
+    const onboardPreview = await runtime.callTool("study_onboard", { action: "propose", ...plan() });
+    expect(onboardPreview.confirmationGuidance).toMatch(/explicit learner approval/i);
+    const learner = await runtime.callTool("study_onboard", await confirmation(runtime));
+
+    const capturePreview = await runtime.callTool("study_capture", {
+      action: "propose",
+      profile: "learner",
+      goalId: learner.goalId,
+      repo: "Mercury",
+      path: "src/balance.ts",
+      title: "Opening balance",
+      problem: "Explain why opening parameter is ignored.",
+    });
+    expect(capturePreview.confirmationGuidance).toMatch(/explicit learner approval/i);
+    expect(capturePreview.confirmationGuidance).toMatch(/watchedFix=true/i);
+
+    const opened = await open(runtime, learner.goalId as string, "Explain opportunity cost.", 0, { familyId: "opp-cost" });
+    expect((opened.teachingGuidance as { situations: string[] }).situations).not.toContain("feynman_clarify");
+    const clarified = await runtime.callTool("study_respond", {
+      profile: "learner",
+      goalId: learner.goalId,
+      action: "clarify",
+      attemptId: opened.receipt.attemptId,
+      expectedQuestionSeq: opened.state.currentQuestionSeq,
+      responseText: "It is what you give up.",
+      followUpQuestion: "Specifically which alternative determines the cost?",
+    });
+    expect((clarified.teachingGuidance as { situations: string[] }).situations).toContain("feynman_clarify");
   });
 });

@@ -132,7 +132,10 @@ export interface TrackedGuidanceInput {
  * Single authoritative tracked-phase guidance composer. Returns only the rules
  * needed for the active tracked phase without relying on earlier tool turns.
  */
-export function getTrackedPhaseGuidance(state: TrackedGuidanceInput | null | undefined) {
+export function getTrackedPhaseGuidance(
+  state: TrackedGuidanceInput | null | undefined,
+  options: { clarified?: boolean } = {},
+) {
   if (!state) return undefined;
   switch (state.phase) {
     case "recommendation":
@@ -140,12 +143,23 @@ export function getTrackedPhaseGuidance(state: TrackedGuidanceInput | null | und
         "challenge_authoring",
         ...(state.pedagogy?.stage ? [state.pedagogy.stage] : []),
       );
-    case "awaiting_response":
+    case "awaiting_response": {
+      const mode = state.deliveryContext ?? "practice";
+      if (options.clarified && mode !== "interview" && mode !== "mock") {
+        return getTeachingGuidance(
+          "answer_coverage",
+          "feynman_clarify",
+          "learner_signals",
+          "capability_visuals",
+          ...(state.pedagogy?.stage ? [state.pedagogy.stage] : []),
+        );
+      }
       return getResponseGuidance(
-        state.deliveryContext ?? "practice",
+        mode,
         Boolean(state.designInterviewProbes),
         state.pedagogy?.stage,
       );
+    }
     case "awaiting_assessment":
       return getTeachingGuidance("assessment_integrity");
     case "feedback_repair":

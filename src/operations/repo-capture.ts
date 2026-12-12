@@ -37,12 +37,14 @@ function validLineOrder({ startLine, endLine }: { startLine?: number; endLine?: 
 }
 
 const lineOrderIssue = { path: ["endLine"], message: "The end line must be at or after the start line." };
-export const RepoCaptureProposeSchema = z.object(captureFields).strict().refine(validLineOrder, lineOrderIssue);
-export const RepoCaptureConfirmSchema = z.object({
+export const RepoCaptureProposeObjectSchema = z.object(captureFields).strict();
+export const RepoCaptureConfirmObjectSchema = z.object({
   ...captureFields,
   confirmationToken: z.string().regex(/^[a-f0-9]{64}$/u),
   confirmed: z.boolean(),
-}).strict().refine(validLineOrder, lineOrderIssue);
+}).strict();
+export const RepoCaptureProposeSchema = RepoCaptureProposeObjectSchema.refine(validLineOrder, lineOrderIssue);
+export const RepoCaptureConfirmSchema = RepoCaptureConfirmObjectSchema.refine(validLineOrder, lineOrderIssue);
 
 type CaptureInput = z.infer<typeof RepoCaptureProposeSchema>;
 type PinnedSource = Extract<Awaited<ReturnType<typeof readPinnedBlobExcerpt>>, { status: "ok" }>;
@@ -154,6 +156,7 @@ export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApp
       return {
         status: "ready_for_confirmation" as const,
         confirmationRequired: true as const,
+        confirmationGuidance: "Present this capture proposal and wait for explicit learner approval before calling study_capture(action='confirm', confirmed=true); set watchedFix=true if the learner already saw the fix.",
         ...(profileId === null ? { profileResolution: "profile_required" as const } : {}),
         ...captureDetails(input, source, profileId, goalId, JSON.stringify(config.repos[source.repo])),
         nextAction: "confirm_capture" as const,
