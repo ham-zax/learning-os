@@ -2,7 +2,9 @@
 
 Status: proposed design plus read-only reporting tooling. **No pilot has been run.** Passing software tests shows the report is computed as described; it does not show that any teaching policy improves learning. The delayed follow-up is a human, time-dependent step.
 
-This implements the "run a bounded learning-outcome pilot" milestone in [scaffold-fading-pilot.md](scaffold-fading-pilot.md), following [pedagogy-priorities.md](research/pedagogy-priorities.md). Existing dogfood counts (`metrics`) describe activity, not teaching effectiveness.
+This document owns the **read-only reporting tool (`eval:teacher -- outcomes`), manifest v1 schema, and metric definitions** for Track B comparisons, implementing the measurement milestone in [scaffold-fading-pilot.md](scaffold-fading-pilot.md) (implemented scaffold runtime contract) after [pedagogy-priorities.md](research/pedagogy-priorities.md) (initial research note). Existing dogfood counts (`metrics`) describe activity, not teaching effectiveness.
+
+See the [teaching effectiveness plan](agent-plans/2026-12-12-teaching-effectiveness-plan.md) for the research synthesis and Track A vs. Track B roadmap, and the [Track B pilot runbook](research/teaching-effectiveness-pilot.md) for the controlled study procedure, Phase 0 rehearsal record, and denominator-safe reporting.
 
 ## Question and conditions
 
@@ -22,7 +24,7 @@ Everything else is held constant: teacher, delivery context, objective family di
 - **Baseline.** Before teaching, give an equivalent unseen task per objective. Use the existing frozen-challenge flow so the result is an ordinary evidence event with no help.
 - **Delayed task.** After roughly one week, give a different unseen task from the same task form and difficulty. Never reuse the baseline or teaching code. Follow-up timing is a pilot choice, not an FSRS replacement; the scheduler continues to own review.
 - **Frozen rubrics.** Write and freeze each rubric (and, for executable tasks, the checking source) before teaching. Keep held-out task text outside `knowledge/` so normal curriculum discovery, packaging and scaffold lookup never expose it.
-- **Study time.** Record `activeTimeSeconds` when submitting each study attempt. Keep total study time comparable between conditions. Time that was not recorded stays unknown.
+- **Study time.** Reliable active-time capture on `study_assess` is a Track B prerequisite before running timed comparisons: today `study_assess` defaults `closeIfComplete` to `true` without accepting `activeTimeSeconds`, `skills/` does not instruct `closeIfComplete: false`, and an interruption before `close_feedback` auto-closes feedback on `study_resume` (`src/operations/tracked-projection.ts:635`), leaving `time_spent_seconds` as `NULL`. Follow the [rehearsal procedure](research/teaching-effectiveness-pilot.md#rehearse-the-delivery-path). Keep total study time comparable between conditions. Time that was not recorded stays unknown.
 - **Secondary measures** (read from existing records, not scored here): hint depth, reveal frequency, recurring misconception, return.
 
 ## Held-out materials

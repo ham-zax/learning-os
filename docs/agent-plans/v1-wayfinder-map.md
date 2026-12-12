@@ -1,8 +1,8 @@
 # Learning OS v1.0 — Wayfinder Map & Architecture Blueprint
 
-**Created:** 2026-12-11  
-**Current Live State:** `v0.6.0-1138c20c` (Core `c772732`, Contract `1.3.0` SHA-256 `899fdf2d...`, SQLite schema `24`) is live for personal use on `:3093`. Tuning and synthetic sweeps are closed.  
-**Runtime Code Status:** **FROZEN for 7 days** during the N=1 real study loop (Days 1–7). Implementation begins only after Day-7 evidence lands and Day-8 Round-2 decisions are locked.
+**Created:** 2026-12-11 · **Header reconciled:** 2026-12-12  
+**Current Live State:** `:3093` serves Core `049d55f` (Contract `1.4.1`, SQLite schema `24`; `main` at `cf8caa2`). *(The 2026-12-11 blueprint below was originally drafted against `v0.6.0-1138c20c` / Core `c772732` / Contract `1.3.0`; see Layer 4 and Layer 5 dispositions at the bottom for superseded milestones.)*  
+**Active Study Track:** Start with the lightweight 7-day personal study loop (Track A) on live `:3093` before running controlled comparisons or widening pedagogy; see the [teaching effectiveness plan](2026-12-12-teaching-effectiveness-plan.md) for Track A vs. Track B scope.
 
 ---
 
