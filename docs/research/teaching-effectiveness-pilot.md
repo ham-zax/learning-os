@@ -113,7 +113,7 @@ If help is requested on a check, provide it and record it before display. Preser
 
 ## 4. Report exactly what happened
 
-Copy the [version 1 manifest example](../learning-outcome-pilot.md#manifest) into private storage. Use one entry per learner and objective for the primary window with `studyTime.minimumCoverage` set to 1. Record a null follow-up until it exists. Set the intended date from the end of the relevant study block. Use a separate manifest for a later window. Keep richer details in a separate private sheet, since the schema rejects extra fields.
+Copy the [version 1 manifest example](../learning-outcome-pilot.md#manifest) into private storage. Use one entry per learner and objective for the primary window with `studyTime.minimumCoverage` set to 1. Record a null follow-up until it exists. Set the intended timestamp exactly seven days after the relevant study block ends. The default window then covers Days 6–8. For Day 28 use a separate manifest with explicit `followUpWindow` bounds for Days 25–31. Keep richer details in a separate private sheet, since the schema rejects extra fields.
 
 ```bash
 npm run -s eval:teacher -- list
@@ -121,7 +121,7 @@ npm run -s eval:teacher -- assessor-cases
 npm run -s eval:teacher -- outcomes /absolute/private/path/manifest.json
 ```
 
-The first two commands list development material. The third reads existing records. It performs no assignment, novelty audit, causal adjustment or seven-day eligibility filter. The operator must validate these separately.
+The first two commands list development material. The third reads existing records. It checks the supplied follow-up against the declared window. The operator still verifies assignment, first-attempt selection, study-end timestamps and novelty. It makes no causal adjustment.
 
 **Private sheet, one row per assigned objective (for Track B comparisons)**
 
@@ -138,7 +138,7 @@ Retain attempted assignments with no usable baseline in a screening log. The man
 ### Read three numbers together
 
 1. **Demonstrated independent success** — Count assigned objectives with a first, in-window, independently correct response meeting both criteria. Divide by all assigned objectives whose window has closed. Keep assignment fixed. This is a joint measure of returning and demonstrating the skill. Absence provides no demonstrated success and receives no numerical learning grade.
-2. **Performance when independently assessed** — Report counts by grade and the mean among independent, gradable, in-window first attempts. Use the report’s 1, 0.5 and 0 convention. Show raw baseline, follow-up, exact criterion breakdown and paired changes. The built-in mean may include out-of-window entries. Filter by the private sheet for the planned analysis.
+2. **Performance when independently assessed** — Report counts by grade and the mean among independent, gradable, in-window first attempts. Use the report’s 1, 0.5 and 0 convention. Show raw baseline, follow-up, exact criterion breakdown and paired changes. Use `meanInWindowIndependentScore` alongside `demonstratedIndependentSuccess`. Reconcile both with the private sheet.
 3. **Opportunity and cost** — Show assigned, due, returned, on-time, assisted, independent, ungradable, invalidated, missing and late counts with denominators. Show actual study and review minutes, timing coverage, help and effort alongside results. Report independent-eligible counts separately from the overlapping timing categories. Suppress efficiency comparisons when study time is incomplete or zero.
 
 **Illustration with invented counts.** Five objectives per arm are due. A has three independent correct answers and two independent misses. B has two independent correct answers, two assisted answers and one non-return. The observed independent mean is 0.60 for A and 1.00 for B. Yet A has three demonstrated successes out of five and B has two. B’s unaided performance on the other three is unknown. Its possible success count ranges from two to five if those three could have been measured independently. The data do not establish which policy teaches better.

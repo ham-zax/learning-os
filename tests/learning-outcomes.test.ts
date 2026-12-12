@@ -100,6 +100,30 @@ function load(raw: OutcomeManifest, dir: string) {
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 describe("learning-outcome pilot report", () => {
+  it("keeps all closed assignments in the denominator and checks exact window boundaries", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { dir, path, db, kernel } = setup();
+    const entries = [6, 8, 5, 9, 7, null].map((day, index) => {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const key = "window-" + index;
+      const id = addObjective(db, kernel, key);
+      const baseline = runAttempt(kernel, key, id, { result: "incorrect" });
+      if (day !== null) vi.setSystemTime(Date.now() + day * 86400000);
+      const follow = day === null ? null : runAttempt(kernel, key, id, { result: "correct", assisted: day === 7 });
+      return entry({ entryId: key, baseline: { evidenceId: baseline.evidenceId },
+        followUp: follow && { evidenceId: follow.evidenceId }, studyTime: { attemptIds: [999], minimumCoverage: 1 } });
+    });
+    db.close();
+    const loaded = load({ version: 1, pilotId: "windows", databases: { main: path }, entries }, dir);
+    const report = summarizeLearningOutcomes(loaded, { asOf: "2026-01-11" });
+    expect(report.entries.map(row => row.window.timing)).toEqual(["in_window", "in_window", "early", "late", "in_window", "missing"]);
+    expect(report.conditions[1]!.demonstratedIndependentSuccess).toEqual({ successful: 2, due: 6, rate: 0.3333 });
+    expect(report.conditions[1]!.meanInWindowIndependentScore).toEqual({ n: 2, mean: 1 });
+    expect(report.entries[0]!.studyTime.missingAttemptIds).toEqual([999]);
+    expect(summarizeLearningOutcomes(loaded, { asOf: "2026-01-08" }).conditions[1]!.demonstratedIndependentSuccess)
+      .toEqual({ successful: 0, due: 0, rate: null });
+  });
+
   it("reports independent change, elapsed delay and gain per recorded study minute without altering the database", () => {
     const { dir, path, db, kernel } = setup();
     const o = addObjective(db, kernel, "a");
@@ -233,6 +257,7 @@ describe("learning-outcome pilot report", () => {
     const byId = Object.fromEntries(report.entries.map((item) => [item.entryId, item]));
 
     // One of two attempts has no recorded time: coverage 0.5 is inadequate at the default threshold.
+    expect(byId.partial!.studyTime.untimedAttemptIds).toEqual([partial.ids[1]]);
     expect(byId.partial!.studyTime).toMatchObject({ status: "inadequate_coverage", coverage: 0.5,
       recordedSeconds: 600, usableSeconds: null });
     expect(byId.partial!.simpleChange).toBe(1);
@@ -377,6 +402,12 @@ describe("outcome manifest validation", () => {
     const dir = tmpdir();
     const duplicate = base(); duplicate.entries.push(duplicate.entries[0]!);
     expect(() => load(duplicate, dir)).toThrow(/Duplicate entryId/);
+    const repeated = base();
+    repeated.entries.push({ ...repeated.entries[0]!, entryId: "new-id" });
+    expect(() => load(repeated, dir)).toThrow(/Duplicate learner/);
+    const invalid = base();
+    invalid.entries[0]!.followUpWindow = { opensAt: "2026-01-09T00:00:00Z", closesAt: "2026-01-10T00:00:00Z" };
+    expect(() => load(invalid, dir)).toThrow(/Window must contain/);
     const unknown = base(); unknown.entries[0]!.database = "other";
     expect(() => load(unknown, dir)).toThrow(/Unknown database alias/);
     const extra = { ...base(), surprise: true } as unknown as OutcomeManifest;

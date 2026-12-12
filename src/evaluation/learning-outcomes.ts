@@ -34,6 +34,8 @@ const EntrySchema = z.object({
   /** Null until the learner returns; a missing follow-up is reported, never treated as success. */
   followUp: evidenceRef.nullable(),
   intendedFollowUpDate: isoInstant,
+  followUpWindow: z.object({ opensAt: z.string().datetime({ offset: true }),
+    closesAt: z.string().datetime({ offset: true }) }).strict().optional(),
   studyTime: z.object({
     /** Attempts in the same database that make up the study period for this entry. */
     attemptIds: z.array(z.number().int().positive()).max(500),
@@ -52,11 +54,22 @@ export const OutcomeManifestSchema = z.object({
   entries: z.array(EntrySchema).min(1).max(500),
 }).strict().superRefine((manifest, context) => {
   const seen = new Set<string>();
+  const assignments = new Set<string>();
   manifest.entries.forEach((entry, index) => {
     if (seen.has(entry.entryId)) {
       context.addIssue({ code: "custom", path: ["entries", index, "entryId"], message: `Duplicate entryId ${entry.entryId}` });
     }
     seen.add(entry.entryId);
+    const assignment = JSON.stringify([entry.learnerRef, entry.objectiveRef]);
+    if (assignments.has(assignment)) {
+      context.addIssue({ code: "custom", path: ["entries", index], message: "Duplicate learner/objective assignment" });
+    }
+    assignments.add(assignment);
+    const window = entry.followUpWindow;
+    const target = Date.parse(entry.intendedFollowUpDate);
+    if (window && !(Date.parse(window.opensAt) <= target && target <= Date.parse(window.closesAt))) {
+      context.addIssue({ code: "custom", path: ["entries", index, "followUpWindow"], message: "Window must contain intended follow-up" });
+    }
     if (!(entry.database in manifest.databases)) {
       context.addIssue({ code: "custom", path: ["entries", index, "database"], message: `Unknown database alias ${entry.database}` });
     }
@@ -125,6 +138,8 @@ export interface ResolvedEvidence {
 
 export interface TimeSummary {
   declaredAttempts: number;
+  missingAttemptIds: number[];
+  untimedAttemptIds: number[];
   attemptsWithRecordedTime: number;
   /** Fraction of declared attempts with recorded time; null when none were declared. */
   coverage: number | null;
@@ -150,6 +165,13 @@ export interface OutcomeEntryReport {
   /** Positive when the follow-up happened after the intended date. */
   daysAfterIntendedDate: number | null;
   studyTime: TimeSummary;
+  window: {
+    opensAt: string;
+    closesAt: string;
+    closed: boolean;
+    timing: "early" | "late" | "in_window" | "missing" | "after_as_of" | "invalid";
+    independentScore: number | null;
+  };
   /** Simple later-minus-earlier score difference; only when both assessments were independent and scored. */
   simpleChange: number | null;
   /** simpleChange per recorded active minute; null when time is unknown, zero or the change is unavailable. */
@@ -162,6 +184,8 @@ export interface ConditionSummary {
   entries: number;
   followUps: Record<FollowUpStatus, number>;
   /** Means are over the stated n only; non-returners and assisted follow-ups are excluded, never counted as zero. */
+  demonstratedIndependentSuccess: { successful: number; due: number; rate: number | null };
+  meanInWindowIndependentScore: { n: number; mean: number | null };
   meanBaselineScore: { n: number; mean: number | null };
   meanDelayedIndependentScore: { n: number; mean: number | null };
   meanSimpleChange: { n: number; mean: number | null };
@@ -246,7 +270,7 @@ function classify(resolution: Resolution, db: Database.Database):
 function summarizeTime(db: Database.Database, attemptIds: readonly number[], minimumCoverage: number): TimeSummary {
   const unique = [...new Set(attemptIds)];
   if (unique.length === 0) {
-    return { declaredAttempts: 0, attemptsWithRecordedTime: 0, coverage: null, recordedSeconds: 0,
+    return { missingAttemptIds: [], untimedAttemptIds: [], declaredAttempts: 0, attemptsWithRecordedTime: 0, coverage: null, recordedSeconds: 0,
       usableSeconds: null, status: "none_declared" };
   }
   const rows = db.prepare(`SELECT id, time_spent_seconds FROM attempts WHERE id IN (${unique.map(() => "?").join(",")})`)
@@ -255,8 +279,11 @@ function summarizeTime(db: Database.Database, attemptIds: readonly number[], min
   const timed = rows.filter((row) => row.time_spent_seconds !== null && row.time_spent_seconds >= 0);
   const recordedSeconds = timed.reduce((sum, row) => sum + row.time_spent_seconds!, 0);
   const coverage = timed.length / unique.length;
-  const adequate = coverage >= minimumCoverage;
-  return { declaredAttempts: unique.length, attemptsWithRecordedTime: timed.length, coverage, recordedSeconds,
+  const present = new Set(rows.map(row => row.id));
+  const missingAttemptIds = unique.filter(id => !present.has(id));
+  const untimedAttemptIds = rows.filter(row => row.time_spent_seconds === null || row.time_spent_seconds < 0).map(row => row.id);
+  const adequate = timed.length > 0 && coverage >= minimumCoverage;
+  return { missingAttemptIds, untimedAttemptIds, declaredAttempts: unique.length, attemptsWithRecordedTime: timed.length, coverage, recordedSeconds,
     usableSeconds: adequate ? recordedSeconds : null, status: adequate ? "adequate" : "inadequate_coverage" };
 }
 
@@ -265,6 +292,33 @@ const round = (value: number, places = 4) => Math.round(value * 10 ** places) / 
 
 function openReadOnly(path: string): Database.Database {
   return new Database(path, { readonly: true, fileMustExist: true });
+}
+
+function classifyWindow(
+  entry: OutcomeManifest["entries"][number],
+  baseline: OutcomeEntryReport["baseline"],
+  followUp: OutcomeEntryReport["followUp"],
+  consistent: boolean,
+  asOf: number,
+): OutcomeEntryReport["window"] {
+  const target = Date.parse(entry.intendedFollowUpDate);
+  const start = entry.followUpWindow ? Date.parse(entry.followUpWindow.opensAt) : target - DAY_MS;
+  const end = entry.followUpWindow ? Date.parse(entry.followUpWindow.closesAt) : target + DAY_MS;
+  const evidence = followUp.evidence;
+  let timing: OutcomeEntryReport["window"]["timing"] = "missing";
+  if (evidence) {
+    const at = Date.parse(evidence.performedAt);
+    if (!consistent || !baseline.evidence || baseline.evidence.evidenceId === evidence.evidenceId ||
+        !Number.isFinite(at) || !Number.isFinite(Date.parse(baseline.evidence.performedAt))) timing = "invalid";
+    else if (at > asOf) timing = "after_as_of";
+    else if (at < start) timing = "early";
+    else if (at > end) timing = "late";
+    else timing = "in_window";
+  } else if (entry.followUp) timing = "invalid";
+  return {
+    opensAt: new Date(start).toISOString(), closesAt: new Date(end).toISOString(), closed: asOf >= end, timing,
+    independentScore: timing === "in_window" && followUp.status === "independent" ? evidence!.score : null,
+  };
 }
 
 export function summarizeLearningOutcomes(
@@ -314,10 +368,14 @@ export function summarizeLearningOutcomes(
         daysAfterIntended = round((Date.parse(followUp.evidence.performedAt) - Date.parse(entry.intendedFollowUpDate)) / DAY_MS, 2);
       }
 
+      const window = classifyWindow(entry, baseline, followUp, consistent, Date.parse(asOf));
+      if (window.timing === "invalid") notes.push("Invalid or inconsistent evidence. Check both references before interpreting the result.");
       const studyTime = summarizeTime(db, entry.studyTime.attemptIds, entry.studyTime.minimumCoverage);
       if (studyTime.status === "inadequate_coverage") notes.push("Recorded study time covers too few declared attempts; time is reported as unknown.");
       if (studyTime.status === "none_declared") notes.push("No study attempts were declared; time is unknown.");
 
+      if (studyTime.declaredAttempts !== entry.studyTime.attemptIds.length) notes.push("Repeated attempt IDs were counted once.");
+      if (studyTime.coverage !== null && studyTime.coverage < 1) notes.push("Some study attempts are missing or untimed. Recorded seconds are a lower bound.");
       const changeAvailable = consistent && baseline.status === "independent" && followUp.status === "independent"
         && baseline.evidence!.score !== null && followUp.evidence!.score !== null;
       const simpleChange = changeAvailable ? round(followUp.evidence!.score! - baseline.evidence!.score!) : null;
@@ -329,7 +387,7 @@ export function summarizeLearningOutcomes(
 
       reports.push({
         entryId: entry.entryId, learnerRef: entry.learnerRef, objectiveRef: entry.objectiveRef,
-        condition: entry.condition, taskDesign: entry.taskDesign, baseline, followUp,
+        condition: entry.condition, taskDesign: entry.taskDesign, baseline, followUp, window,
         intendedFollowUpDate: entry.intendedFollowUpDate, elapsedDays, daysAfterIntendedDate: daysAfterIntended,
         studyTime, simpleChange, gainPerStudyMinute, notes,
       });
@@ -345,7 +403,12 @@ export function summarizeLearningOutcomes(
     const statuses: Record<FollowUpStatus, number> = { independent: 0, assisted: 0, invalidated: 0, ungradable: 0,
       not_returned: 0, pending: 0, reference_not_found: 0 };
     for (const row of rows) statuses[row.followUp.status] += 1;
+    const closed = rows.filter(row => row.window.closed);
+    const scores = closed.flatMap(row => row.window.independentScore === null ? [] : [row.window.independentScore]);
+    const successful = scores.filter(score => score === 1).length;
     return {
+      demonstratedIndependentSuccess: { successful, due: closed.length, rate: closed.length ? round(successful / closed.length) : null },
+      meanInWindowIndependentScore: mean(scores),
       condition, entries: rows.length, followUps: statuses,
       meanBaselineScore: mean(rows.filter((row) => row.baseline.status === "independent").map((row) => row.baseline.evidence!.score!)),
       meanDelayedIndependentScore: mean(rows.filter((row) => row.followUp.status === "independent").map((row) => row.followUp.evidence!.score!)),
@@ -362,6 +425,7 @@ export function summarizeLearningOutcomes(
       baselineAdjustment: "not_performed", causalClaim: "none",
     },
     limitations: [
+      "Window metrics use closed assignments and the supplied first follow-up. Verify assignment completeness, first-attempt selection and unfamiliarity separately.",
       "simpleChange is later minus earlier score. It is not baseline-adjusted; an adjusted estimate needs a separate, prespecified model.",
       "Means are descriptive over the stated n. Assisted, invalidated, pending and non-returned follow-ups are excluded from score means and listed in counts, not treated as success or zero.",
       "Study time comes from attempts.time_spent_seconds and is used only when declared attempts meet the entry's minimum coverage. Unknown time is not zero and is never replaced by wall-clock duration.",
