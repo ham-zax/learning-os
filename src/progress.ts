@@ -92,7 +92,7 @@ function objectiveProgress(db: Database.Database, link: GoalObjective) {
   };
 }
 
-function goalProgress(db: Database.Database, goal: Goal, asOf: string) {
+export function goalProgress(db: Database.Database, goal: Goal, asOf: string) {
   const focus = getActiveGoalStudyFocusEpisode(db, goal.id);
   const objectives = getGoalObjectives(db, goal.id).map(link => objectiveProgress(db, link));
   const sessions = listResumableSessions(db, goal.id).map(resumed => ({

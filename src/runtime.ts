@@ -14,6 +14,7 @@ import {
   getGoalBookmark,
   listGoals,
 } from "./db/database.js";
+import { goalProgress } from "./progress.js";
 import { OperationError } from "./errors.js";
 import { getWeaknessProjections } from "./kernel/evidence.js";
 import { getObjectiveProjection, listResumableSessions } from "./kernel/foundation.js";
@@ -317,7 +318,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     return { ...args, profile: defaultProfile };
   }
 
-  function handleStudyStatus(rawArgs: { profile?: string; goalId?: string; now?: string }): Record<string, unknown> {
+  function handleStudyStatus(rawArgs: ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_status.parse>): Record<string, unknown> {
     const nowMs = rawArgs.now === undefined ? Date.now() : Date.parse(rawArgs.now);
     if (!Number.isFinite(nowMs)) {
       throw new OperationError("INVALID_ARGUMENT", "Use a valid date or timestamp for now.");
@@ -332,6 +333,15 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         : goals.length === 1
           ? goals[0]
           : null;
+
+      if (rawArgs.view === "progress") {
+        if (!goal) throw new OperationError("GOAL_SELECTION_REQUIRED", "Select one goalId for a progress report.");
+        const progress = db.transaction(() => goalProgress(db, goal, now))();
+        return {
+          profile: profileId, asOf: now, progress,
+          guidance: "Summarize independent work, assistance and due reviews separately. Untested retention is unknown. A due date alone does not show forgetting.",
+        };
+      }
 
       const resumable = listResumableSessions(db, goal?.id);
       const bookmarksByGoal = new Map<string, number | null>();

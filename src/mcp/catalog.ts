@@ -256,6 +256,7 @@ export const StudyLifecycleSchema = z.discriminatedUnion("action", [
 ]);
 
 export const StudyStatusSchema = z.object({
+  view: z.enum(["summary", "progress"]).optional(),
   ...profileScope,
   now: nonEmpty.optional(),
 }).strict();
@@ -638,7 +639,7 @@ export function buildPublicToolCatalog(configuredRepos: readonly string[] = []):
     },
     {
       name: "study_status",
-      description: "Read saved study progress, open or parked sessions, due reviews, weaknesses, and reliance.",
+      description: "Read study status. Use view=progress for one goal’s readiness, assistance, transfer, retention, due reviews and recent outcomes.",
       inputSchema: toPublicInputSchema(StudyStatusSchema),
     },
     {

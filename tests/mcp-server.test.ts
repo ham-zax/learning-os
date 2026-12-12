@@ -122,6 +122,23 @@ describe("Learning OS canonical MCP server and unified dispatcher", () => {
     expect(unknownTool?.error?.code).toBe(-32602);
   });
 
+  it("exposes goal progress through JSON-RPC without revealing open challenge material", async () => {
+    const { runtime } = createManagedRuntime();
+    await runtime.callTool("study_resume", { oneEpisode: true });
+    const report = await handleJsonRpcMessage({
+      jsonrpc: "2.0", id: 8, method: "tools/call",
+      params: { name: "study_status", arguments: { view: "progress", profile: "learner", goalId: "goal-backend" } },
+    }, runtime);
+    const result = report!.result as { content: Array<{ text: string }> };
+    const body = result.content[0]!.text;
+    expect(JSON.parse(body)).toMatchObject({ profile: "learner", progress: {
+      id: "goal-backend", objectives: [{ readiness: "unknown" }], recentOutcomes: [],
+    } });
+    expect(body).not.toMatch(/criteria|correctAnswer|teacherOnlyCalibration|publicPrompt|responseText|dbPath/);
+    await expect(runtime.callTool("study_status", { view: "progress", goalId: "other" })).rejects.toMatchObject({ code: "GOAL_NOT_FOUND" });
+    await expect(runtime.callTool("study_status", { view: "progress", dbPath: "other.db" })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+  });
+
   it("runs universal teaching and the complete tracked lifecycle through the same canonical dispatcher", async () => {
     const { runtime, dataDir } = createManagedRuntime();
 

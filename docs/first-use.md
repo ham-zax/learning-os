@@ -145,7 +145,15 @@ Set `watchedFix: true` in the proposal if you already saw the fix. Learning OS r
 
 ## Read progress and write a report
 
-Ask the teacher for tracked progress or use these CLI commands. Replace the sample goal ID. Put the HTML report in an existing private directory. Use `--force` only when you want to replace an existing report.
+Ask “What can I do independently, where have I needed help, and what should I review next?” The teacher can call `study_status` through MCP with the following arguments, replacing the example profile and goal.
+
+```json
+{ "view": "progress", "profile": "economics-learner", "goalId": "YOUR_GOAL_ID" }
+```
+
+The report covers one goal. It includes readiness, counts of assisted and independently correct work, transfer, delayed retention, unresolved issues, due reviews and the five most recent outcomes. A due date is a reminder. It does not establish that you forgot something. Untested retention remains unknown. Omit `view` for the usual status summary. Private pilot manifests stay outside MCP.
+
+For the CLI, use these commands. Replace the sample goal ID. Put the HTML report in an existing private directory. Use `--force` only when you want to replace an existing report.
 
 ```bash
 learning-os --profile economics-learner status --goal YOUR_GOAL_ID --json

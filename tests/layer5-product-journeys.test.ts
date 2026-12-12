@@ -373,6 +373,15 @@ describe("Layer 5 product journeys", () => {
       saved[0], { attempt_id: unaided.attemptId, result: "correct", retrieval_valid: 1 },
     ]);
     expect(cards(profile)).toEqual([expect.objectContaining({ objective_id: episode.objectiveId, last_rating: "Good", due_at: expect.any(String) })]);
+    const beforeProgress = snapshot();
+    const progress = await call("study_status", { ...scope, view: "progress" });
+    expect(progress).toMatchObject({ profile, progress: { id: goalId, objectives: [{
+      id: episode.objectiveId, assistance: { assistedOrHinted: 1, cleanIndependentCorrect: 1 },
+      delayedRetention: "untested", transfer: "untested",
+    }] } });
+    expect(JSON.stringify(progress)).not.toContain(elasticityAnswer);
+    expect(JSON.stringify(progress)).not.toContain("PRIVATE_RUBRIC");
+    expect(snapshot()).toEqual(beforeProgress);
     expect(phase(await resume(scope), "recommendation").intent).toMatchObject({ objectiveId: episode.objectiveId });
   });
 
