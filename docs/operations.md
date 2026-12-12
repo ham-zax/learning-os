@@ -128,3 +128,14 @@ No production LLM provider ships with this repository. Enrichment is bounded to 
 ## Performance limits
 
 Normal chronological FSRS updates apply one event; corrections, stale cards, and out-of-order events replay history. Projection and weakness reconstruction still replay effective evidence linearly per assessment. Revision-note payload selection is bounded, while source highwaters/counts scan relevant metadata inside SQLite. These are local per-profile operations, not demonstrated million-user service guarantees. Benchmark representative profile histories before increasing usage substantially.
+
+## Machine handoff and release verification
+
+Use GitHub `origin/main` as the shared source of truth. Keep the learner store on its designated host.
+
+1. Start on a clean local `main` with `just sync-main`. This fetches and fast-forwards only. If the checkout has local edits or diverges, preserve the work and reconcile it separately.
+2. Before switching machines, review `git status`, stage intended paths explicitly and inspect `git diff --cached`. Run the relevant checks, commit and push to GitHub. For branch work, finish the merge before handing off via main.
+3. Run `just handoff` on clean main. It fetches and verifies commit equality without publishing anything. On the next machine, repeat step 1 and compare the reported commit.
+4. For a runtime release, run `just release-check` on the release host. It checks the published commit before and after the full suite. Record the verified SHA. Documentation and workflow changes alone do not require a service restart.
+
+Deployment is a separate operator action. Pack that verified revision, install into a fresh release directory, and retain the prior package and service configuration. Reconcile pending operations with the old runtime. Stop writers, take a [coordinated backup](#health-coordinated-store-backups-and-non-destructive-migration), restore to a fresh directory, and run doctor on both stores. Set the new release path and core revision together. Restart one writer and check its actual revision, both configured MCP routes, tool schemas and a read-only call. If verification fails, stop the new writer and verify store compatibility before restoring the previous service.

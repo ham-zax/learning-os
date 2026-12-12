@@ -80,3 +80,15 @@ check-full:
         tail -n 40 "$tmp"; \
       fi; \
       exit "$rc"
+
+# Start work on this machine from the published main branch.
+sync-main:
+    @bash scripts/main-checkpoint.sh sync
+
+# Confirm all work has been committed and published before switching machines.
+handoff:
+    @bash scripts/main-checkpoint.sh verify
+
+# Verify a published release candidate without installing it or restarting services.
+release-check:
+    @bash scripts/main-checkpoint.sh release
