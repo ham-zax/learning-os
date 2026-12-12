@@ -201,12 +201,14 @@ runtime.close();
   });
 
   it("advertises and validates the same criterion ID alphabet", () => {
+    type Criterion = { properties: { id: { pattern: string } } };
     const schema = toPublicInputSchema(StudyOpenSchema) as {
-      properties: { criteria: { items: { $ref: string } } };
-      $defs: Record<string, { properties: { id: { pattern: string } } }>;
+      properties: { criteria: { items: Criterion | { $ref: string } } };
+      $defs: Record<string, Criterion>;
     };
-    const key = schema.properties.criteria.items.$ref.split("/").at(-1)!;
-    const pattern = schema.$defs[key]!.properties.id.pattern;
+    const items = schema.properties.criteria.items;
+    const criterion = "$ref" in items ? schema.$defs[items.$ref.split("/").at(-1)!]! : items;
+    const pattern = criterion.properties.id.pattern;
     expect(pattern).toBeDefined();
     for (const id of ["A_b-2", "7", "_bad", "white space", "bad.id", "a".repeat(65)]) {
       const valid = id === "A_b-2" || id === "7";

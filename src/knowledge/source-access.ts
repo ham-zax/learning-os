@@ -341,6 +341,25 @@ function getSnapshot(entry: RegisteredRepoConfig): Promise<IndexedSnapshotFile[]
   return snapshots.get(entry)!;
 }
 
+type RegisteredRepoLookup =
+  | { status: "ok"; repoId: string; entry: RegisteredRepoConfig }
+  | { status: "error"; code: "AMBIGUOUS_REPO" | "REPO_NOT_FOUND"; reason: string };
+
+function resolveRegisteredRepo(reposConfig: ReposConfig | undefined, repo: string): RegisteredRepoLookup {
+  const repos = reposConfig?.repos ?? {};
+  const folded = repo.trim().toLowerCase();
+  const matches = Object.keys(repos).filter((name) => name.toLowerCase() === folded);
+  if (matches.length > 1) {
+    return { status: "error", code: "AMBIGUOUS_REPO", reason: "More than one repository matches this name." };
+  }
+  const repoId = matches[0];
+  const entry = repoId === undefined ? undefined : repos[repoId];
+  if (!repoId || !entry) {
+    return { status: "error", code: "REPO_NOT_FOUND", reason: "No approved snapshot is registered for this repository." };
+  }
+  return { status: "ok", repoId, entry };
+}
+
 export type PinnedBlobExcerptResult =
   | { status: "ok"; repo: string; commit: string; path: string; startLine: number; endLine: number; totalLines: number; excerpt: string }
   | { status: "error"; code: string; reason: string };
@@ -361,12 +380,9 @@ export async function readPinnedBlobExcerpt({
   maxSourceBytes?: number;
 }): Promise<PinnedBlobExcerptResult> {
   const unavailable = (code: string, reason: string): PinnedBlobExcerptResult => ({ status: "error", code, reason });
-  const repos = reposConfig?.repos ?? {};
-  const matches = Object.keys(repos).filter((name) => name.toLowerCase() === repo.trim().toLowerCase());
-  if (matches.length > 1) return unavailable("AMBIGUOUS_REPO", "More than one repository matches this name.");
-  const repoId = matches[0];
-  const entry = repoId === undefined ? undefined : repos[repoId];
-  if (!entry || !repoId) return unavailable("REPO_NOT_FOUND", "No approved snapshot is registered for this repository.");
+  const resolved = resolveRegisteredRepo(reposConfig, repo);
+  if (resolved.status === "error") return unavailable(resolved.code, resolved.reason);
+  const { repoId, entry } = resolved;
   if (!isSafeFocusPath(path) || !isAllowedBlobPath(path) || !entry.allowedPaths.includes(path)) {
     return unavailable("INVALID_SOURCE_PATH", "The requested path is outside the approved source scope.");
   }
@@ -530,16 +546,18 @@ export async function retrieveCodebaseExcerpts({
   maxSourceBytes: requestedBytes = DEFAULT_MAX_SOURCE_BYTES,
 }: RetrieveCodebaseExcerptsInput): Promise<CodebaseRetrievalResult> {
   const requested = repo.trim();
-  const repos = reposConfig?.repos ?? {};
-  const matchingIds = Object.keys(repos).filter((key) => key.toLowerCase() === requested.toLowerCase());
-  const repoId = matchingIds.includes(requested) ? requested : matchingIds.length === 1 ? matchingIds[0] : undefined;
-  const entry = repoId ? repos[repoId] : undefined;
+  const resolved = resolveRegisteredRepo(reposConfig, requested);
+  const repoId = resolved.status === "ok" ? resolved.repoId : undefined;
+  const entry = resolved.status === "ok" ? resolved.entry : undefined;
   const missing = (reason: string): CodebaseRetrievalNeedsSource => ({
     status: "needs_source",
     repo: repoId || requested,
     reason,
     excerpts: [],
   });
+  if (resolved.status === "error") {
+    return missing(resolved.reason);
+  }
   if (!entry?.repoPath || !COMMIT_ID_RE.test(entry.commit) || !Array.isArray(entry.allowedPaths)) {
     return missing("No approved snapshot is registered for this repository.");
   }

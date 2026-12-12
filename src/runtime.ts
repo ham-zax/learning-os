@@ -14,7 +14,6 @@ import {
   getGoalBookmark,
   listGoals,
 } from "./db/database.js";
-import { ChallengeRejectionReason } from "./db/types.js";
 import { OperationError } from "./errors.js";
 import { getWeaknessProjections } from "./kernel/evidence.js";
 import { getObjectiveProjection, listResumableSessions } from "./kernel/foundation.js";
@@ -28,6 +27,7 @@ import { createIntentStore } from "./operations/intent-store.js";
 import { createOnboardingOperations } from "./operations/onboarding.js";
 import {
   createProfileOperations,
+  ProfileSelectInputSchema,
   resolveManagedGoalOrThrow,
   resolveManagedProfileOrThrow,
   resolveMutationProfileOrThrow,
@@ -129,6 +129,7 @@ function withTrackedTeaching<T extends { state?: TrackedSessionState | null }>(
   result: T,
   options?: {
     resumed?: boolean;
+    clarified?: boolean;
     confidence?: ConfidenceFeedbackDirective;
     reconstructionOutcome?: "completed" | "opted_out";
   },
@@ -137,6 +138,7 @@ function withTrackedTeaching<T extends { state?: TrackedSessionState | null }>(
     ? deriveTeachingDecision(result.state, options?.confidence, options?.reconstructionOutcome)
     : undefined;
   const guidance = getTrackedPhaseGuidance(result.state, {
+    clarified: options?.clarified,
     resumeWorkedExample: options?.resumed && decision?.recommendedMove === "fade_worked_example",
   });
   return {
@@ -241,7 +243,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
   const onboarding = createOnboardingOperations({
     dataDir, knowledgeRoot, beforeApply: tracked.ensureOwnership,
   });
-  const profiles = createProfileOperations({ dataDir, knowledgeRoot });
+  const rawProfiles = createProfileOperations({ dataDir, knowledgeRoot });
   const capture = createRepoCaptureOperations({
     dataDir,
     knowledgeRoot,
@@ -256,6 +258,36 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
   const contract = {
     version: teachingContractVersion!,
     sha256: teachingContractSha256,
+  };
+
+  function assertOpen(): void {
+    if (closed) {
+      throw new OperationError("RUNTIME_CLOSED", "Learning OS runtime is closed.");
+    }
+  }
+
+  const profiles: ProfileOperations = {
+    list() {
+      assertOpen();
+      return rawProfiles.list();
+    },
+    current(raw) {
+      assertOpen();
+      return rawProfiles.current(raw);
+    },
+    select(raw) {
+      assertOpen();
+      const parsed = ProfileSelectInputSchema.safeParse(raw);
+      if (parsed.success) {
+        resolveManagedProfileOrThrow(parsed.data.profile, dataDir);
+        tracked.ensureOwnership();
+      }
+      return rawProfiles.select(raw);
+    },
+    goals(raw) {
+      assertOpen();
+      return rawProfiles.goals(raw);
+    },
   };
 
   function withProfile<T>(
@@ -444,6 +476,22 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     const schema = PUBLIC_TOOL_SCHEMAS[name];
     const parsed = schema.safeParse(rawArgs ?? {});
     if (!parsed.success) {
+      if (
+        (name === "study_onboard" || name === "study_capture") &&
+        typeof rawArgs === "object" &&
+        rawArgs !== null &&
+        !Array.isArray(rawArgs) &&
+        (rawArgs as Record<string, unknown>).action === "confirm" &&
+        (rawArgs as Record<string, unknown>).confirmed === undefined &&
+        schema.safeParse({ ...(rawArgs as Record<string, unknown>), confirmed: true }).success
+      ) {
+        throw new OperationError(
+          "CONFIRMATION_REQUIRED",
+          name === "study_onboard"
+            ? "Confirm the current onboarding proposal before provisioning."
+            : "Confirm the repository capture before writing it to a profile.",
+        );
+      }
       throw new OperationError("INVALID_ARGUMENT", `Invalid arguments for ${name}.`);
     }
 
@@ -455,33 +503,37 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         return (await universal.teachCodebase(parsed.data)) as unknown as Record<string, unknown>;
 
       case "study_onboard": {
-        const { action, ...rest } = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_onboard.parse>;
-        return (action === "propose"
-          ? onboarding.propose(rest)
-          : onboarding.confirm(rest)) as unknown as Record<string, unknown>;
+        const data = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_onboard.parse>;
+        if (data.action === "propose") {
+          const { action: _action, ...rest } = data;
+          return onboarding.propose(rest) as unknown as Record<string, unknown>;
+        }
+        const { action: _action, ...rest } = data;
+        return onboarding.confirm(rest) as unknown as Record<string, unknown>;
       }
 
       case "study_profile": {
-        const { action, ...rest } = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_profile.parse>;
-        if (action === "list") return profiles.list() as unknown as Record<string, unknown>;
-        if (action === "current") return profiles.current(rest) as unknown as Record<string, unknown>;
-        if (action === "select") {
-          if (!rest.profile) {
-            throw new OperationError("INVALID_ARGUMENT", "profile is required for study_profile(action='select').");
-          }
-          resolveManagedProfileOrThrow(rest.profile, dataDir);
-          tracked.ensureOwnership();
-          return profiles.select({ profile: rest.profile, ...(rest.now !== undefined ? { now: rest.now } : {}) }) as unknown as Record<string, unknown>;
+        const data = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_profile.parse>;
+        if (data.action === "list") return profiles.list() as unknown as Record<string, unknown>;
+        if (data.action === "current") {
+          const { action: _action, ...rest } = data;
+          return profiles.current(rest) as unknown as Record<string, unknown>;
         }
+        if (data.action === "select") {
+          return profiles.select({ profile: data.profile, ...(data.now !== undefined ? { now: data.now } : {}) }) as unknown as Record<string, unknown>;
+        }
+        const { action: _action, ...rest } = data;
         return profiles.goals(withDefaultProfile(rest)) as unknown as Record<string, unknown>;
       }
 
       case "study_capture": {
-        const { action, ...rest } = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_capture.parse>;
-        if (action === "list_repos") return capture.listRepos() as unknown as Record<string, unknown>;
-        if (action === "propose") {
+        const data = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_capture.parse>;
+        if (data.action === "list_repos") return capture.listRepos() as unknown as Record<string, unknown>;
+        if (data.action === "propose") {
+          const { action: _action, ...rest } = data;
           return (await capture.propose(withDefaultProfile(rest))) as unknown as Record<string, unknown>;
         }
+        const { action: _action, ...rest } = data;
         return (await capture.confirm(withDefaultProfile(rest))) as unknown as Record<string, unknown>;
       }
 
@@ -505,50 +557,49 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
 
       case "study_respond": {
         const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_respond.parse>;
-        const { action, ...rest } = args;
         let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
-        if (action === "commit") {
+        if (args.action === "commit") {
           result = tracked.commitAnswer({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            expectedQuestionSeq: rest.expectedQuestionSeq,
-            responseText: rest.responseText,
-            ...(rest.splitCompletion ? { splitCompletion: rest.splitCompletion } : {}),
+            ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.goalId ? { goalId: args.goalId } : {}),
+            attemptId: args.attemptId,
+            expectedQuestionSeq: args.expectedQuestionSeq,
+            responseText: args.responseText,
+            ...(args.splitCompletion ? { splitCompletion: args.splitCompletion } : {}),
           });
-        } else if (action === "advance_step") {
+        } else if (args.action === "advance_step") {
           result = tracked.advanceStep({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            expectedQuestionSeq: rest.expectedQuestionSeq,
-            responseText: rest.responseText,
-            nextPromptText: rest.nextPromptText,
-            ...(rest.criterionIndex !== undefined ? { criterionIndex: rest.criterionIndex } : {}),
-            ...(rest.scopeNote ? { scopeNote: rest.scopeNote } : {}),
-            ...(rest.interactionKind ? { interactionKind: rest.interactionKind } : {}),
+            ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.goalId ? { goalId: args.goalId } : {}),
+            attemptId: args.attemptId,
+            expectedQuestionSeq: args.expectedQuestionSeq,
+            responseText: args.responseText,
+            nextPromptText: args.nextPromptText,
+            ...(args.criterionIndex !== undefined ? { criterionIndex: args.criterionIndex } : {}),
+            ...(args.scopeNote ? { scopeNote: args.scopeNote } : {}),
+            ...(args.interactionKind ? { interactionKind: args.interactionKind } : {}),
           });
-        } else if (action === "clarify") {
+        } else if (args.action === "clarify") {
           result = tracked.clarify({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            expectedQuestionSeq: rest.expectedQuestionSeq,
-            responseText: rest.responseText,
-            followUpQuestion: rest.followUpQuestion,
+            ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.goalId ? { goalId: args.goalId } : {}),
+            attemptId: args.attemptId,
+            expectedQuestionSeq: args.expectedQuestionSeq,
+            responseText: args.responseText,
+            followUpQuestion: args.followUpQuestion,
           });
         } else {
           result = tracked.splitQuestion({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            expectedQuestionSeq: rest.expectedQuestionSeq,
-            promptText: rest.promptText,
-            scopeNote: rest.scopeNote,
-            ...(rest.criterionIndex !== undefined ? { criterionIndex: rest.criterionIndex } : {}),
+            ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.goalId ? { goalId: args.goalId } : {}),
+            attemptId: args.attemptId,
+            expectedQuestionSeq: args.expectedQuestionSeq,
+            promptText: args.promptText,
+            scopeNote: args.scopeNote,
+            ...(args.criterionIndex !== undefined ? { criterionIndex: args.criterionIndex } : {}),
           });
         }
-        return withTrackedTeaching(result);
+        return withTrackedTeaching(result, { clarified: args.action === "clarify" });
       }
 
       case "study_assess": {
@@ -560,31 +611,30 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
 
       case "study_assist": {
         const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assist.parse>;
-        const { kind, ...rest } = args;
         let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
-        if (kind === "teach_first") {
+        if (args.kind === "teach_first") {
           result = tracked.teachFirst({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            requestText: rest.requestText,
-            explanation: rest.explanation,
-            ...(rest.exposureType ? { exposureType: rest.exposureType } : {}),
+            ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.goalId ? { goalId: args.goalId } : {}),
+            attemptId: args.attemptId,
+            requestText: args.requestText,
+            explanation: args.explanation,
+            ...(args.exposureType ? { exposureType: args.exposureType } : {}),
           });
-        } else if (kind === "hint") {
+        } else if (args.kind === "hint") {
           result = tracked.recordHint({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            level: rest.level,
+            ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.goalId ? { goalId: args.goalId } : {}),
+            attemptId: args.attemptId,
+            level: args.level,
           });
         } else {
           result = tracked.showScaffold({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            packId: rest.packId,
-            stage: rest.stage,
+            ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.goalId ? { goalId: args.goalId } : {}),
+            attemptId: args.attemptId,
+            packId: args.packId,
+            stage: args.stage,
           });
         }
         return withTrackedTeaching(result);
@@ -592,32 +642,22 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
 
       case "study_repair": {
         const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_repair.parse>;
-        const { action, ...rest } = args;
-        let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
-        if (action === "repair") {
-          result = tracked.recordRepair(rest);
-        } else if (action === "reconstruct") {
-          result = tracked.recordReconstruction(rest);
-        } else {
-          result = tracked.closeFeedback(rest);
-        }
+        const { action, ...input } = args;
+        const result = action === "repair" ? tracked.recordRepair(input)
+          : action === "reconstruct" ? tracked.recordReconstruction(input)
+          : tracked.closeFeedback(input);
         return withTrackedTeaching(result, {
-          reconstructionOutcome: action === "reconstruct" ? rest.outcome : undefined,
+          reconstructionOutcome: args.action === "reconstruct" ? args.outcome : undefined,
         });
       }
 
       case "study_lifecycle": {
-        const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_lifecycle.parse>;
-        const { action, ...rest } = args;
-        if (action === "reject") {
-          const reasonParsed = ChallengeRejectionReason.safeParse(rest.reason);
-          if (!reasonParsed.success) throw new OperationError("INVALID_ARGUMENT", "Invalid challenge rejection reason.");
-          return tracked.reject({ ...rest, reason: reasonParsed.data });
-        }
-        if (action === "revise") return tracked.reviseEvidence(rest);
-        if (action === "park") return tracked.park(rest);
-        if (action === "unpark") return tracked.unpark(rest);
-        return tracked.abandon(rest);
+        const { action, ...input } = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_lifecycle.parse>;
+        if (action === "reject") return tracked.reject(input);
+        if (action === "revise") return tracked.reviseEvidence(input);
+        if (action === "park") return tracked.park(input);
+        if (action === "unpark") return tracked.unpark(input);
+        return tracked.abandon(input);
       }
 
       case "study_status":

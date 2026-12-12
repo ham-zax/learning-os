@@ -402,12 +402,12 @@ describe("Pinned source access", () => {
     expect(large.excerpts.some((excerpt) => excerpt.truncated)).toBe(true);
   });
 
-  it("honors the exact registered name when two keys differ by case", async () => {
+  it("refuses even exact matches when case-colliding registrations have different source permissions", async () => {
     const entry = config.repos.atlas!;
     const caseConfig = { repos: { atlas: { ...entry, allowedPaths: [] }, Atlas: entry } };
     const input = { reposConfig: caseConfig, question: "router", focusPath: "src/router.ts" };
     expect(await retrieveCodebaseExcerpts({ ...input, repo: "Atlas" }))
-      .toMatchObject({ status: "ok", repo: "Atlas", commit: pinnedCommit });
+      .toMatchObject({ status: "needs_source", reason: expect.stringMatching(/more than one repository/i), excerpts: [] });
     expect(await retrieveCodebaseExcerpts({ ...input, repo: "ATLAS" }))
       .toMatchObject({ status: "needs_source", excerpts: [] });
   });

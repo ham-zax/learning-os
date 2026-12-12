@@ -233,6 +233,14 @@ function parseReposConfig(raw: unknown): ReposConfig {
   if (!parsed.success) {
     throw new OperationError("INVALID_CONFIG", 'Invalid repos config. Expected { "repos": { ... } } with pinned commits and allowedPaths.');
   }
+  const seen = new Set<string>();
+  for (const name of Object.keys(parsed.data.repos)) {
+    const folded = name.toLowerCase();
+    if (seen.has(folded)) {
+      throw new OperationError("INVALID_CONFIG", "Invalid repos config. Repository names must be unique ignoring case.");
+    }
+    seen.add(folded);
+  }
   return parsed.data;
 }
 

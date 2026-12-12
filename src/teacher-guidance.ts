@@ -110,6 +110,7 @@ export function getResponseGuidance(
   pedagogyStage?: PedagogyStage | null,
   progress?: "assisted_response" | "continue_response",
   resumeWorkedExample = false,
+  clarified = false,
 ) {
   if (mode === "interview" || mode === "mock") {
     return getTeachingGuidance(
@@ -121,6 +122,7 @@ export function getResponseGuidance(
   }
   return getTeachingGuidance(
     "answer_coverage",
+    ...(clarified ? ["feynman_clarify"] : []),
     "learner_signals",
     "capability_visuals",
     ...(progress ? [progress] : []),
@@ -147,7 +149,7 @@ export interface TrackedGuidanceInput {
  */
 export function getTrackedPhaseGuidance(
   state: TrackedGuidanceInput | null | undefined,
-  options?: { resumeWorkedExample?: boolean },
+  options?: { resumeWorkedExample?: boolean; clarified?: boolean },
 ) {
   if (!state) return undefined;
   switch (state.phase) {
@@ -165,6 +167,7 @@ export function getTrackedPhaseGuidance(
         state.pedagogy?.stage,
         state.hasAssistance ? "assisted_response" : continuing ? "continue_response" : undefined,
         options?.resumeWorkedExample,
+        options?.clarified,
       );
     }
     case "awaiting_assessment":

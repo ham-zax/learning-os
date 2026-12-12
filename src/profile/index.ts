@@ -354,6 +354,83 @@ export function completeProfileInitialization(profile: LearnerProfile, options: 
   });
 }
 
+function pendingSelectionMarkerPath(paths: ProfilePaths, profileId: string): string {
+  return join(managedProfileDirectory(paths, profileId), ".pending-selection.json");
+}
+
+function removePendingSelectionMarker(paths: ProfilePaths, profileId: string): void {
+  const directory = managedProfileDirectory(paths, profileId);
+  const markerPath = pendingSelectionMarkerPath(paths, profileId);
+  if (!existsSync(markerPath)) return;
+  if (!lstatSync(markerPath).isFile()) throw new Error("Unsafe pending selection marker.");
+  rmSync(markerPath);
+  syncFile(directory);
+}
+
+export function markPendingProfileSelection(
+  profile: LearnerProfile,
+  goalId: string,
+  options: ProfileStoreOptions = {},
+): void {
+  const paths = profilePaths(options);
+  withRegistryLock(paths, () => {
+    const registered = getProfile(profile.id, options);
+    if (!registered || registered.createdAt !== profile.createdAt) {
+      throw new Error(`Profile not found: ${profile.id}`);
+    }
+    const directory = managedProfileDirectory(paths, profile.id);
+    const markerPath = pendingSelectionMarkerPath(paths, profile.id);
+    if (existsSync(markerPath) && !lstatSync(markerPath).isFile()) {
+      throw new Error("Unsafe pending selection marker.");
+    }
+    const tempPath = `${markerPath}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      writeFileSync(
+        tempPath,
+        JSON.stringify({ version: 1, profileId: profile.id, createdAt: profile.createdAt, goalId }),
+        { encoding: "utf8", mode: 0o600, flag: "wx" },
+      );
+      syncFile(tempPath);
+      renameSync(tempPath, markerPath);
+      syncFile(directory);
+    } finally {
+      rmSync(tempPath, { force: true });
+    }
+  });
+}
+
+export function hasPendingProfileSelection(
+  profile: LearnerProfile,
+  goalId: string,
+  options: ProfileStoreOptions = {},
+): boolean {
+  const markerPath = pendingSelectionMarkerPath(profilePaths(options), profile.id);
+  if (!existsSync(markerPath)) return false;
+  if (!lstatSync(markerPath).isFile()) throw new Error("Unsafe pending selection marker.");
+  const marker = JSON.parse(readFileSync(markerPath, "utf8")) as {
+    version?: unknown;
+    profileId?: unknown;
+    createdAt?: unknown;
+    goalId?: unknown;
+  };
+  if (marker.version !== 1 || marker.profileId !== profile.id || marker.createdAt !== profile.createdAt) {
+    throw new Error("Profile selection marker identity mismatch.");
+  }
+  return marker.goalId === goalId;
+}
+
+export function completeProfileSelection(
+  profile: LearnerProfile,
+  goalId: string,
+  options: ProfileStoreOptions = {},
+): void {
+  const paths = profilePaths(options);
+  withRegistryLock(paths, () => {
+    if (!hasPendingProfileSelection(profile, goalId, options)) return;
+    removePendingSelectionMarker(paths, profile.id);
+  });
+}
+
 /**
  * Recovery hook for a profile created by the current provisioning attempt.
  * The exact creation timestamp and unselected state must still match, so this
@@ -408,6 +485,11 @@ export function selectProfile(
     const registry = loadRegistry(paths);
     registry.activeProfileId = profile.id;
     saveRegistry(paths, registry);
+    // A successful selection supersedes all interrupted requests, even if the
+    // learner explicitly reselected the active profile before retrying one.
+    for (const registered of registry.profiles) {
+      removePendingSelectionMarker(paths, registered.id);
+    }
     return profile;
   });
 }
@@ -806,7 +888,10 @@ export async function backupLearnerStore(snapshotDir: string, options: ProfileSt
     // commits to an earlier profile while a later one is being backed up.
     for (const profile of registry.profiles) {
       requireDirectory(managedProfileDirectory(paths, profile.id));
-      if (existsSync(join(managedProfileDirectory(paths, profile.id), ".provisioning.json"))) {
+      if (
+        existsSync(join(managedProfileDirectory(paths, profile.id), ".provisioning.json")) ||
+        existsSync(join(managedProfileDirectory(paths, profile.id), ".pending-selection.json"))
+      ) {
         throw new Error("Profile provisioning is incomplete; retry its confirmed onboarding before backup.");
       }
       const path = managedDatabasePath(paths, profile.id);

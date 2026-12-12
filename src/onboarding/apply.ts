@@ -26,12 +26,14 @@ import {
   getObjectiveProjection,
 } from "../kernel/foundation.js";
 import {
-  createProfile,
   completeProfileInitialization,
+  completeProfileSelection,
+  createProfile,
   deriveProfileId,
   discardCreatedProfile,
   getActiveProfile,
   getProfile,
+  markPendingProfileSelection,
   openProfileDatabase,
   selectProfile,
 } from "../profile/index.js";
@@ -869,6 +871,8 @@ export function applyConfirmedOnboarding(
     return { profile, goalId, activatedObjectives: activation.activatedObjectives,
       ...summarizeOnboardingProgress(context, activation.diagnostics) };
   }).immediate();
+  let pendingSelectionGoalId: string | undefined;
+  let existingGoalCommitted = false;
   try {
     let result: AppliedOnboardingResult | undefined;
     const profile = existingProfile ?? (createdProfile = createProfile(
@@ -877,16 +881,29 @@ export function applyConfirmedOnboarding(
         initialize: (db, preparedProfile) => { result = applyToDatabase(db, preparedProfile); },
       },
     ));
+    const shouldSelect = input.selectAfterApply ?? (createdProfile !== undefined && getActiveProfile(input.profileStore) === null);
     if (existingProfile) {
       const db = openProfileDatabase(profile.id, input.profileStore);
-      try { result = applyToDatabase(db, profile); } finally { db.close(); }
+      try {
+        if (shouldSelect) {
+          pendingSelectionGoalId = explicitGoalId ?? goalIdFor(profileId, activation.concepts, db);
+          markPendingProfileSelection(profile, pendingSelectionGoalId, input.profileStore);
+        }
+        result = applyToDatabase(db, profile);
+        existingGoalCommitted = true;
+      } finally {
+        db.close();
+      }
     }
-    if (input.selectAfterApply ?? (createdProfile !== undefined && getActiveProfile(input.profileStore) === null)) {
+    if (shouldSelect) {
       selectProfile(profile.id, input.profileStore);
     }
     if (createdProfile) completeProfileInitialization(createdProfile, input.profileStore);
     return result!;
   } catch (error) {
+    if (existingProfile && pendingSelectionGoalId && !existingGoalCommitted) {
+      try { completeProfileSelection(existingProfile, pendingSelectionGoalId, input.profileStore); } catch { /* Best-effort marker cleanup when goal did not commit. */ }
+    }
     if (createdProfile) {
       try { discardCreatedProfile(createdProfile, input.profileStore); }
       catch (cleanupError) {

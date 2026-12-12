@@ -23,11 +23,13 @@ import {
   type OnboardingProposal,
 } from "../onboarding/types.js";
 import {
-  deriveProfileId,
   completeProfileInitialization,
-  hasPendingProfileInitialization,
+  completeProfileSelection,
+  deriveProfileId,
   getActiveProfile,
   getProfile,
+  hasPendingProfileInitialization,
+  hasPendingProfileSelection,
   openProfileDatabase,
   selectProfile,
 } from "../profile/index.js";
@@ -317,7 +319,12 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
       missingConcepts: prepared.missingConcepts,
     };
     if (prepared.status === "collecting") return { ...result, status: prepared.status };
-    return { ...result, status: prepared.status, confirmationToken: prepared.confirmationToken };
+    return {
+      ...result,
+      status: prepared.status,
+      confirmationToken: prepared.confirmationToken,
+      confirmationGuidance: "Present this proposal and wait for explicit learner approval before calling study_onboard(action='confirm', confirmed=true).",
+    };
   }
 
   function confirm(raw: unknown) {
@@ -353,6 +360,13 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
               selectProfile(profileId, profileStore);
             }
             completeProfileInitialization(existing, profileStore);
+          }
+          if (hasPendingProfileSelection(existing, goalId, profileStore)) {
+            if (getActiveProfile(profileStore)?.id !== profileId) {
+              selectProfile(profileId, profileStore);
+            } else {
+              completeProfileSelection(existing, goalId, profileStore);
+            }
           }
           return {
             status: "provisioned" as const,

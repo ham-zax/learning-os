@@ -188,7 +188,10 @@ function inspectStore(runtime: ReturnType<typeof resolveRuntimeConfig>, options:
   for (const id of profiles) {
     try {
       const directory = join(profilesDir, id);
-      if (optionalStat(directory)?.isDirectory() && optionalStat(join(directory, ".provisioning.json"))) {
+      if (
+        optionalStat(directory)?.isDirectory() &&
+        (optionalStat(join(directory, ".provisioning.json")) || optionalStat(join(directory, ".pending-selection.json")))
+      ) {
         report({
           id: "provisioning", state: "blocked", message: "A registered profile has an incomplete provisioning marker.",
           details: { profileId: id },

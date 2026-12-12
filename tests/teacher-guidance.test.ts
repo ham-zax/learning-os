@@ -184,6 +184,22 @@ describe("shared teaching contract", () => {
     }
   });
 
+  it("keeps clarification neutral without resetting assistance, transfer, or performance rules", () => {
+    const state = { phase: "awaiting_response", pedagogy: { stage: "transfer" as const },
+      answeredSubquestions: [{ seq: 1 }] };
+    const clarify = { clarified: true };
+    const assisted = getTrackedPhaseGuidance({ ...state, hasAssistance: true }, clarify);
+    expect(assisted?.situations).toEqual(expect.arrayContaining(["feynman_clarify", "assisted_response"]));
+    expect(assisted?.situations).not.toContain("transfer");
+    expect(getTrackedPhaseGuidance(state, clarify)?.situations).toEqual(
+      expect.arrayContaining(["feynman_clarify", "continue_response", "transfer"]),
+    );
+    for (const deliveryContext of ["interview", "mock"]) {
+      expect(getTrackedPhaseGuidance({ ...state, deliveryContext }, clarify)?.situations)
+        .not.toContain("feynman_clarify");
+    }
+  });
+
   it("routes tracked phases to assisted_response, continue_response, successful_feedback, and preserves interview transfer", () => {
     const assisted = getTrackedPhaseGuidance({
       phase: "awaiting_response",
