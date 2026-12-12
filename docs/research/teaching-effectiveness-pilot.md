@@ -2,7 +2,7 @@
 
 Companion to the [teaching effectiveness plan](../agent-plans/2026-12-12-teaching-effectiveness-plan.md). The [learning-outcome reporting spec](../learning-outcome-pilot.md) defines the manifest v1 schema and score meanings. This document owns the **Track B controlled-comparison procedure, Phase 0 rehearsal record, denominator-safe reporting, and optional future cohort rules**.
 
-> **Scope note (Track A vs. Track B):** Personal learning (**Track A**) requires none of the trial protocol below — complete the lightweight 7-day personal study loop directly on live `:3093` per the [v1 wayfinder map](../agent-plans/v1-wayfinder-map.md). Use this runbook only when running a controlled **Track B** comparison. All budgets, windows and progression thresholds below are design choices to freeze before collecting outcomes.
+> For personal learning, go straight to [Track A](../agent-plans/v1-wayfinder-map.md#track-a-personal-study). This procedure applies only to controlled comparisons. Freeze budgets, windows and progression thresholds before collecting outcomes.
 
 ## 1. Freeze a question and a comparison
 
@@ -22,6 +22,31 @@ The comparison estimates the value of **offering this package**. An improvised e
 
 ## 2. Prepare and rehearse before inviting a learner
 
+### Selector rehearsal
+
+**Check routing before writing private cases.** Use disposable profiles outside Git and public throwaway prompts. Record the client, serving build, teacher contract and curriculum version. Repeat on the intended client whenever the goals, settings or build change.
+
+1. Choose two candidate objectives with matching scaffold packs. Use one single-objective goal per topic. Use separate clean runs for the two topic orders. Keep the teaching policy assignment separate from topic order.
+2. At baseline, practice and simulated Day 7, call `study_resume` with the explicit `profile`, `goalId`, `oneEpisode: true` and `autoOpenCalibrated: false`. Finish pending work first. Disabling automatic opening leaves selection with the runtime.
+3. At each new recommendation, check `state.intent` for the expected objective, capability and task form. Record `reasonKind` and `novelty` separately. Use the returned `intentBinding` with `study_open` and complete the throwaway attempt before advancing. Check the matching pack is available for practice.
+4. Stop the rehearsal if any visit is unreachable, the form changes unexpectedly or another objective is selected. Revise the fixture or pairing and repeat both orders. Never relabel a visit, alter a due date or force a transfer designation.
+
+**Historical result at `cf8caa2`.** The local study CLI repeatedly picked transactions first in a shared goal. With separate single-objective goals, both orders reached the following visits. Dates were simulated.
+
+| Visit | Transactions then retries | Retries then transactions |
+| --- | --- | --- |
+| Baseline | `predict` / `runtime_trace` | `predict` / `runtime_trace` |
+| Practice | Same capability and form | Same capability and form |
+| Simulated Day 7 | Same form, `due_retrieval`, novelty `same` | Same form, `due_retrieval`, novelty `same` |
+
+**Pair selection.** Use [transactions](../../knowledge/backend-systems/challenges/database-transactions-predict/scaffold/scaffold.json) and [retries](../../knowledge/backend-systems/challenges/retries-idempotency-predict/scaffold/scaffold.json) as routing examples. The [backend curriculum](../../knowledge/backend-systems/manifest.json) rates transactions at difficulty 3 and retries at 4, and lists transactions as a prerequisite for retries. Teaching one can therefore help on the other. Before using a pair for comparison, check both orders for shared solution steps and confirm the learner already has the prerequisites. Choose another pair if one lesson supplies the other’s answer. Shared task form alone cannot establish equal difficulty.
+
+**How to interpret Day 7**
+
+- The [planner](../../src/plan/today.ts) checks the goal’s transfer requirement, readiness, recent failures, weaknesses and diagnostics. The [selector](../../src/selection/selector.ts) computes the selection reason and novelty separately. Read both fields on each visit.
+- The [outcomes report](../../src/evaluation/learning-outcomes.ts) can classify a gradable response as independent with valid retrieval, zero hints and no pre-response exposure even when novelty is `same`. The reviewer must check unfamiliarity separately.
+- The [kernel](../../src/kernel/evidence.ts) considers only qualifying `transfer` events with valid unaided retrieval, a declared transfer basis and a previously unseen prompt surface and family. The latest qualifying result must be correct for `demonstrated`. Neither a goal setting nor a fresh-looking prompt grants credit. If kernel transfer is the intended endpoint, rehearse that path separately before enrollment.
+
 ### Write the private case sheet
 
 For each objective prepare a baseline, separate study material and a delayed test. Add a fourth case only if planning a later check. Keep these private outside Git, curriculum discovery, teacher retrieval and the learner’s normal practice pool. The teaching client receives the assessment case and private rubric only when needed. Never provide the future case or solution to the teaching session.
@@ -32,7 +57,7 @@ For each objective prepare a baseline, separate study material and a delayed tes
 | Baseline and follow-up | Same task form, reading burden, number of state changes, scoring opportunities and time budget. Different data, code and decision-bearing context. |
 | Genuine change | Name the underlying invariant, a tempting wrong rule and a changed condition where those rules predict different observations. Reject a cosmetic rename or an item solvable by recognizing a title. |
 | Independent verification | A second reader solves each prompt without its label or answer key. Run deterministic code, save expected output privately and reconcile alternate valid explanations before use. |
-| Identity and provenance | Freeze hashes, family, surface, novelty, reason for any transfer designation, criteria, accepted variants and exclusions. Keep rewordings in the same family. |
+| Identity and provenance | Freeze hashes, family, surface, intended novelty, transfer rationale where applicable, criteria, accepted variants and exclusions. Check against the returned intent before opening. Keep rewordings in the same family. |
 | Scoring | Prewrite a fully correct, partially correct, incorrect and ambiguous answer. Include a short valid explanation and a fluent false one. Have two reviewers score the anchors independently. Resolve disagreement before data collection. |
 
 A precise output with a causal contradiction can earn partial credit only if the frozen outcome criterion is independently met. Two required criteria work for a prediction problem. **C1** covers the relevant observable outcomes. **C2** covers the mechanism that distinguishes the correct account from the tempting error. Both earn `correct`, one earns `partially_correct`, neither earns `incorrect`. Reserve `ungradable` for evidence that cannot be judged. Technical synonyms, diagrams and concise answers count when they establish the same criterion.
@@ -41,32 +66,18 @@ A precise output with a causal contradiction can earn partial credit only if the
 
 ### Rehearse the delivery path
 
-1. Use isolated synthetic state. Pin the actual client, teacher contract and source version. Run separate sessions for the arms. Verify approved material access, assistance receipts and restart behavior. Avoid any production cutover as part of the experiment.
-2. Use **single-objective pilot goals** to control delivery order cleanly. For private authored items, call `study_resume` with `oneEpisode: true` and `autoOpenCalibrated: false`, then use the matching returned `intentBinding` with `study_open`. The selector still owns objective, task form and novelty; turning auto-open off does **not** select an arbitrary objective inside a shared goal. Resume pending work first. If a visit cannot be delivered, record the mismatch and fix the fixture before enrolling anyone. Never override evidence or label a different objective as the intended one.
-3. For each rehearsal, keep profile and goal explicit, use the saved question sequence for `study_respond`, commit verbatim and use `study_assess` with the actual met criteria, result and rationale. Keep rubric details private. Check the original grade again after repair and restart.
-4. Time study attempts only. Start when the learner begins attending to the task. Include reading, thinking, writing and substantive feedback. Pause for interruptions, queues and tool waits. Use a learner-controlled timer. Record cumulative active seconds once at the valid closing step. Keep unmeasured time unknown.
-5. **Active-time recording (`activeTimeSeconds` on `study_assess` — implemented in source).** `study_assess` now accepts optional `activeTimeSeconds` ([catalog.ts](../../src/mcp/catalog.ts), [tracked-operations.ts](../../src/operations/tracked-operations.ts)) so timed study attempts persist cleanly under default auto-close (`closeIfComplete: true`) as well as deferred closure (`closeIfComplete: false`), surviving a disconnect where `study_resume` auto-closes feedback at [tracked-projection.ts](../../src/operations/tracked-projection.ts). Omitting `activeTimeSeconds` leaves `time_spent_seconds` as `NULL`, retries are strictly read-only, and subsequent `study_repair` actions (`repair`, `reconstruct`, `close_feedback`) can overwrite with a cumulative total (or preserve the saved value when omitted). On builds predating this fix (including live `:3093` on `049d55f`), `study_assess` lacked `activeTimeSeconds`, so run timed Track B comparisons only on a build containing the fix.
-6. Run a dry report. Resolve every referenced objective, attempt and evidence ID. Check missing time, assisted follow-up, non-return, correction and duplicate submission. Require one evidence record per intended single-objective assessment. Verify no study attempt is omitted or counted twice. The manifest checks cannot detect a study attempt that was silently left out.
+Run the approved cases in disposable state through the actual teaching client. Isolate the two teacher histories and keep the learner’s future tests out of practice. Use the same routing checks as above.
 
-#### Observed in Phase 0 synthetic checks (`cf8caa2`)
+1. Verify the client’s `study_assess` schema includes `activeTimeSeconds` (added in `aaa20dd`). The [ordinary teacher instructions](../../skills/learning-os-teacher/SKILL.md) do not request timing. Give the operator the steps below and verify a saved value before relying on live chat.
+2. Record help with `study_assist` before display. Pass `state.currentQuestionSeq` as `expectedQuestionSeq` to `study_respond` when committing the verbatim answer. Assess against the frozen criteria. Keep the rubric private and check the grade after repair and restart.
+3. Time study attempts only. Use a learner-controlled timer for reading, thinking, writing and substantive feedback. Pause for interruptions, queues and tool waits. On the **first** `study_assess`, send the measured cumulative whole seconds so far as `activeTimeSeconds`. Omit unknown time. A retry cannot fill a missing value. If feedback time will be added after a correct answer, also send `closeIfComplete: false` on that first assessment.
+4. Check `receipt.feedbackClosed`. Both open and closed feedback can project `state.phase: "completion"`. When feedback is still open, send the new cumulative total on the applicable `study_repair` action (`repair`, `reconstruct` or `close_feedback`). For example, 60 seconds followed by 45 seconds of repair means sending 105. Omitting time keeps the prior value. A fresh `study_resume` can close completed feedback.
+5. Compare the learner’s timer with the saved total. If substantive feedback continued after closure or an interruption left only a partial total, flag the gap in the private sheet and withhold efficiency comparisons. Even `minimumCoverage: 1` checks only for recorded values on declared attempts. Never backfill estimates or count missing time as zero.
+6. Run a dry report. Resolve every objective, attempt and evidence ID. Check missing time, assisted follow-up, non-return, correction and duplicate submission. Require one evidence record per intended single-objective assessment. Reconcile all study attempts against the session log.
 
-All checks below ran in isolated synthetic local state with simulated dates and supplied test times. They do not measure a person, seven days of real human learning, or a hosted client.
+#### Timing regression record
 
-**1. Selector routing rehearsal (local study CLI, single-objective pilot goals):**
-
-| Visit | Transactions → Retries | Retries → Transactions |
-| --- | --- | --- |
-| Baseline | ✅ | ✅ |
-| Practice | ✅ | ✅ |
-| Simulated Day 7 | ✅ | ✅ |
-| Correct task form (`predict` / `runtime_trace`) | ✅ | ✅ |
-| Automatic transfer designation | ❌ | ❌ |
-
-- A shared multi-objective goal repeatedly selected `database-transactions` first; single-objective pilot goals cleanly controlled `AB` / `BA` order.
-- Both simulated Day-7 visits selected `due_retrieval` with `novelty: "same"` rather than `transfer_needed`, because `transfer_needed` outranks `due_retrieval` only when `candidate.transfer === "required"` ([selector.ts](../../src/selection/selector.ts)) — `"eligible"` falls below `isDue`.
-- **Outcome-report implication:** `eval:teacher -- outcomes` checks `retrieval_valid === 1 && hint_level === 0 && preResponseExposures === 0` ([learning-outcomes.ts](../../src/evaluation/learning-outcomes.ts)) and does **not** filter on `novelty === "transfer"`. Independently authored unfamiliar Day-7 cases therefore score validly in the outcome report, but the kernel’s `transfer_state` column will not flip to `demonstrated` automatically unless the pilot goal configures required transfer.
-
-**2. Active-time persistence checks (baseline `cf8caa2` reproduction + post-fix Vitest verification):**
+These historical checks used supplied seconds in isolated local state. They illustrate why recording time only at feedback closure failed.
 
 | Synthetic path (baseline `cf8caa2` before `study_assess.activeTimeSeconds`) | Saved active seconds | Preserved assessment |
 | --- | --- | --- |
@@ -78,9 +89,9 @@ All checks below ran in isolated synthetic local state with simulated dates and 
 | Repair followed by an explicit opt-out | 87 | Incorrect |
 | Worked example, then correct answer and deferred closure | 91 | Correct with retrieval invalid for independent credit |
 
-Both clean assessment responses projected `completion`, so callers inspecting deferred closure must check `receipt.feedbackClosed` rather than `state.phase`. **Post-fix status:** Optional `activeTimeSeconds` on `study_assess` is now implemented and verified in [tracked-operations.test.ts](../../tests/tracked-operations.test.ts) and [layer5-product-journeys.test.ts](../../tests/layer5-product-journeys.test.ts) across omitted time (`NULL`), `0` and positive integers under default auto-close, `closeIfComplete: false` surviving disconnect + `study_resume` auto-close, `repair`/`reconstruct`/`close_feedback` overwrite, invalid-value rejection, and read-only replay.
+[Tracked operation tests](../../tests/tracked-operations.test.ts) and [client journey tests](../../tests/layer5-product-journeys.test.ts) cover the updated path, including default closure, disconnect and resume, cumulative updates, invalid values and read-only replays. They cannot establish that a teacher will supply the timer reading.
 
-**Gate to start Track B** — Optional `activeTimeSeconds` on `study_assess` is verified in source (run timed comparisons on a build containing it). Remaining gates: author and second-reader-verify private matched cases, confirm all chosen visits on single-objective pilot goals are reachable in rehearsal through the actual teaching client with no leaked answers, duplicate credit, unresolved scoring ambiguity or failed assistance records. Never insert time estimates into the database or claim the existing report has them.
+**Proceed to feasibility** once both orders work on the intended client, a second reader verifies the private cases, the dry report reconciles and no answer leaks, duplicate credit, unresolved scoring ambiguity or missed assistance records remain. Otherwise fix the affected step and repeat it in disposable state.
 
 ## 3. Run a bounded Track B feasibility pilot
 

@@ -1,8 +1,17 @@
 # Learning OS v1.0 — Wayfinder Map & Architecture Blueprint
 
-**Created:** 2026-12-11 · **Header reconciled:** 2026-12-12  
-**Current Live State:** `:3093` serves Core `049d55f` (Contract `1.4.1`, SQLite schema `24`; `main` at `cf8caa2`). *(The 2026-12-11 blueprint below was originally drafted against `v0.6.0-1138c20c` / Core `c772732` / Contract `1.3.0`; see Layer 4 and Layer 5 dispositions at the bottom for superseded milestones.)*  
-**Active Study Track:** Start with the lightweight 7-day personal study loop (Track A) on live `:3093` before running controlled comparisons or widening pedagogy; see the [teaching effectiveness plan](2026-12-12-teaching-effectiveness-plan.md) for Track A vs. Track B scope.
+Created 2026-12-11. The original blueprint used `v0.6.0-1138c20c` (Core `c772732`, contract `1.3.0`). A 2026-12-12 check found Core `049d55f` on `:3093` with contract `1.4.1`. Treat these as historical snapshots. Check the serving build separately from Git before study. See the Layer 4 and Layer 5 dispositions below for superseded milestones.
+
+## Track A personal study
+
+Use one existing goal and a fresh teacher conversation on `:3093`. Keep the runtime stable for the week. The [teaching effectiveness plan](2026-12-12-teaching-effectiveness-plan.md) explains when to consider a separate controlled comparison.
+
+| When | What to do |
+| --- | --- |
+| Day 1 | Check the profile and goal. Complete one tracked lesson. The teacher uses `study_resume`, then `study_open` if a recommendation needs opening, `study_respond` for the answer and `study_assess` for grading. Ask “What did you record for my last answer?” Check the grade and help received against the receipt. |
+| Days 2–6 | Study naturally. Note when you returned without a reminder and one moment when the teacher helped or got in your way. |
+| Day 7 | Before review, try a fresh problem without hints and explain the decisive step. If help was needed, record it. If the selector offers different work, record what actually happened. An unfamiliar problem alone does not establish kernel transfer credit. |
+| Day 8 | Count unprompted return days. Review what you could do independently and what still needed support. Use one concrete example to guide the design discussion below. |
 
 ---
 
@@ -26,7 +35,7 @@ Ship **Learning OS `v1.0.0`** as a polished, **open-source, local-first CLI + se
 1. **Audience & hosting:** Open-source local-first CLI + self-hostable HTTP MCP; no multi-tenant SaaS.
 2. **Positioning:** Hybrid (universal ad-hoc + structured tracks + flagship "Learn / Verify Your Own Repo" capture).
 3. **Core vs. Lab boundary:** Unify runtime into public `learning-os`; keep evals, sealed holdouts, and personal Caddy/systemd configs private in `learning-os-mcp-lab`.
-4. **Sequencing:** Freeze `v1.0` runtime code for 7 days; complete a real N=1 study loop on live `v0.6.0-1138c20c` first (starting with a live tracked write-path lesson today).
+4. **Sequencing.** Complete [Track A](#track-a-personal-study) before the productization sprint.
 5. **Tracking:** Local Markdown map (`docs/agent-plans/v1-wayfinder-map.md`), not public GitHub Issues.
 
 ---
@@ -105,7 +114,7 @@ Port deterministic Layer-1 suites into Core `tests/`:
 | Phase | Timing | Primary Owner ("With Whom") | Scope & Exit Criteria |
 | :--- | :--- | :--- | :--- |
 | **Phase 0 — Housekeeping Closure** | Today | Coding agent on `arm_webharness` | Update stale v0.6.0 `"RELEASE HELD"` headers, publish this map, link from `docs/README.md`, commit & push cleanly. |
-| **Phase 1 — 7-Day Real N=1 Study Loop** | Days 1–7 *(code frozen)* | **You + fresh Gemini / ChatGPT / Codex chat** on live `:3093` (`v0.6.0-1138c20c`) | Day 1: complete one live tracked lesson (`resume_tracked_study` → answer → `record_tracked_assessment` → *"What did you record for my last answer?"*). Days 2–6: study naturally and log real friction. Day 7: run one unseen cue-free transfer check and count uncued return days. |
+| **Phase 1 — Personal study** | Days 1–7 (code frozen) | Learner and teacher | Follow [Track A](#track-a-personal-study). Record the independent check, return days and teaching friction. |
 | **Phase 2 — Round-2 Design Gate** | Day 8 (10–15 min) | Main planning chat on `arm_webharness` | Lock `D1`–`D7` using Day-7 evidence before opening implementation branches. |
 | **Phase 3 — `v1.0` Unification & Packaging Sprint** | Post-Day-8 | Main coding agent + Claive worktree workers (`learning-os`) | Execute in isolated git worktrees: **Workstream A** (Core+Lab MCP unification, 3 stress-test fixes, Layer-1 safety Vitest matrix), **Workstream B** (`repo`/`capture`/`setup`/`doctor`/`status`/`report`), **Workstream C** (packaging, docs/branch hygiene, clean-room `npm pack` CI). |
 | **Phase 4 — Validation, Cutover & `v1.0.0` Cut** | Post-Sprint | Coding agent + private `learning-os-mcp-lab` ops harness + you | Stage on `:3193`–`:3195` (disposable profiles), rehearse post-write rollback, run 5-min fresh-install test, cut over `:3093`–`:3095`, retire duplicate Lab runtime code, tag `v1.0.0`. |

@@ -1,15 +1,12 @@
 # How Learning OS will test and improve its teaching
 
-**Decision proposal · 12 December 2026 · Adult programming learners · Source reviewed through `cf8caa2` (live `:3093` serving `049d55f`, Contract `1.4.1`)**
+**Decision proposal · 12 December 2026 · Adult programming learners · Source reviewed through `ca88ce7`**
 
 A week after a lesson, can the learner solve an unfamiliar problem, explain the decisive step, and recognize when the same rule would fail? How much help, study time and frustration did it cost to get there?
 
-**Separate personal learning from comparative research.** Two distinct tracks prevent research ceremony from blocking real study:
+**Start with personal study.** Follow the [seven-day loop in the v1 wayfinder](v1-wayfinder-map.md#track-a-personal-study) and use the Day 8 review to choose one teaching problem worth investigating. The learner needs no research team, timing sheet or controlled comparison.
 
-- **Track A — Personal learning (start immediately).** Complete the lightweight 7-day personal study loop on live `:3093` (`049d55f`, Contract `1.4.1`) using the current teacher, log genuine teaching friction, test yourself independently on an unfamiliar problem on Day 7, and decide what deserves improvement on Day 8. No power analysis, research team, or elaborate timing sheet is needed. See the [v1 wayfinder map](v1-wayfinder-map.md).
-- **Track B — Teaching effectiveness research (separate, opt-in track).** Run controlled scaffold comparisons (`current_teaching` vs. `curated_scaffold`), single-variable adaptive teaching experiments, assessor calibration, durability checks, and — only when justified — multi-learner comparisons before changing product defaults. See the [Track B pilot runbook](../research/teaching-effectiveness-pilot.md).
-
-**First Track B deliverables** — Optional `activeTimeSeconds` on `study_assess` is now implemented and verified in source (surviving default auto-close and disconnects); next, author one private, reviewed pair of parallel tasks on single-objective pilot goals and rehearse on a build containing the fix. No human outcome is claimed here.
+**Use [Track B](../research/teaching-effectiveness-pilot.md) for a separate, optional comparison.** First prove the intended client can deliver both lesson orders and record time. The local rehearsal tested routing on synthetic profiles. Topic comparability and human learning outcomes remain open.
 
 ## 1. What excellent teaching should look like
 
@@ -88,21 +85,15 @@ These examples show the **same symptom requiring different teaching**. A learner
 
 ### Track A — Personal learning (start immediately)
 
-Do not wait on Track B telemetry fixes or controlled trial setup to start learning.
-
-- Run the 7-day personal study loop on live `:3093` (`049d55f`, Contract `1.4.1`) with the current teacher.
-- Study naturally, log genuine teaching friction, and complete an independent check on an unfamiliar case on Day 7.
-- Review what actually helped or got in the way on Day 8 before changing prompts, packs or product defaults.
+During the [personal study loop](v1-wayfinder-map.md#track-a-personal-study), capture one telling exchange. For example, “I could fill in the teacher’s table, but on Day 7 I couldn’t decide which events needed rows.” On Day 8, that observation could justify trying a partially blank table for this learner. A change to the default requires broader evidence.
 
 ### Track B — Controlled teaching research (opt-in, staged)
 
 #### Phase 0 — Rehearsal status and engineering readiness
 
-Synthetic Phase 0 rehearsals on isolated local profiles (`cf8caa2`) answered two critical operational questions and exposed one telemetry defect, which is now fixed in source:
-
-- **Selector delivery (verified with qualification):** Single-objective pilot goals delivered baseline, practice and simulated Day-7 visits with the expected task form (`predict` / `runtime_trace`) in both `transactions → retries` and `retries → transactions` orders; a shared multi-objective goal repeatedly picked `database-transactions` first. On default goals, simulated Day-7 visits returned `due_retrieval` with `novelty: "same"` rather than `transfer_needed`, because `transfer_needed` outranks `due_retrieval` only when `candidate.transfer === "required"` ([selector.ts](../../src/selection/selector.ts)). Independently authored unfamiliar Day-7 cases still score as independent in `eval:teacher -- outcomes` ([learning-outcomes.ts](../../src/evaluation/learning-outcomes.ts)), which checks `retrieval_valid === 1`, `hint_level === 0` and zero pre-response exposures rather than `novelty === "transfer"` — but the kernel’s `transfer_state` will not flip to `demonstrated` automatically unless the pilot goal configures required transfer.
-- **Active-time recording (fixed in source; pending deployment to live `:3093`):** Previously `study_assess` defaulted `closeIfComplete` to `true` without accepting `activeTimeSeconds`, and a disconnect before `close_feedback` lost timing when `study_resume` auto-closed feedback at [tracked-projection.ts](../../src/operations/tracked-projection.ts). `study_assess` now accepts optional `activeTimeSeconds` ([catalog.ts](../../src/mcp/catalog.ts), [tracked-operations.ts](../../src/operations/tracked-operations.ts)), preserving `NULL`-when-unknown, read-only replay safety, disconnect/resume survival, and later `repair`/`reconstruct`/`close_feedback` overwrite (verified in [tracked-operations.test.ts](../../tests/tracked-operations.test.ts) and [layer5-product-journeys.test.ts](../../tests/layer5-product-journeys.test.ts)). Live `:3093` (`049d55f`) predates this fix until deployed.
-- **Phase 0 exit:** Author one private matched pair (`database-transactions` and `retries-idempotency`) with second-reader verification, and rerun the rehearsal through the actual teaching client on a build containing the `activeTimeSeconds` fix. Follow the [Track B pilot runbook](../research/teaching-effectiveness-pilot.md).
+1. **Check delivery before writing cases.** The [local rehearsal](../research/teaching-effectiveness-pilot.md#selector-rehearsal) reached baseline, practice and simulated Day 7 in both topic orders with single-objective goals. Day 7 yielded `due_retrieval` with novelty `same`. Keep independent success on a fresh case separate from kernel transfer credit.
+2. **Check comparability.** Transactions and retries worked for routing, but the [curriculum](../../knowledge/backend-systems/manifest.json) makes transactions a prerequisite for retries. Screen for carryover, prerequisite knowledge and difficulty before selecting a pair.
+3. **Verify the client.** Follow the [delivery rehearsal](../research/teaching-effectiveness-pilot.md#rehearse-the-delivery-path) with synthetic data. Require reliable assistance records, timed assessments, restart recovery and a dry report before inviting a learner. A source change alone cannot establish what the connected teacher sends.
 
 #### Phase 1 — Bounded Track B feasibility comparison (N=1)
 
@@ -141,16 +132,15 @@ Run a larger multi-learner comparison only if Track B feasibility and grading ch
 
 ## 5. Engineering backlog, boundaries and document map
 
-### Verified Track B engineering backlog
+### Phase 2 engineering backlog
 
-None of these items block Track A’s 7-day personal study loop. Each has an explicit disposition verified against source at `cf8caa2`:
+The codebase supports assessment timing since `aaa20dd`. The [runbook](../research/teaching-effectiveness-pilot.md#rehearse-the-delivery-path) covers its use and limitations. The following decisions remain open. None blocks personal study.
 
-| Finding & source | Qualification | Track B disposition |
+| Current behavior | When to revisit | Smallest useful check |
 | --- | --- | --- |
-| **Active-time recording on default close and across disconnects** ([catalog.ts](../../src/mcp/catalog.ts), [tracked-operations.ts](../../src/operations/tracked-operations.ts), [tracked-projection.ts](../../src/operations/tracked-projection.ts)) | Previously `study_assess` defaulted `closeIfComplete: true` without `activeTimeSeconds`, and `study_resume` auto-closed open feedback via `autoCloseCompleteFeedback: true`. | **Implemented & verified in source:** optional `activeTimeSeconds` added to `study_assess`, preserving `NULL`-when-unknown, replay safety, disconnect/resume survival, and later `repair`/`reconstruct`/`close_feedback` overwrite. *(Live `:3093` on `049d55f` predates this fix until deployed.)* |
-| **`activeClaims` and `discriminationHint` omitted on `awaiting_response`** ([tracked-projection.ts](../../src/operations/tracked-projection.ts), [tracked-operations.ts](../../src/operations/tracked-operations.ts)) | When `autoOpenCalibrated: true` skips `recommendation`, active observed claims and confusable-concept hints are not surfaced on `awaiting_response`. | **Deferred Track B backlog:** project bounded `activeClaims` and `discriminationHint` onto `awaiting_response` without exposing private rubric criteria or calibration keys. |
-| **`discriminationHint` suppressed when `stage === "transfer"`** ([teacher-decision.ts](../../src/teacher-decision.ts)) | Suppressing explicit contrasts in learner-facing transfer prompts can be intentional so the prompt does not cue or leak the competing mechanism. | **Deferred Track B design check:** keep learner-facing transfer prompts cue-free while deciding whether teacher-internal context should retain confusable peers for assessment and repair. |
-| **`strategy === "learn"` recommends `worked_example` on new/unknown objectives** ([teacher-pedagogy.ts](../../src/teacher-pedagogy.ts)) | Applies only to new/unknown objectives after higher-priority checks (interview/mock, prior assistance, transfer, diagnostic/due retrieval, consecutive failures) and recommends offering an example rather than forcing it. | **Deferred Phase 2 experiment:** evaluate prerequisite-sensitive entry guidance (e.g., contrasting cases or brief prediction before instruction when prerequisites are met) rather than changing the rule without evidence. |
+| [Automatic opening](../../src/operations/tracked-operations.ts) can skip the recommendation. [`awaiting_response`](../../src/operations/tracked-projection.ts) omits `activeClaims` and the intent’s `discriminationHint`. | A teacher misses a known misconception after automatic opening. | Replay the same task through both paths. Test limited teacher context only if it improves the response without leaking a rubric, key or cue. |
+| [Teacher decision](../../src/teacher-decision.ts) avoids recommending `contrast_conditions` at the transfer stage even when the intent carries a hint. | The teacher overlooks a competing explanation during assessment or repair. | Preserve the cue-free prompt. Test whether surfacing the contrast after commitment improves diagnosis. |
+| [Pedagogy](../../src/teacher-pedagogy.ts) recommends offering a worked example for `learn` on new or unknown objectives after higher-priority checks. That branch does not inspect prerequisite mastery. | Prepared learners repeatedly find the example redundant. | Compare offering a prediction first with offering the example first. Keep help available and check stalls, withdrawals and delayed reasoning. |
 
 ### Engineering ownership boundaries
 
@@ -168,8 +158,8 @@ Each planning and pedagogy document owns one distinct scope so updates do not dr
 
 | Document | Single responsibility |
 | --- | --- |
-| [v1 wayfinder map](v1-wayfinder-map.md) | Active `v1.0` productization plan, live deployment state (`:3093`), and Track A 7-day personal study loop. |
-| [Teaching effectiveness plan](2026-12-12-teaching-effectiveness-plan.md) *(this doc)* | Research synthesis, teacher craft, Track A vs. Track B split, experiment queue, and deferred pedagogy/telemetry backlog. |
+| [v1 wayfinder map](v1-wayfinder-map.md) | Active `v1.0` productization plan and Track A seven-day personal study loop. |
+| [Teaching effectiveness plan](2026-12-12-teaching-effectiveness-plan.md) *(this doc)* | Research synthesis, teacher craft, Track A vs. Track B split, experiment queue, and deferred teaching decisions. |
 | [Teaching effectiveness pilot runbook](../research/teaching-effectiveness-pilot.md) | Track B controlled-comparison procedure, Phase 0 rehearsal record, denominator-safe reporting, and optional cohort criteria. |
 | [Learning-outcome reporting spec](../learning-outcome-pilot.md) | Read-only `eval:teacher -- outcomes` command, manifest v1 schema, and metric definitions. |
 | [Scaffold fading pilot](../scaffold-fading-pilot.md) | Implemented scaffold pack runtime contract, public workspace/kernel API, and verification boundaries. |

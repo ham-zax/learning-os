@@ -1,31 +1,8 @@
-# Learning-outcome pilot (proposed)
+# Learning-outcome reporting reference
 
-Status: proposed design plus read-only reporting tooling. **No pilot has been run.** Passing software tests shows the report is computed as described; it does not show that any teaching policy improves learning. The delayed follow-up is a human, time-dependent step.
+The read-only `eval:teacher -- outcomes` command summarizes tracked evidence. This document defines the version 1 manifest and metrics. The [Track B runbook](research/teaching-effectiveness-pilot.md) owns assignment, delivery, timing and interpretation. For ordinary personal study, follow [Track A](agent-plans/v1-wayfinder-map.md#track-a-personal-study).
 
-This document owns the **read-only reporting tool (`eval:teacher -- outcomes`), manifest v1 schema, and metric definitions** for Track B comparisons, implementing the measurement milestone in [scaffold-fading-pilot.md](scaffold-fading-pilot.md) (implemented scaffold runtime contract) after [pedagogy-priorities.md](research/pedagogy-priorities.md) (initial research note). Existing dogfood counts (`metrics`) describe activity, not teaching effectiveness.
-
-See the [teaching effectiveness plan](agent-plans/2026-12-12-teaching-effectiveness-plan.md) for the research synthesis and Track A vs. Track B roadmap, and the [Track B pilot runbook](research/teaching-effectiveness-pilot.md) for the controlled study procedure, Phase 0 rehearsal record, and denominator-safe reporting.
-
-## Question and conditions
-
-Does a curated scaffold sequence (worked example, completion, then independent work) lead to better **delayed, unassisted** performance on unfamiliar tasks than current teaching, at comparable study time?
-
-| Condition | Teaching |
-| --- | --- |
-| `current_teaching` | The teacher's present policy, without the curated scaffold packs |
-| `curated_scaffold` | The same teacher, offering the pack's worked example and completion where the learner needs help |
-
-Everything else is held constant: teacher, delivery context, objective family difficulty, feedback style and total study time.
-
-## Design
-
-- **Matched objective families.** Choose pairs of unfamiliar objectives of similar difficulty (for example promises and transaction traces). Assign one of each pair to each condition. Record each pair's difficulty rating before teaching; report it, do not tune it afterwards.
-- **Counterbalance.** Alternate which family receives which condition and which is studied first (`AB` / `BA`) across learners where feasible. Record the order in `taskDesign.order`. With one learner, order and family effects cannot be separated from the condition; say so.
-- **Baseline.** Before teaching, give an equivalent unseen task per objective. Use the existing frozen-challenge flow so the result is an ordinary evidence event with no help.
-- **Delayed task.** After roughly one week, give a different unseen task from the same task form and difficulty. Never reuse the baseline or teaching code. Follow-up timing is a pilot choice, not an FSRS replacement; the scheduler continues to own review.
-- **Frozen rubrics.** Write and freeze each rubric (and, for executable tasks, the checking source) before teaching. Keep held-out task text outside `knowledge/` so normal curriculum discovery, packaging and scaffold lookup never expose it.
-- **Study time.** Pass optional `activeTimeSeconds` on `study_assess` (persisting across default auto-close as well as deferred closure and disconnect/resume; subsequent `study_repair` actions — `repair`, `reconstruct`, or `close_feedback` — can overwrite with a cumulative total or preserve the saved time when omitted). Run timed comparisons on a build containing this fix rather than older releases where auto-close stranded `time_spent_seconds` as `NULL`. Follow the [rehearsal procedure](research/teaching-effectiveness-pilot.md#rehearse-the-delivery-path). Keep total study time comparable between conditions. Time that was not recorded stays unknown.
-- **Secondary measures** (read from existing records, not scored here): hint depth, reveal frequency, recurring misconception, return.
+Use `current_teaching` for ordinary teaching without the curated pack and `curated_scaffold` when the pack is offered as needed. Keep the assigned condition if the learner declines help. Record actual study order in `taskDesign.order`. The report treats order, form and difficulty as descriptive labels.
 
 ## Held-out materials
 
@@ -79,13 +56,11 @@ Each entry shows the baseline and follow-up results, scores, independence, hints
 
 `simpleChange` is later minus earlier score, with gain per recorded study minute where time is usable. It is **not** baseline-adjusted, and the report states `baselineAdjustment: "not_performed"` and `causalClaim: "none"`. A genuine adjustment (for example modelling the delayed score on the baseline, condition, order and difficulty) needs a separate model specified before looking at outcomes. Do not read raw gain per minute alone: it can reward learners who already knew the material and hide weak absolute scores, so report it next to raw baseline and delayed scores.
 
-## Running it (human steps)
+### Checks outside the report
 
-1. Prepare and freeze the matched baseline and delayed tasks outside the repository.
-2. Run baselines, teach each objective under its assigned condition, recording active time on every study attempt.
-3. Wait roughly one week; run the delayed tasks without help.
-4. Build the manifest from the recorded evidence ids and study attempt ids.
-5. Run `outcomes`, report non-returners and assisted follow-ups, and review the notes before interpreting any means.
+- Follow the [timing procedure](research/teaching-effectiveness-pilot.md#rehearse-the-delivery-path). Full coverage cannot detect omitted attempt IDs or time spent after the last saved value.
+- Check the actual follow-up window and item unfamiliarity separately. The independent-score mean excludes assisted and missing follow-ups and can include late answers.
+- Report [demonstrated independent success](research/teaching-effectiveness-pilot.md#read-three-numbers-together) alongside that mean. Divide first, in-window, independently correct answers by **all assigned objectives whose window has closed**. A missing demonstration stays in the denominator without receiving a numerical grade.
 
 ## Limitations
 

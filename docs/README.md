@@ -23,8 +23,8 @@ Learning OS is easiest to use through an AI agent that can access the repository
 
 ## Product and engineering roadmap
 
-- [Learning OS v1.0 wayfinder map & architecture blueprint](agent-plans/v1-wayfinder-map.md) — active productization plan, Track A 7-day personal study loop (live `:3093` on `049d55f` / Contract `1.4.1`), Layer 4–5 dispositions, and `v1.0` packaging.
-- [Teaching effectiveness plan](agent-plans/2026-12-12-teaching-effectiveness-plan.md) — research synthesis, concrete teacher craft, Track A vs. Track B roadmap, experiment queue, and deferred pedagogy/telemetry backlog.
+- [Learning OS v1.0 wayfinder map & architecture blueprint](agent-plans/v1-wayfinder-map.md#track-a-personal-study) — Track A seven-day personal study loop, productization plan, Layer 4–5 dispositions, and `v1.0` packaging.
+- [Teaching effectiveness plan](agent-plans/2026-12-12-teaching-effectiveness-plan.md) — research synthesis, concrete teacher craft, Track A vs. Track B roadmap, experiment queue, and deferred teaching decisions.
 - [Teaching effectiveness pilot runbook](research/teaching-effectiveness-pilot.md) — Track B controlled-comparison procedure, Phase 0 rehearsal record, denominator-safe reporting, and optional cohort criteria.
 - [Learning-outcome reporting spec](learning-outcome-pilot.md) — read-only `eval:teacher -- outcomes` manifest schema and metric definitions (see also [scaffold-fading-pilot.md](scaffold-fading-pilot.md) for the implemented scaffold runtime contract and [pedagogy-priorities.md](research/pedagogy-priorities.md) for the initial research note).
 - [Core improvement roadmap](core-improvement-roadmap.md) — current integration status, prioritized shared-kernel improvements, teaching/evaluation follow-ups, and release boundaries.
