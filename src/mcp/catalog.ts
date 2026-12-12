@@ -43,10 +43,18 @@ export const PacePreferenceSchema = z.enum(["standard", "slow"]);
 export const DepthPreferenceSchema = z.enum(["overview", "standard", "deep"]);
 
 const teachingPreferences = {
-  modeHint: AdhocModeHintSchema.optional(),
-  questioning: QuestioningPreferenceSchema.optional(),
-  pace: PacePreferenceSchema.optional(),
-  depth: DepthPreferenceSchema.optional(),
+  modeHint: AdhocModeHintSchema.optional().describe(
+    "Omit by default. Set explain only if learner explicitly asks for no questions; never for summaries.",
+  ),
+  questioning: QuestioningPreferenceSchema.optional().describe(
+    "Omit by default (auto). Set none only if learner explicitly refuses questions; never for summaries.",
+  ),
+  pace: PacePreferenceSchema.optional().describe(
+    "Omit unless learner explicitly asks to slow down (one distinction per turn).",
+  ),
+  depth: DepthPreferenceSchema.optional().describe(
+    "Omit unless learner explicitly asks for overview or deep detail.",
+  ),
 };
 const nonBlank = nonEmpty.regex(/\S/);
 const teachingQuestion = nonBlank.max(4096);

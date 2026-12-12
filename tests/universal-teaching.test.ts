@@ -66,7 +66,7 @@ describe("Universal teaching consolidation", () => {
 
   describe("Authoritative teaching contract and directive assembly", () => {
     it("loads slices and ad-hoc directives from the single canonical Core contract", () => {
-      expect(teachingContractVersion).toBe("1.5.0");
+      expect(teachingContractVersion).toBe("1.5.1");
       expect(teachingContractSha256).toMatch(/^[a-f0-9]{64}$/);
       expect(getTeachingContractSlice("unknown_situation")).toEqual([]);
       expect(getTeachingContractSlice("adhoc_source_privacy").length).toBeGreaterThan(0);
@@ -159,10 +159,26 @@ describe("Universal teaching consolidation", () => {
     it("advertises shared optional preferences in both strict tool schemas", () => {
       const tools = buildPublicToolCatalog();
       const preferences = {
-        modeHint: { type: "string", enum: ["adaptive", "explain", "stepwise"] },
-        questioning: { type: "string", enum: ["auto", "none", "guided"] },
-        pace: { type: "string", enum: ["standard", "slow"] },
-        depth: { type: "string", enum: ["overview", "standard", "deep"] },
+        modeHint: {
+          type: "string",
+          enum: ["adaptive", "explain", "stepwise"],
+          description: "Omit by default. Set explain only if learner explicitly asks for no questions; never for summaries.",
+        },
+        questioning: {
+          type: "string",
+          enum: ["auto", "none", "guided"],
+          description: "Omit by default (auto). Set none only if learner explicitly refuses questions; never for summaries.",
+        },
+        pace: {
+          type: "string",
+          enum: ["standard", "slow"],
+          description: "Omit unless learner explicitly asks to slow down (one distinction per turn).",
+        },
+        depth: {
+          type: "string",
+          enum: ["overview", "standard", "deep"],
+          description: "Omit unless learner explicitly asks for overview or deep detail.",
+        },
       };
       expect(tools.find(({ name }) => name === "teach_topic")?.inputSchema).toEqual({
         type: "object",

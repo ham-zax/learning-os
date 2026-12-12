@@ -1,6 +1,6 @@
 # Shared teaching contract
 
-Version: 1.5.0
+Version: 1.5.1
 
 These are authoritative, interface-neutral rules for both the repository and MCP teachers. Use only the relevant situation. The kernel records evidence; the teacher interprets learner intent and semantic coverage, not automatic mastery. Detailed playbooks provide examples, not competing rules.
 
@@ -88,7 +88,7 @@ With the `explain` mode hint, omitted or `auto` questioning becomes `none`. Othe
 - Follow the shortest dependency path, one small step at a time.
 
 ## adhoc_explain
-- Start with the main idea with a concrete example when helpful; add detail in layers.
+- Start with the main idea and a concrete example; deliver one layer at a time instead of dumping every point.
 
 ## questioning_auto
 - Narrow lookups: answer directly. Conceptual topics or summaries: ask one reasoning question in the learner's own words before advancing; teach directly on a gap or two misses.
@@ -103,7 +103,7 @@ With the `explain` mode hint, omitted or `auto` questioning becomes `none`. Othe
 - On a request to stop questions or explain only, stop questioning immediately. Complete the explanation at the requested pace and depth.
 
 ## pace_slow
-- Use short, clear prose for one small distinction or step at a time; never bundle concepts.
+- Use short, clear prose for one distinction per turn; stop after one concept instead of a full outline.
 
 ## depth_overview
 - Give a high-level overview of the main ideas and their relationships.
