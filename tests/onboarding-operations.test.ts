@@ -112,7 +112,7 @@ describe("conversational onboarding without a transport", () => {
       for (const request of [next, original]) {
         await expect(contender.callTool("study_onboard", { action: "confirm", ...request }))
           .rejects.toMatchObject({ code: "INTENT_STORE_LOCKED" });
-        expect(durableFiles()).toEqual(before);
+        expectUnchangedFiles(before);
       }
       owner.close();
       expect(await contender.callTool("study_onboard", { action: "confirm", ...original })).toMatchObject({ alreadyApplied: true });
@@ -172,6 +172,15 @@ describe("conversational onboarding without a transport", () => {
       .map((entry) => join(entry.parentPath, entry.name))
       .sort()
       .map((path) => [path, readFileSync(path)] as const);
+  }
+
+  function expectUnchangedFiles(before: ReturnType<typeof durableFiles>) {
+    const after = durableFiles();
+    expect(after.map(([path]) => path)).toEqual(before.map(([path]) => path));
+    // Compare the entire file without asking Vitest to traverse each byte.
+    for (const [index, [path, bytes]] of after.entries()) {
+      expect(bytes.equals(before[index]![1]), `File changed: ${path}`).toBe(true);
+    }
   }
 
   function expectEmptyStore() {
@@ -427,7 +436,7 @@ describe("conversational onboarding without a transport", () => {
       activatedObjectives: first.activatedObjectives,
       selectedProfile: null,
     });
-    expect(durableFiles()).toEqual(before);
+    expectUnchangedFiles(before);
     readDb("economics", (db) => {
       expect(listGoals(db)).toHaveLength(1);
       expect(db.prepare("SELECT id FROM learning_objectives").all()).toHaveLength(2);
@@ -444,7 +453,7 @@ describe("conversational onboarding without a transport", () => {
     }));
     const before = durableFiles();
     expect(() => onboarding.confirm(request)).toThrowError(expect.objectContaining({ code: "GOAL_CONFLICT" }));
-    expect(durableFiles()).toEqual(before);
+    expectUnchangedFiles(before);
   });
 
   it("rejects missing and occupied profile targets without writes", () => {
@@ -455,7 +464,7 @@ describe("conversational onboarding without a transport", () => {
     profiles.createProfile({ id: "economics", displayName: "Existing learner" }, { dataDir });
     const before = durableFiles();
     expect(() => onboarding.confirm(confirmation(economics).request)).toThrowError(expect.objectContaining({ code: "PROFILE_EXISTS" }));
-    expect(durableFiles()).toEqual(before);
+    expectUnchangedFiles(before);
   });
 
   it("reuses matching topics and objectives without changing their evidence, cards, or projections", () => {
@@ -496,7 +505,7 @@ describe("conversational onboarding without a transport", () => {
     input.intake.mustCover!.push({ label: "Deductive reasoning", custom: true });
     const { request } = confirmation(input);
     expect(() => onboarding.confirm(request)).toThrow(/Existing concept metadata conflicts.*inductive-reasoning/);
-    expect(durableFiles()).toEqual(before);
+    expectUnchangedFiles(before);
     expect(readDb("economics", (db) => listGoals(db).map(({ id }) => id))).toEqual([first.goalId]);
     expect(profiles.getActiveProfile({ dataDir })?.id).toBe("economics");
   });
