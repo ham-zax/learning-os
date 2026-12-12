@@ -18,7 +18,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
-import { CURRENT_SCHEMA_VERSION } from "../db/schema.js";
+import { ATTEMPT_CONFIDENCE_SQL, CURRENT_SCHEMA_VERSION, HAS_ATTEMPT_CONFIDENCE_SQL } from "../db/schema.js";
 import { createDatabase } from "../db/database.js";
 import { parseIntentJournal, summarizeIntentJournal } from "../operations/intent-store.js";
 import { isPathInsideGitRepo, resolveProspectivePath, resolveRuntimeDataDir } from "../runtime-config.js";
@@ -535,6 +535,8 @@ function validateSnapshotDatabase(path: string): void {
     const schemaQuery = "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name";
     const expected = createDatabase(":memory:");
     try {
+      // Check the optional table against our exact DDL, just like every core table.
+      if (db.prepare(HAS_ATTEMPT_CONFIDENCE_SQL).get()) expected.exec(ATTEMPT_CONFIDENCE_SQL);
       if (JSON.stringify(db.prepare(schemaQuery).all()) !== JSON.stringify(expected.prepare(schemaQuery).all())) {
         throw new Error("Snapshot database does not match the current learner schema.");
       }

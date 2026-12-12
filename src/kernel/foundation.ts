@@ -167,6 +167,47 @@ function requireNonEmpty(value: string, label: string): string {
   return value;
 }
 
+const RECONSTRUCTION_NON_ANSWERS = [
+  "yes", "yeah", "yep", "yup", "no", "nah", "nope",
+  "ok", "okay", "sure", "alright", "all right",
+  "got it", "i get it", "i see", "i understand", "understood",
+  "makes sense", "that makes sense", "sounds good", "thanks", "thank you",
+  "i don't know", "i do not know", "don't know", "idk", "no idea", "i have no idea",
+  "not sure", "i'm not sure", "i am not sure", "i think so", "no answer",
+] as const;
+
+const RECONSTRUCTION_NON_ANSWER_PREFIXES = [...RECONSTRUCTION_NON_ANSWERS].sort((a, b) => b.length - a.length);
+
+function isAcknowledgmentOnly(reply: string): boolean {
+  // Classify a copy only. Preserve short code answers, including quoted operators.
+  const plain = reply.normalize("NFKC").toLowerCase().replaceAll("’", "'")
+    .replace(/[\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D,!.?;:…]+/gu, " ").trim();
+  if (!plain) return true;
+  const words = plain.replace(/[\p{Dash_Punctuation}“”"*`_()]+/gu, " ").replace(/\s+/gu, " ").trim();
+  if (!words) return false;
+  let remaining = words;
+  while (remaining.length > 0) {
+    const prefix = RECONSTRUCTION_NON_ANSWER_PREFIXES.find(
+      (phrase) => remaining === phrase || remaining.startsWith(`${phrase} `),
+    );
+    if (!prefix) return false;
+    remaining = remaining.slice(prefix.length).trimStart();
+  }
+  return true;
+}
+
+function requireReconstructionResponse(value: string): string {
+  const reply = typeof value === "string" ? value.trim() : "";
+  if (isAcknowledgmentOnly(reply)) {
+    throw new OperationError(
+      "RECONSTRUCTION_RESPONSE_REQUIRED",
+      "The reconstruction is still pending. Answer the saved question in your own words, or choose outcome='opted_out' if you want to skip it.",
+      true,
+    );
+  }
+  return value;
+}
+
 function validateActiveTimeSeconds(value: number | undefined): number | undefined {
   if (value === undefined) return undefined;
   if (!Number.isInteger(value) || value < 0) {
@@ -1658,9 +1699,8 @@ export function resolveSessionReconstruction(
       throw new Error(`Session ${sessionId} reconstruction requires submitted learner work`);
     }
 
-    persistActiveTime(db, session.active_attempt_id, input.activeTimeSeconds);
     if (input.outcome === "completed") {
-      const responseText = requireNonEmpty(input.responseText, "Reconstruction response");
+      const responseText = requireReconstructionResponse(input.responseText);
       if (input.questionSeq !== undefined) {
         answerAttemptSubquestion(db, attempt.id, {
           seq: input.questionSeq,
@@ -1684,6 +1724,7 @@ export function resolveSessionReconstruction(
     } else if ("responseText" in input && input.responseText !== undefined) {
       throw new Error("Reconstruction opt-out must not include a learner reconstruction response");
     }
+    persistActiveTime(db, session.active_attempt_id, input.activeTimeSeconds);
     db.prepare(`UPDATE sessions SET reconstruction_status = ? WHERE id = ?`)
       .run(input.outcome, sessionId);
     setSessionToNextUnresolvedOrComplete(db, sessionId, true);

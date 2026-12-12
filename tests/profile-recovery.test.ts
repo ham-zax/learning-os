@@ -131,13 +131,14 @@ describe("profile recovery and registry coordination", () => {
     expect(() => statSync(join(dataDir, "profiles", "invalid"))).toThrow();
   });
 
-  it.each(["schema", "foreign-key"])("rejects a checksum-valid snapshot with invalid %s", async (invalid) => {
+  it.each(["schema", "confidence-table", "foreign-key"])("rejects a checksum-valid snapshot with invalid %s", async (invalid) => {
     createProfile({ id: "learner", displayName: "Learner" }, { dataDir });
     const snapshot = join(root, "snapshot");
     await backupProfile(snapshot, "learner", { dataDir });
     const path = join(snapshot, "tutor.db");
     const db = new Database(path);
     if (invalid === "schema") db.exec("DROP TABLE concepts");
+    else if (invalid === "confidence-table") db.exec("CREATE TABLE attempt_confidence (attempt_id INTEGER, confidence TEXT)");
     else {
       db.pragma("foreign_keys = OFF");
       db.prepare("INSERT INTO concepts (id, topic_id, title) VALUES ('orphan', 'missing', 'Orphan')").run();

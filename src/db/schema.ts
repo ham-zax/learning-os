@@ -1,5 +1,13 @@
 export const CURRENT_SCHEMA_VERSION = 24;
 
+/** Optional teacher metadata, installed on the first explicit confidence report.
+ * Absence on existing v24 stores means no reports. Core evidence stays unchanged. */
+export const ATTEMPT_CONFIDENCE_SQL = `CREATE TABLE IF NOT EXISTS attempt_confidence (
+  attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id) ON DELETE CASCADE,
+  confidence TEXT NOT NULL CHECK (confidence IN ('low', 'medium', 'high'))
+)`;
+export const HAS_ATTEMPT_CONFIDENCE_SQL = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'attempt_confidence'";
+
 export const CURRENT_SCHEMA_SQL = String.raw`
 CREATE TABLE topics (
     id          TEXT PRIMARY KEY,

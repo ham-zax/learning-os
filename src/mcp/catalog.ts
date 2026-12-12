@@ -330,7 +330,7 @@ export function buildPublicToolCatalog(configuredRepos: readonly string[] = []):
     },
     {
       name: "study_repair",
-      description: "Record corrective repair, resolve reconstruction, or close completed feedback.",
+      description: "Save explanation and reconstructionQuestion before display, resolve reconstruction, or close feedback.",
       inputSchema: toPublicInputSchema(StudyRepairSchema),
     },
     {

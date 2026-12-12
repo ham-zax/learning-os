@@ -8,6 +8,7 @@ import type Database from "better-sqlite3";
 import { getRepositoryCaptureContext, type RepositoryCaptureContext } from "../kernel/capture-context.js";
 import {
   getGoalBookmark,
+  getInteractionPreferences,
   getPracticalWorkPolicy,
   getSession,
   type GoalBookmark,
@@ -29,7 +30,7 @@ import { allowsDesignInterviewProbe, getAttemptSubquestions, getSessionQuestionP
 import { getSessionScaffoldPresentations } from "../kernel/scaffolds.js";
 import { verifyPackagedPredictionChallenge, type CalibratedPredictionCaseRef } from "../knowledge/challenge-calibration.js";
 import type { ChallengeIntent } from "../selection/types.js";
-import type { PedagogyDirective } from "../teacher-pedagogy.js";
+import { derivePedagogyDirective, type PedagogyDirective } from "../teacher-pedagogy.js";
 import type { TeacherKernel } from "../teacher.js";
 import { computeStepProgress, matchedScaffolds, safeStepProgress, structuralProgress } from "./episode.js";
 
@@ -101,6 +102,7 @@ export function buildCleanPrompt(
 export interface CurrentQuestionMeta {
   seq: number;
   chunking: "default" | "atomic";
+  openedAt?: string;
   scopeNote?: string;
 }
 
@@ -356,7 +358,10 @@ export type TrackedSessionState =
       phase: "reconstruction";
       sessionId: number;
       attemptId: number;
+      feedback: SessionFeedback;
+      repairExplanation: string | null;
       reconstructionPrompt: CleanPrompt;
+      bookmark: GoalBookmark | null;
       currentQuestion: CurrentQuestionMeta | null;
       currentQuestionSeq: number | null;
     })
@@ -540,8 +545,18 @@ function projectSavedSessionState(
       const firstObjective = challenge.targets[0] ? kernel.getLearningObjective(challenge.targets[0].objectiveId) : undefined;
       const scaffoldIntent = intent ?? (firstObjective ? { conceptId: firstObjective.concept_id, capabilityId: firstObjective.capability_id as ChallengeIntent["capabilityId"] } : null);
       const availableScaffolds = !isInterview && scaffoldIntent ? matchedScaffolds(kernel, scaffoldIntent) : [];
-      const pedagogy = intent ? kernel.getPedagogyRecommendation(intent) : null;
+      let pedagogy = intent ? kernel.getPedagogyRecommendation(intent, { hasAssistance }) : null;
+      // Imported exercises can have frozen transfer targets without a selection intent.
+      if (!intent && scaffoldIntent && challenge.targets.some(target => target.novelty === "transfer")) {
+        pedagogy = derivePedagogyDirective({
+          intent: { deliveryContext: session.mode, novelty: "transfer", capabilityId: scaffoldIntent.capabilityId },
+          interactionPreferences: getInteractionPreferences(db), hasAssistance,
+        });
+      }
       const currentQuestion = buildCurrentQuestionMeta(presentation);
+      if (currentQuestion && state) {
+        currentQuestion.openedAt = state.subquestions.find(q => q.seq === currentQuestion.seq)?.opened_at;
+      }
       return {
         phase: "awaiting_response",
         profile,
@@ -596,6 +611,8 @@ function projectSavedSessionState(
 
     case "reconstruct": {
       const currentQuestion = buildCurrentQuestionMeta(presentation);
+      const repair = readAssistanceHistory(db, session.id, resumed).exposures
+        .findLast(item => item.exposureType === "corrective_feedback_shown");
       return {
         phase: "reconstruction",
         profile,
@@ -603,7 +620,10 @@ function projectSavedSessionState(
         sessionId: session.id,
         attemptId: attempt.id,
         practicalWork,
+        feedback,
+        repairExplanation: repair?.content ?? null,
         reconstructionPrompt: buildCleanPrompt(presentation, null),
+        bookmark,
         currentQuestion,
         currentQuestionSeq: currentQuestion?.seq ?? null,
       };
@@ -624,7 +644,8 @@ function projectSavedSessionState(
             attemptId: attempt.id,
             practicalWork,
             feedbackClosed: true,
-            ...(ungradable ? { assessmentStatus: "ungradable" as const, feedback } : {}),
+            feedback,
+            ...(ungradable ? { assessmentStatus: "ungradable" as const } : {}),
           };
         }
         return {
@@ -636,7 +657,8 @@ function projectSavedSessionState(
           pendingAttemptId: closed.active_attempt_id ?? null,
           practicalWork,
           feedbackClosed: true,
-          ...(ungradable ? { assessmentStatus: "ungradable" as const, feedback } : {}),
+          feedback,
+          ...(ungradable ? { assessmentStatus: "ungradable" as const } : {}),
         };
       }
       return {
@@ -647,7 +669,8 @@ function projectSavedSessionState(
         attemptId: attempt.id,
         practicalWork,
         feedbackClosed: false,
-        ...(ungradable ? { assessmentStatus: "ungradable" as const, feedback } : {}),
+        feedback,
+        ...(ungradable ? { assessmentStatus: "ungradable" as const } : {}),
       };
     }
 

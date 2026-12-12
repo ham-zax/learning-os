@@ -60,11 +60,13 @@ import {
 } from "./runtime-config.js";
 import { resolveRuntimeIdentity } from "./runtime-identity.js";
 import { getDueObjectives } from "./scheduler/index.js";
+import { deriveTeachingDecision } from "./teacher-decision.js";
 import {
   getTrackedPhaseGuidance,
   teachingContractSha256,
   teachingContractVersion,
 } from "./teacher-guidance.js";
+import type { ConfidenceFeedbackDirective } from "./teacher-pedagogy.js";
 import { createTeacherKernel, type TeacherKernel } from "./teacher.js";
 
 const PACKAGE_VERSION: string = (() => {
@@ -123,8 +125,25 @@ export interface LearningOsRuntime {
   close(): void;
 }
 
-function attachTrackedGuidance(state: TrackedSessionState | null | undefined) {
-  return getTrackedPhaseGuidance(state);
+function withTrackedTeaching<T extends { state?: TrackedSessionState | null }>(
+  result: T,
+  options?: {
+    resumed?: boolean;
+    confidence?: ConfidenceFeedbackDirective;
+    reconstructionOutcome?: "completed" | "opted_out";
+  },
+) {
+  const decision = result.state
+    ? deriveTeachingDecision(result.state, options?.confidence, options?.reconstructionOutcome)
+    : undefined;
+  const guidance = getTrackedPhaseGuidance(result.state, {
+    resumeWorkedExample: options?.resumed && decision?.recommendedMove === "fade_worked_example",
+  });
+  return {
+    ...result,
+    ...(guidance ? { teachingGuidance: guidance } : {}),
+    ...(decision ? { teachingDecision: decision } : {}),
+  };
 }
 
 function parseNoteScope(scopeKind: string | undefined, scopeId: string | undefined): RevisionNoteScope {
@@ -475,15 +494,13 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
           ...(deliveryContext !== undefined ? { mainDeliveryContext: deliveryContext } : {}),
           autoOpenCalibrated: args.autoOpenCalibrated ?? true,
         });
-        const guidance = attachTrackedGuidance(result.state);
-        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+        return withTrackedTeaching(result, { resumed: true });
       }
 
       case "study_open": {
         const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_open.parse>);
         const result = tracked.open(args);
-        const guidance = attachTrackedGuidance(result.state);
-        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+        return withTrackedTeaching(result);
       }
 
       case "study_respond": {
@@ -531,15 +548,14 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
             ...(rest.criterionIndex !== undefined ? { criterionIndex: rest.criterionIndex } : {}),
           });
         }
-        const guidance = attachTrackedGuidance(result.state);
-        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+        return withTrackedTeaching(result);
       }
 
       case "study_assess": {
         const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assess.parse>;
         const result = tracked.assess(args);
-        const guidance = attachTrackedGuidance(result.state);
-        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+        const confidence = result.receipt.confidenceGuidance as ConfidenceFeedbackDirective | undefined;
+        return withTrackedTeaching(result, { confidence });
       }
 
       case "study_assist": {
@@ -571,8 +587,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
             stage: rest.stage,
           });
         }
-        const guidance = attachTrackedGuidance(result.state);
-        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+        return withTrackedTeaching(result);
       }
 
       case "study_repair": {
@@ -586,8 +601,9 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         } else {
           result = tracked.closeFeedback(rest);
         }
-        const guidance = attachTrackedGuidance(result.state);
-        return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
+        return withTrackedTeaching(result, {
+          reconstructionOutcome: action === "reconstruct" ? rest.outcome : undefined,
+        });
       }
 
       case "study_lifecycle": {

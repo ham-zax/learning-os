@@ -15,6 +15,7 @@ import {
   getAdhocTeachingSlice,
   getResponseGuidance,
   getTeachingGuidance,
+  getTrackedPhaseGuidance,
   resolveTeachingPreferences,
   teachingContractSha256,
   teachingContractVersion,
@@ -170,5 +171,75 @@ describe("shared teaching contract", () => {
     expect(guidance.situations).toEqual(["performance_coverage", "interview_mock"]);
     expect(guidance.rules.join(" ")).toContain("Defer coaching");
     expect(guidance.rules.join(" ")).not.toContain("persist the verbatim partial answer and advance");
+  });
+
+  it("excludes delivery checks from performance modes and other phases", () => {
+    for (const state of [
+      { phase: "awaiting_response", deliveryContext: "mock" },
+      { phase: "awaiting_response", deliveryContext: "interview" },
+      { phase: "awaiting_assessment" },
+    ]) {
+      const guidance = getTrackedPhaseGuidance({ ...state, hasAssistance: true }, { resumeWorkedExample: true });
+      expect(guidance?.situations).not.toContain("resume_worked_example");
+    }
+  });
+
+  it("routes tracked phases to assisted_response, continue_response, successful_feedback, and preserves interview transfer", () => {
+    const assisted = getTrackedPhaseGuidance({
+      phase: "awaiting_response",
+      deliveryContext: "practice",
+      hasAssistance: true,
+      pedagogy: { stage: "independent" },
+    });
+    expect(assisted?.situations).toContain("assisted_response");
+    expect(assisted?.situations).not.toContain("independent");
+
+    const continuing = getTrackedPhaseGuidance({
+      phase: "awaiting_response",
+      deliveryContext: "practice",
+      hasAssistance: false,
+      answeredSubquestions: [{ seq: 1 }],
+      pedagogy: { stage: "independent" },
+    });
+    expect(continuing?.situations).toContain("continue_response");
+    expect(continuing?.situations).not.toContain("independent");
+
+    for (const progress of [{ answeredSubquestions: [{ seq: 1 }] }, { currentQuestion: { chunking: "atomic" } }]) {
+      const state = { phase: "awaiting_response", deliveryContext: "practice", ...progress,
+        pedagogy: { stage: "transfer" as const } };
+      const guidance = getTrackedPhaseGuidance(state);
+      expect(guidance?.situations).toEqual(expect.arrayContaining(["continue_response", "transfer"]));
+      expect(guidance?.rules.join(" ")).toContain("Give no retrieval cues");
+      expect(getTrackedPhaseGuidance({ ...state, hasAssistance: true })?.situations).not.toContain("transfer");
+    }
+
+    const interviewTransfer = getTrackedPhaseGuidance({
+      phase: "awaiting_response",
+      deliveryContext: "interview",
+      designInterviewProbes: true,
+      answeredSubquestions: [{ seq: 1 }],
+      pedagogy: { stage: "transfer" },
+    });
+    expect(interviewTransfer?.situations).toEqual([
+      "performance_coverage",
+      "interview_mock",
+      "design_interview",
+      "transfer",
+    ]);
+
+    expect(getTrackedPhaseGuidance({
+      phase: "completion",
+      feedback: { nextAction: "complete_feedback" },
+    })?.situations).toEqual(["successful_feedback"]);
+
+    expect(getTrackedPhaseGuidance({
+      phase: "pending_attempt",
+      feedback: { nextAction: "complete_feedback" },
+    })?.situations).toEqual(["successful_feedback"]);
+
+    expect(getTrackedPhaseGuidance({
+      phase: "completion",
+      feedback: { nextAction: "review_ungradable" },
+    })).toBeUndefined();
   });
 });

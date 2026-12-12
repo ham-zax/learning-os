@@ -41,6 +41,10 @@ const REQUIRED_SITUATIONS = [
   "performance_coverage",
   "capability_visuals",
   "learner_signals",
+  "assisted_response",
+  "resume_worked_example",
+  "continue_response",
+  "successful_feedback",
   "adhoc_boundary",
   "adhoc_adaptive",
   "adhoc_presentation",
@@ -104,6 +108,8 @@ export function getResponseGuidance(
   mode: string,
   designInterviewProbes = false,
   pedagogyStage?: PedagogyStage | null,
+  progress?: "assisted_response" | "continue_response",
+  resumeWorkedExample = false,
 ) {
   if (mode === "interview" || mode === "mock") {
     return getTeachingGuidance(
@@ -117,7 +123,10 @@ export function getResponseGuidance(
     "answer_coverage",
     "learner_signals",
     "capability_visuals",
-    ...(pedagogyStage ? [pedagogyStage] : []),
+    ...(progress ? [progress] : []),
+    ...(progress === "assisted_response" && resumeWorkedExample ? ["resume_worked_example"] : []),
+    ...(pedagogyStage && (!progress || (progress === "continue_response" && pedagogyStage === "transfer"))
+      ? [pedagogyStage] : []),
   );
 }
 
@@ -126,13 +135,20 @@ export interface TrackedGuidanceInput {
   deliveryContext?: string;
   designInterviewProbes?: boolean;
   pedagogy?: { stage: PedagogyStage } | null;
+  hasAssistance?: boolean;
+  answeredSubquestions?: readonly unknown[];
+  currentQuestion?: { chunking: string } | null;
+  feedback?: { nextAction: string } | null;
 }
 
 /**
  * Single authoritative tracked-phase guidance composer. Returns only the rules
  * needed for the active tracked phase without relying on earlier tool turns.
  */
-export function getTrackedPhaseGuidance(state: TrackedGuidanceInput | null | undefined) {
+export function getTrackedPhaseGuidance(
+  state: TrackedGuidanceInput | null | undefined,
+  options?: { resumeWorkedExample?: boolean },
+) {
   if (!state) return undefined;
   switch (state.phase) {
     case "recommendation":
@@ -140,18 +156,26 @@ export function getTrackedPhaseGuidance(state: TrackedGuidanceInput | null | und
         "challenge_authoring",
         ...(state.pedagogy?.stage ? [state.pedagogy.stage] : []),
       );
-    case "awaiting_response":
+    case "awaiting_response": {
+      const mode = state.deliveryContext ?? "practice";
+      const continuing = state.answeredSubquestions?.length || state.currentQuestion?.chunking === "atomic";
       return getResponseGuidance(
-        state.deliveryContext ?? "practice",
+        mode,
         Boolean(state.designInterviewProbes),
         state.pedagogy?.stage,
+        state.hasAssistance ? "assisted_response" : continuing ? "continue_response" : undefined,
+        options?.resumeWorkedExample,
       );
+    }
     case "awaiting_assessment":
       return getTeachingGuidance("assessment_integrity");
     case "feedback_repair":
       return getTeachingGuidance("causal_repair");
     case "reconstruction":
       return getTeachingGuidance("reconstruction_guidance");
+    case "completion":
+    case "pending_attempt":
+      return state.feedback?.nextAction === "complete_feedback" ? getTeachingGuidance("successful_feedback") : undefined;
     default:
       return undefined;
   }

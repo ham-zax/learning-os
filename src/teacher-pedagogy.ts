@@ -21,7 +21,10 @@ export interface PedagogyDirective {
 }
 
 export interface PedagogyDirectiveInput {
-  intent: ChallengeIntent;
+  intent: Pick<ChallengeIntent, "deliveryContext" | "novelty" | "capabilityId"> &
+    Partial<Pick<ChallengeIntent, "reasonKind">>;
+  /** Answer-bearing help already recorded on this attempt, including hints. */
+  hasAssistance?: boolean;
   objective?: DurablePreparationObjective | null;
   interactionPreferences?: {
     questionChunking: "default" | "atomic";
@@ -34,14 +37,15 @@ export interface PedagogyDirectiveInput {
   latestResult?: "correct" | "partially_correct" | "incorrect" | "ungradable" | null;
 }
 
-function deriveStage(
-  intent: ChallengeIntent,
-  objective: DurablePreparationObjective | null | undefined,
-  consecutiveFailures: number,
-): PedagogyStage {
+function deriveStage({
+  intent, objective, consecutiveFailures = 0, hasAssistance,
+}: PedagogyDirectiveInput): PedagogyStage {
   if (intent.deliveryContext === "interview" || intent.deliveryContext === "mock") {
     return intent.novelty === "transfer" ? "transfer" : "independent";
   }
+
+  // A review or transfer can start cold, but help changes the current opportunity.
+  if (hasAssistance) return "completion";
 
   if (intent.novelty === "transfer") {
     return "transfer";
@@ -105,11 +109,7 @@ export function deriveConfidenceFeedbackDirective(
 export function derivePedagogyDirective(
   input: PedagogyDirectiveInput,
 ): PedagogyDirective {
-  const stage = deriveStage(
-    input.intent,
-    input.objective,
-    input.consecutiveFailures ?? 0,
-  );
+  const stage = deriveStage(input);
   const scaffold: PedagogyScaffold =
     stage === "worked_example" || stage === "completion" ? "guided" : "independent";
   return {

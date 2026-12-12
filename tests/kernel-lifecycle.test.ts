@@ -13,6 +13,7 @@ import {
   submitAttempt,
 } from "../src/kernel/foundation.js";
 import { recordAssessment } from "../src/kernel/evidence.js";
+import { getAttemptSubquestions, getSessionQuestionPresentation, openAttemptSubquestion } from "../src/kernel/questions.js";
 import {
   createKernelFixture,
   GOAL_ID,
@@ -98,13 +99,13 @@ describe("durable kernel lifecycle", () => {
 
       resolveSessionReconstruction(state.db, state.sessionId, {
         outcome: "completed",
-        responseText: "  The mechanism changes state because of an input.\n",
+        responseText: "  Yes, the mechanism changes state because of an input.\n",
         activeTimeSeconds: 600,
       });
 
       expect(getAttempt(state.db, state.attemptId)?.time_spent_seconds).toBe(600);
       expect(getAttempt(state.db, state.attemptId)?.reconstruction_response_text)
-        .toBe("  The mechanism changes state because of an input.\n");
+        .toBe("  Yes, the mechanism changes state because of an input.\n");
       expect(getSession(state.db, state.sessionId)).toMatchObject({
         phase: "complete",
         reconstruction_status: "completed",
@@ -118,6 +119,9 @@ describe("durable kernel lifecycle", () => {
   it("records an explicit reconstruction opt-out truthfully", () => {
     const state = moveToRequiredReconstruction();
     try {
+      const question = openAttemptSubquestion(state.db, state.attemptId, {
+        promptText: "What makes the state transition atomic?",
+      });
       resolveSessionReconstruction(state.db, state.sessionId, {
         outcome: "opted_out",
       });
@@ -128,6 +132,8 @@ describe("durable kernel lifecycle", () => {
       });
       expect(getAttempt(state.db, state.attemptId)?.time_spent_seconds).toBeNull();
       expect(getAttempt(state.db, state.attemptId)?.reconstruction_response_text).toBeNull();
+      expect(getAttemptSubquestions(state.db, state.attemptId)).toContainEqual(question);
+      expect(getSessionQuestionPresentation(state.db, state.sessionId)).toEqual({ kind: "not_waiting" });
     } finally {
       state.db.close();
     }
@@ -164,24 +170,75 @@ describe("durable kernel lifecycle", () => {
     }
   });
 
-  it("keeps reconstruction required and active time unchanged when completion is invalid", () => {
+  it("keeps the reconstruction transaction unchanged on non-answers and invalid completion", () => {
     const state = moveToRequiredReconstruction();
     try {
+      const question = openAttemptSubquestion(state.db, state.attemptId, {
+        promptText: "What operation can make the state transition atomic?",
+      });
+      const snapshot = () => ({
+        session: getSession(state.db, state.sessionId),
+        attempt: getAttempt(state.db, state.attemptId),
+        subquestions: getAttemptSubquestions(state.db, state.attemptId),
+        presentation: getSessionQuestionPresentation(state.db, state.sessionId),
+        evidence: state.db.prepare("SELECT * FROM evidence_events").all(),
+        reviewEvents: state.db.prepare("SELECT * FROM review_events").all(),
+        reviewCards: state.db.prepare("SELECT * FROM review_cards").all(),
+      });
+      const before = snapshot();
+      const complete = (responseText: string | undefined, activeTimeSeconds = 600) =>
+        resolveSessionReconstruction(state.db, state.sessionId, {
+          outcome: "completed", responseText: responseText!, questionSeq: question.seq, activeTimeSeconds,
+        });
+      for (const responseText of [
+        undefined, "", " \n", " yes! ", "NO.", "OK", "Got it.", "Got it, thanks.",
+        "Yep", "Yes, I understand.", "No, thanks.", "I don’t know.", "Not sure",
+        "yes,thanks", "yes, .", "yep got it", "got it thanks", "?", "!", ".", "…", "👍", "👍🏻", "👍👍",
+        "Yes—got it", "yes 👍", "👍!", "OK ✅", "👍🏻, yes! 👌", "“okay”", "ok…got it 👍", "**yes**", "??",
+      ]) {
+        expect(() => complete(responseText)).toThrow("Answer the saved question in your own words");
+        expect(snapshot()).toEqual(before);
+      }
       for (const input of [
-        { outcome: "completed", activeTimeSeconds: 600 },
-        { outcome: "completed", responseText: " \n", activeTimeSeconds: 600 },
         { outcome: "opted_out", responseText: "fabricated", activeTimeSeconds: 600 },
         { outcome: "not_required", activeTimeSeconds: 600 },
       ]) {
         // Model/JS callers can bypass TypeScript; validate the runtime boundary too.
         expect(() => resolveSessionReconstruction(state.db, state.sessionId, JSON.parse(JSON.stringify(input))))
           .toThrow();
-        expect(getSession(state.db, state.sessionId)?.reconstruction_status).toBe("required");
-        expect(getAttempt(state.db, state.attemptId)).toMatchObject({
-          time_spent_seconds: null,
-          reconstruction_response_text: null,
-        });
+        expect(snapshot()).toEqual(before);
       }
+      expect(() => complete("CAS", -1)).toThrow("activeTimeSeconds");
+      expect(snapshot()).toEqual(before);
+
+      // Valid short technical answers must not be rejected as conversational non-answers
+      for (const shortTechnical of ["0", "===", "`??`", "--", "no lock", "I'm not sure, maybe FOR UPDATE", "Yes 👍, use CAS"]) {
+        const probe = moveToRequiredReconstruction();
+        try {
+          const q = openAttemptSubquestion(probe.db, probe.attemptId, {
+            promptText: "What value or mechanism resolves the race?",
+          });
+          resolveSessionReconstruction(probe.db, probe.sessionId, {
+            outcome: "completed",
+            responseText: shortTechnical,
+            questionSeq: q.seq,
+          });
+          expect(getAttempt(probe.db, probe.attemptId)?.reconstruction_response_text).toBe(shortTechnical);
+        } finally {
+          probe.db.close();
+        }
+      }
+
+      const answer = "  CAS\n";
+      complete(answer);
+      expect(snapshot()).toMatchObject({
+        session: { phase: "complete", reconstruction_status: "completed" },
+        attempt: { ...before.attempt, time_spent_seconds: 600, reconstruction_response_text: answer },
+        subquestions: [{ seq: question.seq, response_text: answer, answered_at: expect.any(String) }],
+        evidence: before.evidence,
+        reviewEvents: before.reviewEvents,
+        reviewCards: before.reviewCards,
+      });
     } finally {
       state.db.close();
     }

@@ -69,14 +69,13 @@ import {
   createClaim,
   createMisconception,
   getClaim,
-  getEffectiveEvidenceEventsByObjective,
   getMisconception,
   recordAssessment,
   reviseEvidence,
 } from "./kernel/evidence.js";
 import type { CreateClaimInput, CreateMisconceptionInput, ReviseEvidenceInput } from "./kernel/evidence.js";
 import { getObjectiveEvidenceReceipt } from "./kernel/evidence-receipt.js";
-import { getSessionFeedback } from "./kernel/feedback.js";
+import { getSessionFeedback, recentPerformance } from "./kernel/feedback.js";
 import type { AssessmentResultInput } from "./db/types.js";
 import { getTodayMission, resolveRequestedChallenge } from "./plan/today.js";
 import type { RequestedChallengeInput, TodayMissionInput } from "./plan/today.js";
@@ -162,27 +161,19 @@ export function createTeacherKernel(db: Database.Database, options: { knowledgeR
     getPreparationContext: (goalId: string) => getDurablePreparationContext(db, goalId),
     getPedagogyRecommendation: (
       intent: ChallengeIntent,
-      options?: { learnerConfidence?: LearnerConfidence },
+      options?: { learnerConfidence?: LearnerConfidence; hasAssistance?: boolean },
     ) => {
       const context = getDurablePreparationContext(db, intent.goalId);
       const objective = context?.objectives.find(
         (candidate) => candidate.objectiveId === intent.objectiveId,
       );
-      const gradable = getEffectiveEvidenceEventsByObjective(db, intent.objectiveId).filter(
-        (event) => event.result !== "ungradable",
-      );
-      let consecutiveFailures = 0;
-      for (let i = gradable.length - 1; i >= 0; i -= 1) {
-        if (gradable[i]!.result === "correct") break;
-        consecutiveFailures += 1;
-      }
       return derivePedagogyDirective({
         intent,
         objective,
         interactionPreferences: getInteractionPreferences(db),
-        consecutiveFailures,
+        ...recentPerformance(db, intent.objectiveId),
+        hasAssistance: options?.hasAssistance,
         learnerConfidence: options?.learnerConfidence ?? null,
-        latestResult: gradable.at(-1)?.result ?? null,
       });
     },
     setInteractionPreferences: (input: SetInteractionPreferencesInput) =>

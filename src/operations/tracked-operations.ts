@@ -44,7 +44,7 @@ import {
   getEffectiveClaimObservations,
   resolveObjectiveClaimObservations,
 } from "../kernel/evidence.js";
-import { getSessionFeedback } from "../kernel/feedback.js";
+import { describeAssessment, getSessionFeedback, recordAttemptConfidence } from "../kernel/feedback.js";
 import {
   commitAttemptResponse,
   getAttempt,
@@ -62,10 +62,7 @@ import {
 import { findCalibratedPredictionCase } from "../knowledge/challenge-calibration.js";
 import { listProfiles, openProfileDatabase } from "../profile/index.js";
 import { ChallengeIntentSchema, type ChallengeIntent } from "../selection/types.js";
-import {
-  deriveConfidenceFeedbackDirective,
-  type LearnerConfidence,
-} from "../teacher-pedagogy.js";
+import { deriveConfidenceFeedbackDirective } from "../teacher-pedagogy.js";
 import { teachingContractSha256 as DEFAULT_TEACHING_CONTRACT_SHA256 } from "../teacher-guidance.js";
 import { createTeacherKernel, type TeacherKernel } from "../teacher.js";
 import {
@@ -113,7 +110,7 @@ const resumeSchema = z.object({
   mainDeliveryContext: DeliveryContext.optional(),
   transferDeliveryContext: DeliveryContext.optional(),
   autoOpenCalibrated: z.boolean().optional(),
-}).strict().refine(input => !input.oneEpisode || input.availableMinutes === undefined);
+}).strict();
 
 const criterionSchema = z.object({
   id: AuthoredCriterionIdSchema,
@@ -239,7 +236,7 @@ const recordReconstructionSchema = z.object({
   activeTimeSeconds: nonNegative.optional(),
   attemptId: positive,
   outcome: z.enum(["completed", "opted_out"]),
-  responseText: text.optional(),
+  responseText: z.string().optional(),
 }).strict();
 
 const closeFeedbackSchema = z.object({
@@ -870,6 +867,9 @@ export function createTrackedOperations({
 
   function resume(raw: unknown = {}): { profile: string; state: TrackedSessionState } {
     const input = parse(resumeSchema, raw);
+    if (input.oneEpisode && input.availableMinutes !== undefined) {
+      fail("INVALID_ARGUMENT", "Choose oneEpisode=true for one exercise or minutes for a timed block. Omit the other field.");
+    }
     const { profile: profileId, goalId: requestedGoalId, autoOpenCalibrated, resumeParked, ...continuationArgs } = input;
     recoverPending(profileId);
     // Navigation may follow selection. Subsequent writes must identify the original profile.
@@ -1139,43 +1139,20 @@ export function createTrackedOperations({
           expectedAttemptId: attempt.id,
         });
         const primaryObjectiveId = objectiveResults[0]?.objectiveId;
-        const primaryResult = objectiveResults[0]?.result ?? null;
-        const confidenceGuidance = deriveConfidenceFeedbackDirective(
-          input.learnerConfidence as LearnerConfidence | undefined,
-          primaryResult,
-        );
         const ungradable = grades.some(g => g.result === "ungradable");
-        const replayFeedback = ungradable
-          ? {
-              attemptId: attempt.id,
-              nextAction: "review_ungradable" as const,
-              reason: "Some work could not be assessed. Explain the assessment limitation; do not infer a misconception from it.",
-              objectives: existingRows.map(event => {
-                const claimObservations = getClaimObservationsForEvidence(db, event.id);
-                return {
-                  objectiveId: event.objective_id,
-                  evidenceEventId: event.id,
-                  result: event.result,
-                  criteria: challenge.rubric.criteria
-                    .filter(criterion => criterion.objectiveId === event.objective_id)
-                    .map(criterion => ({
-                      ...criterion,
-                      status: event.criteria_json.met.includes(criterion.id)
-                        ? ("met" as const)
-                        : event.criteria_json.unmet.includes(criterion.id)
-                          ? ("unmet" as const)
-                          : ("unassessed" as const),
-                    })),
-                  rationale: event.rationale,
-                  claimObservations,
-                  observedErrors: claimObservations.filter(obs => obs.disposition === "observed").map(obs => obs.claimId),
-                  retrievalValid: event.retrieval_valid,
-                  hintLevel: event.hint_level,
-                  novelty: event.novelty,
-                };
-              }),
-            }
-          : undefined;
+        const replayFeedback = describeAssessment(db, challenge, attempt.id, existingRows);
+        // A retry can request a different presentation without rewriting the original report.
+        const confidenceGuidance = input.learnerConfidence
+          ? deriveConfidenceFeedbackDirective(input.learnerConfidence, objectiveResults[0]?.result)
+          : replayFeedback.confidenceGuidance ?? "none";
+        if (state.phase === "completion" || state.phase === "pending_attempt") {
+          if (replayFeedback.nextAction === "complete_feedback") {
+            state.feedback = replayFeedback;
+          } else if (replayFeedback.nextAction === "review_ungradable") {
+            state.assessmentStatus = "ungradable";
+            state.feedback = replayFeedback;
+          }
+        }
         return {
           receipt: {
             profile,
@@ -1225,6 +1202,7 @@ export function createTrackedOperations({
         objectiveResults,
       });
 
+      if (input.learnerConfidence) recordAttemptConfidence(db, attempt.id, input.learnerConfidence);
       const postFeedback = getSessionFeedback(db, session.id);
       let feedbackClosed = false;
       if (closeIfComplete && (postFeedback.nextAction === "complete_feedback" || postFeedback.nextAction === "review_ungradable")) {
@@ -1239,12 +1217,16 @@ export function createTrackedOperations({
         expectedAttemptId: attempt.id,
       });
       const primaryObjectiveId = objectiveResults[0]?.objectiveId;
-      const primaryResult = objectiveResults[0]?.result ?? null;
-      const confidenceGuidance = deriveConfidenceFeedbackDirective(
-        input.learnerConfidence as LearnerConfidence | undefined,
-        primaryResult,
-      );
+      const confidenceGuidance = postFeedback.confidenceGuidance ?? "none";
       const ungradable = grades.some(g => g.result === "ungradable");
+      if (state.phase === "completion" || state.phase === "pending_attempt") {
+        if (postFeedback.nextAction === "complete_feedback") {
+          state.feedback = postFeedback;
+        } else if (postFeedback.nextAction === "review_ungradable") {
+          state.assessmentStatus = "ungradable";
+          state.feedback = postFeedback;
+        }
+      }
       return {
         receipt: {
           profile,
@@ -1628,7 +1610,7 @@ export function createTrackedOperations({
 
   function recordReconstruction(raw: unknown) {
     const input = parse(recordReconstructionSchema, raw);
-    if (input.outcome === "completed" && !input.responseText) {
+    if (input.outcome === "completed" && input.responseText === undefined) {
       fail("INVALID_ARGUMENT", "responseText is required when outcome='completed'.");
     }
     if (input.outcome === "opted_out" && input.responseText !== undefined) {
@@ -1646,7 +1628,7 @@ export function createTrackedOperations({
         kernel.resolveSessionReconstruction(ctx.session.id, {
           activeTimeSeconds: input.activeTimeSeconds,
           outcome: "completed",
-          responseText: input.responseText!,
+          responseText: input.responseText ?? "",
           questionSeq: ctx.presentation.seq,
         });
       } else {
@@ -1762,8 +1744,12 @@ export function createTrackedOperations({
     const input = parse(parkSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
       const goalId = resolveManagedGoalOrThrow(db, profile, input.goalId);
-      const sessionId = resolveSessionTarget(db, { ...input, goalId })?.id
-        ?? kernel.listResumableSessions(goalId)[0]?.session.id ?? null;
+      const session = resolveSessionTarget(db, { ...input, goalId })
+        ?? kernel.listResumableSessions(goalId)[0]?.session;
+      if (session?.reconstruction_status === "required") {
+        fail("INVALID_PHASE", "The reconstruction question is still pending. This request saved no bookmark or label. Any existing bookmark remains unchanged. Pause here and use study_resume on return. Use opted_out only for an explicit decline.");
+      }
+      const sessionId = session?.id ?? null;
       const bookmark = kernel.setGoalBookmark(goalId, {
         parkedSessionId: sessionId,
         note: input.note,

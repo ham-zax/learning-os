@@ -14,12 +14,11 @@ import type {
   VerificationBasis,
   VerificationOutput,
 } from "../db/types.js";
-import { getEffectiveEvidenceEventsByObjective } from "../kernel/evidence.js";
 import { listResumableSessions } from "../kernel/foundation.js";
 import type { ResumedSession } from "../kernel/foundation.js";
 import { allowsDesignInterviewProbe, getSessionQuestionPresentation } from "../kernel/questions.js";
 import type { QuestionPresentation } from "../kernel/questions.js";
-import { getSessionFeedback } from "../kernel/feedback.js";
+import { getSessionFeedback, recentPerformance } from "../kernel/feedback.js";
 import type { SessionFeedback } from "../kernel/feedback.js";
 import { getDurablePreparationContext } from "../onboarding/apply.js";
 import { getTodayMission } from "../plan/today.js";
@@ -412,20 +411,11 @@ export function getStudyContinuation(
   const prepObjective = prepContext?.objectives.find(
     (candidate) => candidate.objectiveId === item.intent.objectiveId,
   );
-  const gradable = getEffectiveEvidenceEventsByObjective(db, item.intent.objectiveId).filter(
-    (event) => event.result !== "ungradable",
-  );
-  let consecutiveFailures = 0;
-  for (let i = gradable.length - 1; i >= 0; i -= 1) {
-    if (gradable[i]!.result === "correct") break;
-    consecutiveFailures += 1;
-  }
   const pedagogy = derivePedagogyDirective({
     intent: item.intent,
     objective: prepObjective,
     interactionPreferences: getInteractionPreferences(db),
-    consecutiveFailures,
-    latestResult: gradable.at(-1)?.result ?? null,
+    ...recentPerformance(db, item.intent.objectiveId),
   });
   const allowedActions: ContinuationActionId[] = ["open_recommended_challenge"];
   if (parkedId !== null) allowedActions.push("unpark");

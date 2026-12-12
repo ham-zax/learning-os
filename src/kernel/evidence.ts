@@ -74,6 +74,7 @@ export interface EvidenceClaimObservationSummary {
   criterionId: string;
   disposition: "observed" | "cleared";
   description: string;
+  correctionStrategy?: string;
   isBlocking: boolean;
 }
 
@@ -255,6 +256,7 @@ export function getClaimObservationsForEvidence(
               obs.disposition,
               claim.kind,
               claim.description,
+              claim.correction_strategy,
               claim.is_blocking
        FROM claim_observations obs
        JOIN claims claim ON claim.id = obs.claim_id
@@ -267,6 +269,7 @@ export function getClaimObservationsForEvidence(
     disposition: "observed" | "cleared";
     kind: ClaimKind;
     description: string;
+    correction_strategy: string | null;
     is_blocking: number;
   }>;
   return rows.map((row) => ({
@@ -275,6 +278,7 @@ export function getClaimObservationsForEvidence(
     criterionId: row.criterion_id,
     disposition: row.disposition,
     description: row.description,
+    ...(row.correction_strategy ? { correctionStrategy: row.correction_strategy } : {}),
     isBlocking: row.is_blocking === 1,
   }));
 }

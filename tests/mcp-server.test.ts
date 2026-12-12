@@ -5,7 +5,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { createConcept, createDatabase, createGoal, createTopic, setGoalObjective } from "../src/db/database.js";
-import { createLearningObjective } from "../src/kernel/foundation.js";
+import { createLearningObjective, getAttempt } from "../src/kernel/foundation.js";
+import type { TrackedSessionState } from "../src/operations/tracked-projection.js";
 import { handleJsonRpcMessage, loadPackagedSkillInstructions } from "../src/mcp-server.js";
 import { createProfile, selectProfile } from "../src/profile/index.js";
 import { createLearningOsRuntime, type LearningOsRuntime } from "../src/runtime.js";
@@ -122,19 +123,30 @@ describe("Learning OS canonical MCP server and unified dispatcher", () => {
   });
 
   it("runs universal teaching and the complete tracked lifecycle through the same canonical dispatcher", async () => {
-    const { runtime } = createManagedRuntime();
+    const { runtime, dataDir } = createManagedRuntime();
 
     // 1. Universal ad-hoc teaching works without touching learner databases
     const topic = await runtime.callTool("teach_topic", { question: "What is MVCC?", modeHint: "explain" });
     expect(topic).toMatchObject({ mode: "ad_hoc_topic", tracked: false, persistence: "none" });
 
     // 2. Tracked study_resume auto-opens a calibrated prediction case with zero rubric leak
+    await expect(runtime.callTool("study_resume", { oneEpisode: true, minutes: 20 }))
+      .rejects.toMatchObject({ code: "INVALID_ARGUMENT", message: expect.stringMatching(/oneEpisode.*minutes/) });
     const opened = await runtime.callTool("study_resume", { oneEpisode: true }) as {
-      state: { phase: string; attemptId: number; currentQuestionSeq: number; deliveryContext: string };
+      state: Extract<TrackedSessionState, { phase: "awaiting_response" }>;
     };
     expect(opened.state.phase).toBe("awaiting_response");
     expect(JSON.stringify(opened)).not.toContain("criteria");
     const { attemptId, currentQuestionSeq } = opened.state;
+
+    const saved = { note: "Seat count prediction", nextMove: "Compare the two writes" };
+    const bookmark = { goalId: opened.state.goalId, parkedSessionId: opened.state.sessionId, ...saved };
+    await expect(runtime.callTool("study_lifecycle", { action: "park", attemptId, ...saved }))
+      .resolves.toMatchObject({
+        receipt: { action: "park", bookmark },
+        state: { phase: "awaiting_response", bookmark, currentQuestionSeq },
+      });
+    await runtime.callTool("study_lifecycle", { action: "unpark", attemptId, ...saved });
 
     // 3. Clarify, commit, assess (incorrect -> feedback_repair), repair -> reconstruction -> completion
     const clarified = await runtime.callTool("study_respond", {
@@ -163,33 +175,94 @@ describe("Learning OS canonical MCP server and unified dispatcher", () => {
     }) as { state: { phase: string } };
     expect(assessed.state.phase).toBe("feedback_repair");
 
+    const reconstructionQuestion = "What lock would make the second transaction wait before reading seats?";
     const repaired = await runtime.callTool("study_repair", {
       action: "repair",
       attemptId,
       explanation: "Under READ COMMITTED, concurrent read-modify-write overwrites the earlier commit unless locked.",
-      reconstructionQuestion: "Why can both transactions read seats = 1 before either writes?",
-    }) as { state: { phase: string } };
+      reconstructionQuestion,
+    }) as { state: Extract<TrackedSessionState, { phase: "reconstruction" }> };
     expect(repaired.state.phase).toBe("reconstruction");
+    expect(repaired.state.currentQuestionSeq).toBeGreaterThan(0);
 
-    const reconstructed = await runtime.callTool("study_repair", {
+    const { profile, goalId } = repaired.state;
+    const reconstruction = {
       action: "reconstruct",
+      profile,
+      goalId,
       attemptId,
       outcome: "completed",
-      responseText: "Without FOR UPDATE, both SELECTs read the committed snapshot seats = 1 concurrently.",
+      activeTimeSeconds: 30,
+    };
+    for (const responseText of ["yes", "NO!", "Got it.", " \n", "?", "👍", "yes 👍", "OK ✅", "👍!", "Yes—got it"]) {
+      const response = await handleJsonRpcMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "study_repair", arguments: { ...reconstruction, responseText } },
+      }, runtime);
+      expect(response?.result).toMatchObject({ isError: true });
+      const { content } = response!.result as { content: Array<{ text: string }> };
+      expect(JSON.parse(content[0]!.text)).toMatchObject({
+        code: "RECONSTRUCTION_RESPONSE_REQUIRED",
+        error: expect.stringMatching(/Answer the saved question in your own words.*opted_out/),
+        retryable: true,
+      });
+    }
+    for (const responseText of ["", undefined]) {
+      const response = await handleJsonRpcMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "study_repair", arguments: { ...reconstruction, responseText } },
+      }, runtime);
+      expect(response?.result).toMatchObject({ isError: true });
+      const { content } = response!.result as { content: Array<{ text: string }> };
+      expect(JSON.parse(content[0]!.text)).toMatchObject({ code: "INVALID_ARGUMENT" });
+    }
+
+    expect(repaired.state.reconstructionPrompt.question).toBe(reconstructionQuestion);
+    expect(repaired.state.bookmark).toMatchObject({ goalId, parkedSessionId: null, ...saved, updatedAt: expect.any(String) });
+    await expect(runtime.callTool("study_lifecycle", {
+      action: "park", profile, goalId, attemptId, note: "Locking checkpoint", nextMove: "Name the lock",
+    })).rejects.toMatchObject({
+      code: "INVALID_PHASE",
+      message: expect.stringMatching(/saved no bookmark or label.*study_resume.*opted_out only for an explicit decline/),
+    });
+    runtime.close();
+    const restarted = createLearningOsRuntime({ dataDir, knowledgeRoot });
+    cleanups.push(() => restarted.close());
+    await expect(restarted.callTool("study_resume", { profile, goalId, oneEpisode: true }))
+      .resolves.toMatchObject({ state: repaired.state });
+    const answer = "  FOR UPDATE\n";
+    const reconstructed = await restarted.callTool("study_repair", {
+      ...reconstruction,
+      activeTimeSeconds: undefined,
+      responseText: answer,
     }) as { state: { phase: string } };
     expect(reconstructed.state.phase).toBe("completion");
+    const db = createDatabase(join(dataDir, "profiles", profile, "tutor.db"));
+    try {
+      expect(getAttempt(db, attemptId)).toMatchObject({
+        response_text: "Both transactions succeed and leave seats = 0.",
+        reconstruction_response_text: answer,
+        time_spent_seconds: null,
+      });
+    } finally {
+      db.close();
+    }
 
     // 4. Progress status, evidence receipt, and revision notes
-    const status = await runtime.callTool("study_status", {});
+    const status = await restarted.callTool("study_status", {});
     expect(status).toMatchObject({ profile: "learner", openSessions: [] });
 
-    const receipt = await runtime.callTool("study_notes", {
+    const receipt = await restarted.callTool("study_notes", {
       action: "evidence_receipt",
       objectiveId: "database-transactions-and-concurrent-correctness:predict",
     });
     expect(receipt).toMatchObject({ action: "evidence_receipt" });
 
-    const savedNote = await runtime.callTool("study_notes", {
+    const savedNote = await restarted.callTool("study_notes", {
       action: "save",
       scopeKind: "objective",
       scopeId: "database-transactions-and-concurrent-correctness:predict",
@@ -198,7 +271,7 @@ describe("Learning OS canonical MCP server and unified dispatcher", () => {
     }) as { note: { id: string } };
     expect(savedNote.note.id).toBeTruthy();
 
-    const fetched = await runtime.callTool("study_notes", { action: "get", noteId: savedNote.note.id });
+    const fetched = await restarted.callTool("study_notes", { action: "get", noteId: savedNote.note.id });
     expect(fetched).toMatchObject({ note: { title: "READ COMMITTED lost updates" } });
   });
 
