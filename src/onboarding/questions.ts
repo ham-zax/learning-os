@@ -7,18 +7,7 @@ import type {
   NormalizedOnboardingIntake,
 } from "./types.js";
 import { normalizeAreaKey } from "./types.js";
-import { resolveCatalogArea } from "./catalog.js";
-
-function resolutionKey(catalog: KnowledgeCatalog, area: IntakeArea): string {
-  const resolution = resolveCatalogArea(catalog, area);
-  if (resolution.kind === "concept") {
-    return `concept:${resolution.concept.topicId}/${resolution.concept.conceptId}`;
-  }
-  if (resolution.kind === "topic") return `topic:${resolution.topic.topicId}`;
-  if (resolution.kind === "ambiguous") return `ambiguous:${normalizeAreaKey(area.label)}`;
-  if (resolution.kind === "suggested") return `suggested:${normalizeAreaKey(area.label)}`;
-  return `missing:${normalizeAreaKey(area.label)}`;
-}
+import { excludedIntakeAreas, resolutionKey, resolveCatalogArea, resolveCatalogAreaKey } from "./catalog.js";
 
 function materialRequirementAreas(intake: NormalizedOnboardingIntake): IntakeArea[] {
   const required = intake.sourceClaims
@@ -37,16 +26,16 @@ function hasLearnerSignal(
   catalog: KnowledgeCatalog,
   area: IntakeArea,
 ): boolean {
-  const key = resolutionKey(catalog, area);
+  const key = resolveCatalogAreaKey(catalog, area);
   const direct = [...intake.weakAreas, ...intake.strengths, ...intake.existingExperience].some(
-    (candidate) => resolutionKey(catalog, candidate) === key,
+    (candidate) => resolveCatalogAreaKey(catalog, candidate) === key,
   );
   if (direct) return true;
   return intake.sourceClaims.some(
     (claim) =>
       claim.source !== "job_description" &&
       ["experience", "strength", "weakness"].includes(claim.kind) &&
-      resolutionKey(catalog, claim.area) === key,
+      resolveCatalogAreaKey(catalog, claim.area) === key,
   );
 }
 
@@ -83,7 +72,7 @@ function catalogCandidates(resolution: CatalogResolution): CatalogConceptCandida
 }
 
 function addNeed(target: Map<string, InformationNeed>, need: InformationNeed): void {
-  const key = `${need.code}/${need.subject ?? ""}`;
+  const key = `${need.code}/${need.areaKey ?? need.subject ?? ""}`;
   const existing = target.get(key);
   if (!existing) {
     target.set(key, need);
@@ -200,6 +189,7 @@ export function planInformationNeeds(
     ) {
       addNeed(needs, {
         code: "concept_scope",
+        areaKey: resolutionKey(resolution, area),
         subject: area.label,
         blocking: true,
         changes: ["coverage", "depth", "strategy"],
@@ -221,6 +211,7 @@ export function planInformationNeeds(
     if (!hasLearnerSignal(intake, catalog, claim.area)) {
       addNeed(needs, {
         code: "experience_depth",
+        areaKey: resolveCatalogAreaKey(catalog, claim.area),
         subject: claim.area.label,
         blocking: true,
         changes: ["strategy", "depth"],
@@ -229,10 +220,11 @@ export function planInformationNeeds(
     }
   }
 
-  const materiallyRequiredKeys = new Set(
-    [...intake.mustCover, ...jdRequirements.filter((claim) => claim.importance !== "supporting").map((claim) => claim.area)]
-      .map((area) => resolutionKey(catalog, area)),
-  );
+  const requiredAreas = [
+    ...intake.mustCover,
+    ...jdRequirements.filter(claim => claim.importance !== "supporting").map(claim => claim.area),
+  ];
+  const materiallyRequiredKeys = new Set(requiredAreas.map(area => resolveCatalogAreaKey(catalog, area)));
   const strategyRelevantKeys = new Set(
     [
       ...intake.stack,
@@ -241,15 +233,16 @@ export function planInformationNeeds(
       ...intake.sourceClaims
         .filter((claim) => claim.kind === "requirement" || claim.kind === "coverage")
         .map((claim) => claim.area),
-    ].map((area) => resolutionKey(catalog, area)),
+    ].map((area) => resolveCatalogAreaKey(catalog, area)),
   );
   for (const area of intake.existingExperience) {
     if (area.depth) continue;
-    const key = resolutionKey(catalog, area);
+    const key = resolveCatalogAreaKey(catalog, area);
     if (!strategyRelevantKeys.has(key)) continue;
     addNeed(needs, {
       code: "experience_depth",
       subject: area.label,
+      ...(materiallyRequiredKeys.has(key) ? { areaKey: key } : {}),
       blocking: materiallyRequiredKeys.has(key),
       changes: ["strategy", "depth"],
       reason: "Reported experience establishes exposure only; depth changes whether the plan should learn, refresh, or diagnose first.",
@@ -257,28 +250,25 @@ export function planInformationNeeds(
   }
   for (const claim of intake.sourceClaims) {
     if (claim.source !== "resume" || claim.kind !== "experience" || claim.experienceDepth) continue;
-    const key = resolutionKey(catalog, claim.area);
+    const key = resolveCatalogAreaKey(catalog, claim.area);
     if (!strategyRelevantKeys.has(key)) continue;
     addNeed(needs, {
       code: "experience_depth",
       subject: claim.area.label,
+      ...(materiallyRequiredKeys.has(key) ? { areaKey: key } : {}),
       blocking: materiallyRequiredKeys.has(key),
       changes: ["strategy", "depth"],
       reason: "Resume experience proves prior exposure only; depth must be clarified or checked diagnostically before choosing a refresh path.",
     });
   }
 
-  const excluded = new Map(
-    intake.exclusions.map((area) => [resolutionKey(catalog, area), area] as const),
-  );
-  for (const required of [
-    ...intake.mustCover,
-    ...jdRequirements.filter((claim) => claim.importance !== "supporting").map((claim) => claim.area),
-  ]) {
-    const conflict = excluded.get(resolutionKey(catalog, required));
-    if (!conflict) continue;
+  const excluded = new Set(excludedIntakeAreas(intake).map(area => resolveCatalogAreaKey(catalog, area)));
+  for (const required of requiredAreas) {
+    const areaKey = resolveCatalogAreaKey(catalog, required);
+    if (!excluded.has(areaKey)) continue;
     addNeed(needs, {
       code: "coverage_conflict",
+      areaKey,
       subject: required.label,
       blocking: true,
       changes: ["coverage", "priority"],

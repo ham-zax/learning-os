@@ -130,6 +130,57 @@ describe("Oracle cross-layer remediation", () => {
     expect(rows("SELECT objective_id FROM review_cards")).toEqual([]);
   });
 
+  it("keeps watched exposure pending after grading and rejecting a defective exercise while feedback is open", async () => {
+    let runtime = start(); const captured = await capture(runtime, true);
+    const first = await open(runtime, captured.goalId, "Which statement ignores the opening amount?", 0, { familyId: "initial-defective" });
+    expect(rows("SELECT exposure_type FROM exposure_events")).toEqual([{ exposure_type: "solution_walkthrough" }]);
+    await runtime.callTool("study_respond", { profile: "learner", action: "commit", attemptId: first.receipt.attemptId,
+      expectedQuestionSeq: first.state.currentQuestionSeq, responseText: "The fixed return ignores the supplied input." });
+    await runtime.callTool("study_assess", { profile: "learner", attemptId: first.receipt.attemptId, result: "correct",
+      metCriterionIds: [criterion.id], rationale: "Graded before defect discovery.", closeIfComplete: false });
+    await runtime.callTool("study_lifecycle", { profile: "learner", goalId: captured.goalId, action: "reject",
+      attemptId: first.receipt.attemptId, reason: "ambiguous", defectScope: "attempt_context",
+      detail: "Defective exercise rejected while feedback is open." });
+    runtime.close(); runtime = start();
+
+    const replacement = await open(runtime, captured.goalId, "A negative opening deposit becomes a positive balance. Identify the broken flow.", 1, { familyId: "signed-opening" });
+    expect(rows("SELECT attempt_id, exposure_type FROM exposure_events ORDER BY seq")).toEqual([
+      { attempt_id: first.receipt.attemptId, exposure_type: "solution_walkthrough" },
+      { attempt_id: replacement.receipt.attemptId, exposure_type: "solution_walkthrough" },
+    ]);
+    await finish(runtime, replacement);
+    expect(rows("SELECT retrieval_valid FROM evidence_events WHERE attempt_id = ?", replacement.receipt.attemptId)).toEqual([{ retrieval_valid: 0 }]);
+    expect(rows("SELECT objective_id FROM review_cards")).toEqual([]);
+    expect(rows("SELECT readiness FROM objective_projections WHERE objective_id = ?", captured.objectiveId)).toEqual([{ readiness: "exposed" }]);
+
+    const nextClean = await open(runtime, captured.goalId, "A copied account starts with another account's amount. Identify the owner of the stale initialization state.", 2, { familyId: "copied-account-state" });
+    await finish(runtime, nextClean);
+    expect(rows("SELECT retrieval_valid FROM evidence_events WHERE attempt_id = ?", nextClean.receipt.attemptId)).toEqual([{ retrieval_valid: 1 }]);
+    expect(rows("SELECT readiness FROM objective_projections WHERE objective_id = ?", captured.objectiveId)).toEqual([{ readiness: "guided" }]);
+  });
+
+  it("consumes watched exposure when a graded watched-fix attempt is corrected via evidence revision", async () => {
+    let runtime = start(); const captured = await capture(runtime, true);
+    const first = await open(runtime, captured.goalId, "Which statement ignores the opening amount?", 0, { familyId: "initial-corrected" });
+    await runtime.callTool("study_respond", { profile: "learner", action: "commit", attemptId: first.receipt.attemptId,
+      expectedQuestionSeq: first.state.currentQuestionSeq, responseText: "The fixed return ignores the supplied input." });
+    const assessed = await runtime.callTool("study_assess", { profile: "learner", attemptId: first.receipt.attemptId, result: "incorrect",
+      metCriterionIds: [], rationale: "Initial misgrade.", closeIfComplete: false });
+    const [evidenceId] = (assessed.receipt as { evidenceEventIds: string[] }).evidenceEventIds;
+    await runtime.callTool("study_lifecycle", { profile: "learner", goalId: captured.goalId, action: "revise",
+      evidenceEventId: evidenceId, revisionAction: "invalidate", reason: "Regraded after rubric check.",
+      correctedObjectiveResult: { objectiveId: captured.objectiveId, result: "correct",
+        criteriaMet: [criterion.id], criteriaUnmet: [], rationale: "Corrected grade." } });
+    await runtime.callTool("study_repair", { profile: "learner", goalId: captured.goalId, action: "close_feedback",
+      sessionId: first.state.sessionId });
+    runtime.close(); runtime = start();
+
+    const followUp = await open(runtime, captured.goalId, "A negative opening deposit becomes a positive balance. Identify the broken flow.", 1, { familyId: "signed-opening" });
+    await finish(runtime, followUp);
+    expect(rows("SELECT exposure_type FROM exposure_events")).toEqual([{ exposure_type: "solution_walkthrough" }]);
+    expect(rows("SELECT retrieval_valid FROM evidence_events WHERE attempt_id = ?", followUp.receipt.attemptId)).toEqual([{ retrieval_valid: 1 }]);
+  });
+
   it("preserves known exposure when another goal already has a pending attempt", async () => {
     let runtime = start(); const captured = await capture(runtime, true);
     const secondPlan = { ...plan(), target: { mode: "existing_profile", profileId: "learner" },

@@ -107,7 +107,7 @@ export function getRejectedAttemptReplacementIntent(
   if (!disposition) {
     throw new OperationError(
       "INVALID_ARGUMENT",
-      `Attempt ${attemptId} has not been rejected; call study_submit(action='reject_challenge') first.`,
+      `Attempt ${attemptId} has not been rejected. Call study_lifecycle(action='reject') first.`,
     );
   }
   if (attempt.session_id === null) {

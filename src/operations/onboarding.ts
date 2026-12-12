@@ -338,13 +338,17 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
     const { activation, profileId, proposal } = prepared;
     const goalId = confirmedGoalId(proposal, prepared.confirmationToken);
     const existing = getProfile(profileId, profileStore);
+    if (!existing && input.target.mode === "existing_profile") {
+      throw new OperationError("PROFILE_NOT_FOUND", `Profile not found: ${profileId}`);
+    }
+    // Even replay opens a writable database and can refresh stale projections.
+    beforeApply?.();
     if (existing) {
       const db = openProfileDatabase(profileId, profileStore);
       try {
         const context = getDurablePreparationContext(db, goalId);
         if (context && matchesPreparation(context, proposal, prepared.normalizedIntake, activation)) {
           if (hasPendingProfileInitialization(existing, profileStore)) {
-            beforeApply?.();
             if ((input.selectProfile ?? (getActiveProfile(profileStore) === null)) && getActiveProfile(profileStore)?.id !== profileId) {
               selectProfile(profileId, profileStore);
             }
@@ -369,11 +373,8 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
       } finally {
         db.close();
       }
-    } else if (input.target.mode === "existing_profile") {
-      throw new OperationError("PROFILE_NOT_FOUND", `Profile not found: ${profileId}`);
     }
 
-    beforeApply?.();
     const applied = applyConfirmedOnboarding({
       intake: input.intake,
       catalog,

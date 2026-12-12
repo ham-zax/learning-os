@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline";
 import { stdin as input, stdout as output } from "node:process";
 import type { Interface } from "node:readline";
-import { normalizeAreaKey } from "./types.js";
+import { resolveCatalogAreaKey } from "./catalog.js";
 import type {
   ExperienceDepth,
   InformationNeed,
@@ -50,12 +50,9 @@ function parseAreas(value: string): IntakeArea[] {
     .map(parseArea);
 }
 
-function replaceArea(intake: OnboardingIntake, subject: string, replacement: IntakeArea): void {
-  const target = normalizeAreaKey(subject);
+function replaceArea(intake: OnboardingIntake, matches: (area: IntakeArea) => boolean, replacement: IntakeArea): void {
   const replace = (areas: IntakeArea[] | undefined): IntakeArea[] | undefined =>
-    areas?.map((area) =>
-      normalizeAreaKey(area.label) === target ? replacement : area,
-    );
+    areas?.map(area => matches(area) ? replacement : area);
   intake.stack = replace(intake.stack);
   intake.mustCover = replace(intake.mustCover);
   intake.weakAreas = replace(intake.weakAreas);
@@ -64,24 +61,27 @@ function replaceArea(intake: OnboardingIntake, subject: string, replacement: Int
   intake.exclusions = replace(intake.exclusions);
   intake.depriorities = replace(intake.depriorities);
   intake.existingExperience = intake.existingExperience?.map((area) =>
-    normalizeAreaKey(area.label) === target
+    matches(area)
       ? { ...replacement, depth: area.depth, years: area.years }
       : area,
   );
   intake.sourceClaims = intake.sourceClaims?.map((claim) =>
-    normalizeAreaKey(claim.area.label) === target ? { ...claim, area: replacement } : claim,
+    matches(claim.area) ? { ...claim, area: replacement } : claim,
   );
 }
 
-function findArea(intake: OnboardingIntake, subject: string): IntakeArea {
-  const target = normalizeAreaKey(subject);
+function findArea(intake: OnboardingIntake, matches: (area: IntakeArea) => boolean): IntakeArea {
   const areas = [
     ...(intake.mustCover ?? []),
     ...(intake.stack ?? []),
     ...(intake.weakAreas ?? []),
     ...(intake.strengths ?? []),
+    ...(intake.existingExperience ?? []),
+    ...(intake.sourceClaims ?? []).map(claim => claim.area),
   ];
-  return areas.find((area) => normalizeAreaKey(area.label) === target) ?? { label: subject };
+  const area = areas.find(matches);
+  if (!area) throw new Error("The area to clarify is no longer in the intake.");
+  return area;
 }
 
 async function askPurpose(rl: Interface): Promise<PreparationPurpose> {
@@ -121,13 +121,14 @@ async function askDeadline(rl: Interface): Promise<string | null> {
   }
 }
 
-async function answerInformationNeed(
+export async function answerInformationNeed(
   rl: Interface,
   intake: OnboardingIntake,
   need: InformationNeed,
   catalog: KnowledgeCatalog,
 ): Promise<void> {
   console.log(`\nMore information needed: ${need.reason}`);
+  const matches = (area: IntakeArea) => resolveCatalogAreaKey(catalog, area) === need.areaKey;
   switch (need.code) {
     case "target_outcome":
       intake.targetOutcome = await requireAnswer(rl, "Target outcome: ");
@@ -183,8 +184,8 @@ async function answerInformationNeed(
         `Choose topic/concept for ${subject}, or type custom to keep it distinct: `,
       );
       if (answer.toLowerCase() === "custom") {
-        const current = findArea(intake, subject);
-        replaceArea(intake, subject, {
+        const current = findArea(intake, matches);
+        replaceArea(intake, matches, {
           label: current.label,
           custom: true,
           ...(current.capabilities ? { capabilities: current.capabilities } : {}),
@@ -195,7 +196,7 @@ async function answerInformationNeed(
       if (!exact.topicId || !exact.conceptId) {
         throw new Error("Concept clarification requires topic/concept syntax or custom.");
       }
-      replaceArea(intake, subject, exact);
+      replaceArea(intake, matches, exact);
       return;
     }
     case "experience_depth": {
@@ -207,10 +208,13 @@ async function answerInformationNeed(
           depth = value as ExperienceDepth;
         }
       }
-      const area = findArea(intake, subject);
+      const area = findArea(intake, matches);
+      intake.sourceClaims = intake.sourceClaims?.map(claim =>
+        claim.kind === "experience" && matches(claim.area) ? { ...claim, experienceDepth: depth } : claim,
+      );
       intake.existingExperience = [
         ...(intake.existingExperience ?? []).filter(
-          (candidate) => normalizeAreaKey(candidate.label) !== normalizeAreaKey(subject),
+          (candidate) => !matches(candidate),
         ),
         { ...area, depth },
       ];
@@ -223,12 +227,12 @@ async function answerInformationNeed(
         `${subject} is both required and excluded. Keep it? [yes/no]: `,
       )).toLowerCase();
       if (keep === "yes" || keep === "y") {
-        intake.exclusions = (intake.exclusions ?? []).filter(
-          (area) => normalizeAreaKey(area.label) !== normalizeAreaKey(subject),
-        );
-      } else {
-        intake.mustCover = (intake.mustCover ?? []).filter(
-          (area) => normalizeAreaKey(area.label) !== normalizeAreaKey(subject),
+        intake.exclusions = intake.exclusions?.filter(area => !matches(area));
+        intake.sourceClaims = intake.sourceClaims?.filter(claim => claim.kind !== "exclusion" || !matches(claim.area));
+      } else if (keep === "no" || keep === "n") {
+        intake.mustCover = intake.mustCover?.filter(area => !matches(area));
+        intake.sourceClaims = intake.sourceClaims?.filter(claim =>
+          claim.kind !== "requirement" || claim.importance === "supporting" || !matches(claim.area),
         );
       }
       return;
@@ -368,6 +372,7 @@ export async function runOfflineOnboarding(options: OfflineOnboardingOptions): P
         {
           code: "concept_scope",
           subject: ambiguous.label,
+          areaKey: ambiguous.key,
           blocking: true,
           changes: ["coverage", "priority", "strategy"],
           reason: `${ambiguous.label} is still broader than a concrete curriculum concept.`,

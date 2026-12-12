@@ -1,4 +1,4 @@
-import { resolveCatalogArea } from "./catalog.js";
+import { excludedIntakeAreas, resolutionKey, resolveCatalogArea, resolveCatalogAreaKey } from "./catalog.js";
 import { planInformationNeeds } from "./questions.js";
 import type {
   CatalogConcept,
@@ -77,16 +77,6 @@ function maxImportance(left: ProposalImportance, right: ProposalImportance): Pro
 function demoteImportance(value: ProposalImportance): ProposalImportance {
   if (value === "core") return "core";
   return value === "important" ? "supporting" : value;
-}
-
-function resolutionKey(resolution: CatalogResolution, area: IntakeArea): string {
-  if (resolution.kind === "concept") {
-    return `concept:${resolution.concept.topicId}/${resolution.concept.conceptId}`;
-  }
-  if (resolution.kind === "topic") return `topic:${resolution.topic.topicId}`;
-  if (resolution.kind === "ambiguous") return `ambiguous:${normalizeAreaKey(area.label)}`;
-  if (resolution.kind === "suggested") return `suggested:${normalizeAreaKey(area.label)}`;
-  return `missing:${resolution.suggestedConceptId}`;
 }
 
 function candidateFor(
@@ -263,13 +253,10 @@ function collectCandidates(
   }
 
   const excludedKeys = new Set(
-    [
-      ...intake.exclusions,
-      ...intake.sourceClaims.filter((claim) => claim.kind === "exclusion").map((claim) => claim.area),
-    ].map((area) => resolutionKey(resolveCatalogArea(catalog, area), area)),
+    excludedIntakeAreas(intake).map((area) => resolveCatalogAreaKey(catalog, area)),
   );
   const deprioritizedKeys = new Set(
-    intake.depriorities.map((area) => resolutionKey(resolveCatalogArea(catalog, area), area)),
+    intake.depriorities.map((area) => resolveCatalogAreaKey(catalog, area)),
   );
   for (const candidate of candidates.values()) {
     candidate.excluded = excludedKeys.has(candidate.key);

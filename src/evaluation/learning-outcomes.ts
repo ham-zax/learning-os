@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
+import { countPreResponseExposures } from "../kernel/evidence.js";
 
 /**
  * Descriptive reporting for a bounded learning-outcome pilot.
@@ -116,6 +117,8 @@ export interface ResolvedEvidence {
   independent: boolean;
   hintLevel: number;
   preResponseExposures: number;
+  /** Seconds since the prior attempt or exposure on this objective, as recorded on the evidence event. */
+  delaySeconds: number | null;
   performedAt: string;
   objectiveId: string;
 }
@@ -187,7 +190,7 @@ function latestRevisionIsInvalidation(db: Database.Database, evidenceId: string)
 
 interface EvidenceRow {
   id: string; objective_id: string; attempt_id: number | null; result: string;
-  hint_level: number; retrieval_valid: number; performed_at: string;
+  hint_level: number; retrieval_valid: number; delay_seconds: number | null; performed_at: string;
 }
 
 type Resolution =
@@ -201,7 +204,7 @@ function resolveEffectiveEvidence(db: Database.Database, evidenceId: string): Re
   const visited = new Set<string>();
   while (!visited.has(currentId) && visited.size < 25) {
     visited.add(currentId);
-    const row = db.prepare(`SELECT id, objective_id, attempt_id, result, hint_level, retrieval_valid, performed_at
+    const row = db.prepare(`SELECT id, objective_id, attempt_id, result, hint_level, retrieval_valid, delay_seconds, performed_at
       FROM evidence_events WHERE id = ?`).get(currentId) as EvidenceRow | undefined;
     if (!row) return currentId === evidenceId ? { kind: "not_found" } : { kind: "invalidated" };
     if (!latestRevisionIsInvalidation(db, row.id)) {
@@ -216,18 +219,17 @@ function resolveEffectiveEvidence(db: Database.Database, evidenceId: string): Re
 }
 
 function describeEvidence(db: Database.Database, row: EvidenceRow, correctedFrom: string | null): ResolvedEvidence {
-  const attempt = row.attempt_id === null ? undefined : db.prepare(`SELECT started_at, submitted_at FROM attempts WHERE id = ?`)
-    .get(row.attempt_id) as { started_at: string; submitted_at: string | null } | undefined;
-  const exposures = attempt?.submitted_at
-    ? (db.prepare(`SELECT COUNT(*) AS count FROM exposure_events
-        WHERE objective_id = ? AND occurred_at >= ? AND occurred_at <= ?`)
-      .get(row.objective_id, attempt.started_at, attempt.submitted_at) as { count: number }).count
-    : 0;
+  const attempt = row.attempt_id === null
+    ? undefined
+    : (db.prepare(`SELECT id, started_at, submitted_at FROM attempts WHERE id = ?`)
+        .get(row.attempt_id) as { id: number; started_at: string; submitted_at: string | null } | undefined);
+  const exposures = attempt ? countPreResponseExposures(db, row.objective_id, attempt) : 0;
   return {
     evidenceId: row.id, correctedFrom, result: row.result, score: RESULT_SCORE[row.result] ?? null,
     // The kernel's own retrieval validity already requires no hint, no pre-response exposure and a frozen challenge.
     independent: row.retrieval_valid === 1 && row.hint_level === 0 && exposures === 0,
     hintLevel: row.hint_level, preResponseExposures: exposures,
+    delaySeconds: row.delay_seconds,
     performedAt: row.performed_at, objectiveId: row.objective_id,
   };
 }
@@ -363,6 +365,7 @@ export function summarizeLearningOutcomes(
       "simpleChange is later minus earlier score. It is not baseline-adjusted; an adjusted estimate needs a separate, prespecified model.",
       "Means are descriptive over the stated n. Assisted, invalidated, pending and non-returned follow-ups are excluded from score means and listed in counts, not treated as success or zero.",
       "Study time comes from attempts.time_spent_seconds and is used only when declared attempts meet the entry's minimum coverage. Unknown time is not zero and is never replaced by wall-clock duration.",
+      "elapsedDays measures time from baseline to follow-up. delaySeconds measures time since the last other attempt or exposure on the objective.",
       "Differences between conditions are not a causal estimate. Task difficulty, order, learner differences and sample size are not controlled here.",
     ],
   };

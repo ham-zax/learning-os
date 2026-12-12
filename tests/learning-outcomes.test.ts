@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runSync } from "./helpers/spawn.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createConcept, createDatabase, createGoal, createTopic, setGoalObjective } from "../src/db/database.js";
 import {
   parseOutcomeManifest, summarizeLearningOutcomes, type OutcomeManifest,
@@ -14,10 +14,14 @@ import { createTeacherKernel } from "../src/teacher.js";
 
 const knowledgeRoot = fileURLToPath(new URL("../knowledge", import.meta.url));
 const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => {
+  vi.useRealTimers();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
-/** Timestamps are millisecond-resolution; spin so consecutive steps never share a millisecond. */
+/** Keep real-time steps separate. Tests using a controlled clock set their own boundaries. */
 function tick(): void {
+  if (vi.isFakeTimers()) return;
   const start = Date.now();
   while (Date.now() === start) { /* wait for the next millisecond */ }
 }
@@ -35,7 +39,7 @@ function addObjective(db: ReturnType<typeof createDatabase>, kernel: Kernel, key
   return objectiveId;
 }
 
-interface AttemptOptions { result: "correct" | "partially_correct" | "incorrect"; assisted?: boolean; seconds?: number }
+interface AttemptOptions { result: "correct" | "partially_correct" | "incorrect"; assisted?: boolean; repair?: boolean; seconds?: number }
 
 /** One complete frozen-rubric attempt through the public kernel; returns identifiers a manifest would cite. */
 function runAttempt(kernel: Kernel, key: string, objectiveId: string, options: AttemptOptions) {
@@ -64,6 +68,10 @@ function runAttempt(kernel: Kernel, key: string, objectiveId: string, options: A
     objectiveResults: [{ objectiveId, result: options.result,
       criteriaMet: options.result === "correct" ? ["mechanism"] : [],
       criteriaUnmet: options.result === "correct" ? [] : ["mechanism"], rationale: "Fixture assessment." }] });
+  if (options.repair) {
+    kernel.recordExposure(sessionId, { attemptId, objectiveIds: [objectiveId], exposureType: "corrective_feedback_shown",
+      teachingMaterial: { content: "Prior feedback." } });
+  }
   kernel.completeSessionFeedback(sessionId);
   return { attemptId, evidenceId: committed.evidenceEvents[0]!.id, objectiveId };
 }
@@ -269,6 +277,65 @@ describe("learning-outcome pilot report", () => {
       expect(["evidence_events", "review_cards", "review_events", "exposure_events", "attempts"].map(
         (table) => (reopened.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n)).toEqual(before);
     } finally { reopened.close(); }
+  });
+
+  it.each([false, true])("distinguishes prior feedback from current assistance at a shared millisecond (help=%s)", assisted => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-01T12:00:00.000Z"));
+    const { dir, path, db, kernel } = setup();
+    const id = addObjective(db, kernel, "same-ms");
+    const baseline = runAttempt(kernel, "same-ms", id, { result: "incorrect", repair: true });
+    const followUp = runAttempt(kernel, "same-ms", id, { result: "correct", assisted });
+    db.close();
+
+    const report = summarizeLearningOutcomes(load({
+      version: 1, pilotId: "pilot-same-ms", databases: { main: path }, entries: [
+        entry({ entryId: "same-ms", baseline: { evidenceId: baseline.evidenceId }, followUp: { evidenceId: followUp.evidenceId } }),
+      ],
+    }, dir), { asOf: "2026-10-01T00:00:00.000Z" });
+    expect(report.entries[0]!.followUp).toMatchObject({
+      status: assisted ? "assisted" : "independent",
+      evidence: { independent: !assisted, preResponseExposures: assisted ? 1 : 0 },
+    });
+  });
+
+  it("distinguishes a seven-day follow-up from the gap since the last contact", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { dir, path, db, kernel } = setup();
+    const oWithPractice = addObjective(db, kernel, "delay-with-practice");
+    const oNoPractice = addObjective(db, kernel, "delay-no-practice");
+    vi.setSystemTime(new Date("2026-09-01T12:00:00.000Z"));
+    const baseWith = runAttempt(kernel, "delay-with-practice", oWithPractice, { result: "incorrect" }).evidenceId;
+    const baseWithout = runAttempt(kernel, "delay-no-practice", oNoPractice, { result: "incorrect" }).evidenceId;
+    vi.setSystemTime(new Date("2026-09-07T12:00:00.000Z"));
+    runAttempt(kernel, "delay-with-practice", oWithPractice, { result: "correct", assisted: true });
+    vi.setSystemTime(new Date("2026-09-08T12:00:00.000Z"));
+    const followWith = runAttempt(kernel, "delay-with-practice", oWithPractice, { result: "correct" }).evidenceId;
+    const followWithout = runAttempt(kernel, "delay-no-practice", oNoPractice, { result: "correct" }).evidenceId;
+    db.close();
+
+    const report = summarizeLearningOutcomes(load({
+      version: 1, pilotId: "pilot-delay", databases: { main: path }, entries: [
+        entry({ entryId: "with-practice", baseline: { evidenceId: baseWith }, followUp: { evidenceId: followWith },
+          intendedFollowUpDate: "2026-09-08T12:00:00.000Z" }),
+        entry({ entryId: "no-practice", baseline: { evidenceId: baseWithout }, followUp: { evidenceId: followWithout },
+          intendedFollowUpDate: "2026-09-08T12:00:00.000Z" }),
+      ],
+    }, dir), { asOf: "2026-09-10T00:00:00.000Z" });
+
+    const byId = Object.fromEntries(report.entries.map((item) => [item.entryId, item]));
+    expect(byId["with-practice"]!.elapsedDays).toBe(7);
+    expect(byId["with-practice"]!.baseline.evidence!.delaySeconds).toBeNull();
+    expect(byId["with-practice"]!.followUp.evidence!.delaySeconds).toBe(86_400);
+
+    expect(byId["no-practice"]!.elapsedDays).toBe(7);
+    expect(byId["no-practice"]!.baseline.evidence!.delaySeconds).toBeNull();
+    expect(byId["no-practice"]!.followUp.evidence!.delaySeconds).toBe(7 * 86_400);
+
+    const summary = report.conditions.find((item) => item.condition === "curated_scaffold")!;
+    expect(summary.meanBaselineScore).toEqual({ n: 2, mean: 0 });
+    expect(summary.meanDelayedIndependentScore).toEqual({ n: 2, mean: 1 });
+    expect(summary.meanSimpleChange).toEqual({ n: 2, mean: 1 });
   });
 });
 

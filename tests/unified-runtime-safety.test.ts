@@ -10,6 +10,8 @@ import { createLearningObjective } from "../src/kernel/foundation.js";
 import { createLearningOsHttpServer } from "../src/mcp-http.js";
 import { parseIntentJournal } from "../src/operations/intent-store.js";
 import { backupLearnerStore, restoreLearnerStore, createProfile, openProfileDatabase, selectProfile } from "../src/profile/index.js";
+import { StudyOpenSchema, toPublicInputSchema } from "../src/mcp/catalog.js";
+import { getRejectedAttemptReplacementIntent } from "../src/kernel/challenge-rejection.js";
 import { createLearningOsRuntime } from "../src/runtime.js";
 import { createKernelFixture } from "./helpers/kernel-fixture.js";
 
@@ -182,6 +184,59 @@ runtime.close();
   }
 
   }
+
+  it("permits discussion when a calibrated prediction exists but practical work is deferred", async () => {
+    const dataDir = makeTempDir("los-conversation-");
+    seedTxProfile(dataDir, "learner");
+    const runtime = createLearningOsRuntime({ dataDir, knowledgeRoot });
+    cleanups.push(() => runtime.close());
+    const { state } = await runtime.callTool("study_resume", {
+      profile: "learner", oneEpisode: true, practicalWork: "conversation_only",
+    }) as { state: { intentBinding: string } };
+    expect(state).toMatchObject({ phase: "recommendation", sessionId: null, practicalWork: { preference: "conversation_only" } });
+    expect(await runtime.callTool("study_open", {
+      profile: "learner", intentBinding: state.intentBinding, promptText: "Explain transaction isolation.",
+      criteria: [{ id: "Isolation_1", description: "Explains a concurrent read." }],
+    })).toMatchObject({ state: { phase: "awaiting_response" } });
+  });
+
+  it("advertises and validates the same criterion ID alphabet", () => {
+    const schema = toPublicInputSchema(StudyOpenSchema) as {
+      properties: { criteria: { items: { $ref: string } } };
+      $defs: Record<string, { properties: { id: { pattern: string } } }>;
+    };
+    const key = schema.properties.criteria.items.$ref.split("/").at(-1)!;
+    const pattern = schema.$defs[key]!.properties.id.pattern;
+    expect(pattern).toBeDefined();
+    for (const id of ["A_b-2", "7", "_bad", "white space", "bad.id", "a".repeat(65)]) {
+      const valid = id === "A_b-2" || id === "7";
+      expect(new RegExp(pattern).test(id)).toBe(valid);
+      expect(StudyOpenSchema.safeParse({ intentBinding: "test", promptText: "Why?", criteria: [{ id, description: "Reason" }] }).success).toBe(valid);
+    }
+  });
+
+  it("gives catalog recovery actions for unsubmitted and committed practical work", async () => {
+    const dataDir = makeTempDir("los-recovery-");
+    seedTxProfile(dataDir, "learner");
+    const runtime = createLearningOsRuntime({ dataDir, knowledgeRoot });
+    cleanups.push(() => runtime.close());
+    const { state } = await runtime.callTool("study_resume", { profile: "learner", oneEpisode: true }) as {
+      state: { sessionId: number; attemptId: number; currentQuestionSeq: number };
+    };
+    const settings = { profile: "learner", scope: "session", sessionId: state.sessionId, practicalWork: "conversation_only" };
+    expect(await runtime.callTool("study_settings", settings)).toMatchObject({
+      recoveryGuidance: { recommendedActions: ["study_lifecycle"], message: expect.stringMatching(/reject.*park/) },
+    });
+    const db = openProfileDatabase("learner", { dataDir });
+    try {
+      expect(() => getRejectedAttemptReplacementIntent(db, state.attemptId)).toThrow(/study_lifecycle.*reject/);
+    } finally { db.close(); }
+    await runtime.callTool("study_respond", { profile: "learner", action: "commit", attemptId: state.attemptId,
+      expectedQuestionSeq: state.currentQuestionSeq, responseText: "My prediction." });
+    expect(await runtime.callTool("study_settings", settings)).toMatchObject({
+      recoveryGuidance: { recommendedActions: ["study_resume"] },
+    });
+  });
 
   it.each(["interview", "mock"] as const)(
     "blocks all coaching mutations in %s mode with COACHING_DEFERRED and zero durable writes",

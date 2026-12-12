@@ -138,6 +138,8 @@ export interface CatalogConceptCandidate {
 export interface InformationNeed {
   code: InformationNeedCode;
   subject: string | null;
+  /** Resolved identity for area-specific questions. Labels need not be unique. */
+  areaKey?: string;
   blocking: boolean;
   changes: Array<"priority" | "depth" | "schedule" | "strategy" | "coverage">;
   reason: string;

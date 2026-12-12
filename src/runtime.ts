@@ -267,7 +267,11 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
   }
 
   function handleStudyStatus(rawArgs: { profile?: string; goalId?: string; now?: string }): Record<string, unknown> {
-    const now = rawArgs.now ?? new Date().toISOString();
+    const nowMs = rawArgs.now === undefined ? Date.now() : Date.parse(rawArgs.now);
+    if (!Number.isFinite(nowMs)) {
+      throw new OperationError("INVALID_ARGUMENT", "Use a valid date or timestamp for now.");
+    }
+    const now = new Date(nowMs).toISOString();
     const profiles = listProfiles({ dataDir });
     const activeProfileId = getActiveProfile({ dataDir })?.id ?? null;
     return withProfile(rawArgs.profile, (db, profileId, kernel) => {
@@ -287,11 +291,13 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         return bookmarksByGoal.get(goalId)!;
       };
 
-      const due = getDueObjectives(db, { asOf: now });
+      const activeObjectives = goal ? kernel.getGoalObjectives(goal.id) : undefined;
+      const objectiveIds = activeObjectives?.map(objective => objective.objective_id);
+      const membership = objectiveIds && new Set(objectiveIds);
+      const due = getDueObjectives(db, { asOf: now }).filter(item => !membership || membership.has(item.objectiveId));
       let goalSummary: Record<string, unknown> | null = null;
       const activeWeaknesses: ReturnType<typeof getWeaknessProjections> = [];
-      if (goal) {
-        const activeObjectives = kernel.getGoalObjectives(goal.id);
+      if (goal && activeObjectives) {
         const byReadiness: Record<string, number> = {
           unknown: 0,
           exposed: 0,
@@ -337,7 +343,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
           lastRating: item.card.last_rating,
         })),
         activeWeaknesses: activeWeaknesses.slice(0, 15),
-        reliance: computeRelianceSummary(db),
+        reliance: computeRelianceSummary(db, objectiveIds),
         recentRevisionNotes: kernel.listRevisionNotes().slice(0, 10),
       };
     });
@@ -574,29 +580,11 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         const { action, ...rest } = args;
         let result: { receipt: Record<string, unknown>; state: TrackedSessionState };
         if (action === "repair") {
-          result = tracked.recordRepair({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            explanation: rest.explanation,
-            ...(rest.reconstructionQuestion ? { reconstructionQuestion: rest.reconstructionQuestion } : {}),
-          });
+          result = tracked.recordRepair(rest);
         } else if (action === "reconstruct") {
-          result = tracked.recordReconstruction({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            outcome: rest.outcome,
-            ...(rest.responseText ? { responseText: rest.responseText } : {}),
-          });
+          result = tracked.recordReconstruction(rest);
         } else {
-          result = tracked.closeFeedback({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            ...(rest.sessionId !== undefined ? { sessionId: rest.sessionId } : {}),
-            ...(rest.attemptId !== undefined ? { attemptId: rest.attemptId } : {}),
-            ...(rest.activeTimeSeconds !== undefined ? { activeTimeSeconds: rest.activeTimeSeconds } : {}),
-          });
+          result = tracked.closeFeedback(rest);
         }
         const guidance = attachTrackedGuidance(result.state);
         return { ...result, ...(guidance ? { teachingGuidance: guidance } : {}) };
@@ -608,48 +596,12 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         if (action === "reject") {
           const reasonParsed = ChallengeRejectionReason.safeParse(rest.reason);
           if (!reasonParsed.success) throw new OperationError("INVALID_ARGUMENT", "Invalid challenge rejection reason.");
-          return tracked.reject({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            attemptId: rest.attemptId,
-            reason: reasonParsed.data,
-            defectScope: rest.defectScope,
-            detail: rest.detail,
-            ...(rest.expectedQuestionSeq !== undefined ? { expectedQuestionSeq: rest.expectedQuestionSeq } : {}),
-          });
+          return tracked.reject({ ...rest, reason: reasonParsed.data });
         }
-        if (action === "revise") {
-          return tracked.reviseEvidence({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            evidenceEventId: rest.evidenceEventId,
-            revisionAction: rest.revisionAction,
-            reason: rest.reason,
-            ...(rest.correctedObjectiveResult ? { correctedObjectiveResult: rest.correctedObjectiveResult } : {}),
-          });
-        }
-        if (action === "park") {
-          return tracked.park({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            ...(rest.sessionId !== undefined ? { sessionId: rest.sessionId } : {}),
-            ...(rest.note ? { note: rest.note } : {}),
-            ...(rest.nextMove ? { nextMove: rest.nextMove } : {}),
-          });
-        }
-        if (action === "unpark") {
-          return tracked.unpark({
-            ...(rest.profile ? { profile: rest.profile } : {}),
-            ...(rest.goalId ? { goalId: rest.goalId } : {}),
-            ...(rest.note ? { note: rest.note } : {}),
-            ...(rest.nextMove ? { nextMove: rest.nextMove } : {}),
-          });
-        }
-        return tracked.abandon({
-          ...(rest.profile ? { profile: rest.profile } : {}),
-          ...(rest.goalId ? { goalId: rest.goalId } : {}),
-          ...(rest.sessionId !== undefined ? { sessionId: rest.sessionId } : {}),
-        });
+        if (action === "revise") return tracked.reviseEvidence(rest);
+        if (action === "park") return tracked.park(rest);
+        if (action === "unpark") return tracked.unpark(rest);
+        return tracked.abandon(rest);
       }
 
       case "study_status":

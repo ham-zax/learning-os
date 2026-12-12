@@ -1,10 +1,14 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createConcept, createTopic, listGoals, setGoalObjective } from "../src/db/database.js";
 import { applyConfirmedOnboarding, getDurablePreparationContext } from "../src/onboarding/apply.js";
 import { loadKnowledgeCatalog } from "../src/onboarding/catalog.js";
+import { answerInformationNeed } from "../src/onboarding/cli.js";
+import type { OnboardingIntake } from "../src/onboarding/types.js";
 import { buildOnboardingProposal } from "../src/onboarding/planner.js";
 import {
   createOnboardingOperations,
@@ -13,6 +17,7 @@ import {
   type OnboardingProposeInput,
 } from "../src/operations/onboarding.js";
 import { createTrackedOperations } from "../src/operations/tracked-operations.js";
+import { createLearningOsRuntime } from "../src/runtime.js";
 import * as profiles from "../src/profile/index.js";
 
 const now = "2026-12-11T08:45:00.000Z";
@@ -91,6 +96,75 @@ describe("conversational onboarding without a transport", () => {
     const db = profiles.openProfileDatabase(profile, { dataDir });
     try { return operation(db); } finally { db.close(); }
   }
+
+  it("takes ownership before confirmation or replay can refresh stale projections", async () => {
+    const original = confirmation(economics).request;
+    onboarding.confirm(original);
+    const next = confirmation(philosophy({ mode: "existing_profile", profileId: "economics" })).request;
+    readDb("economics", db => {
+      db.prepare("UPDATE objective_projections SET readiness = 'independent', projector_version = 'stale'").run();
+      db.pragma("wal_checkpoint(TRUNCATE)");
+    });
+    const owner = createLearningOsRuntime({ dataDir, knowledgeRoot });
+    const contender = createLearningOsRuntime({ dataDir, knowledgeRoot, deferTrackedStartup: true });
+    try {
+      const before = durableFiles();
+      for (const request of [next, original]) {
+        await expect(contender.callTool("study_onboard", { action: "confirm", ...request }))
+          .rejects.toMatchObject({ code: "INTENT_STORE_LOCKED" });
+        expect(durableFiles()).toEqual(before);
+      }
+      owner.close();
+      expect(await contender.callTool("study_onboard", { action: "confirm", ...original })).toMatchObject({ alreadyApplied: true });
+      expect(await contender.callTool("study_onboard", { action: "confirm", ...next })).toMatchObject({ alreadyApplied: false });
+      expect(readDb("economics", listGoals)).toHaveLength(2);
+    } finally {
+      owner.close();
+      contender.close();
+    }
+  });
+
+  it.each([
+    ["Same ID", "Another label", "price-sensitivity", false, true],
+    ["Distinct IDs", "Price sensitivity", "other-concept", false, false],
+    ["Structured exclusion", "Another label", "price-sensitivity", true, true],
+  ] as const)("resolves coverage by concept identity for %s", (_case, label, conceptId, structured, conflict) => {
+    const area = { label, conceptId };
+    const preview = onboarding.propose({ ...economics, intake: {
+      ...economics.intake, mustCover: [{ label: "Price sensitivity", conceptId: "price-sensitivity" }, { label: "Supply", custom: true }],
+      ...(structured ? { sourceClaims: [{ kind: "exclusion", source: "user_statement", area }] } : { exclusions: [area] }),
+    } });
+    expect(preview.status).toBe(conflict ? "collecting" : "ready_for_confirmation");
+    expect(preview.proposal.unresolvedQuestions.some(need => need.code === "coverage_conflict" && need.blocking)).toBe(conflict);
+  });
+
+  it.each(["yes", "no"])("applies a CLI coverage answer (%s) only to the conflicted concept", async answer => {
+    const target = { label: "Rates", conceptId: "interest" };
+    const other = { label: "Rates", conceptId: "exchange" };
+    const alias = { label: "Interest rates", conceptId: "interest" };
+    const intake: OnboardingIntake = {
+      ...economics.intake, mustCover: [target, other], exclusions: [alias],
+      sourceClaims: [
+        { source: "user_statement", kind: "exclusion", area: alias },
+        { source: "job_description", kind: "requirement", area: target },
+      ],
+    };
+    const catalog = loadKnowledgeCatalog(knowledgeRoot);
+    const needs = () => buildOnboardingProposal({ catalog, intake, now }).unresolvedQuestions;
+    const conflict = needs().find(need => need.code === "coverage_conflict")!;
+    expect(conflict).toMatchObject({ subject: "Rates", areaKey: "missing:interest" });
+    const input = new PassThrough();
+    const rl = createInterface({ input });
+    try {
+      const pending = answerInformationNeed(rl, intake, conflict, catalog);
+      input.end(answer + "\n");
+      await pending;
+    } finally { rl.close(); }
+    expect(intake.mustCover).toEqual(answer === "yes" ? [target, other] : [other]);
+    expect(intake.exclusions).toEqual(answer === "yes" ? [] : [alias]);
+    expect(intake.sourceClaims?.map(claim => claim.kind)).toEqual([answer === "yes" ? "requirement" : "exclusion"]);
+    expect(needs().some(need => need.code === "coverage_conflict")).toBe(false);
+  });
 
   function durableFiles() {
     return readdirSync(dataDir, { recursive: true, withFileTypes: true })

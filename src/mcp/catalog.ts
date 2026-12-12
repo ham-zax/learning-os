@@ -7,6 +7,7 @@
  */
 import { z } from "zod";
 import {
+  AuthoredCriterionIdSchema,
   ChallengeDefectScope,
   ChallengeRejectionReason,
   DeliveryContext,
@@ -70,7 +71,7 @@ export const StudyResumeSchema = z.object({
 }).strict();
 
 const CriterionInputSchema = z.object({
-  id: z.string().min(1).max(64),
+  id: AuthoredCriterionIdSchema,
   description: z.string().min(1).max(512),
   claimIds: z.array(nonEmpty).optional(),
 }).strict();

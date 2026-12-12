@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { getRepositoryCaptureContext, repositoryCaptureRef } from "./capture-context.js";
 import { hasDeclaredTaskIdentity, readTaskIdentity, saveTaskIdentity, taskSurface } from "./task-identity.js";
-import { deriveObjectiveProjection, EVIDENCE_PROJECTOR_VERSION } from "./evidence.js";
+import { deriveObjectiveProjection, EFFECTIVE_EVIDENCE_PREDICATE, EVIDENCE_PROJECTOR_VERSION } from "./evidence.js";
 import type Database from "better-sqlite3";
 import { answerAttemptSubquestion, getAttemptSubquestions, getIncompleteSplitCriterionIds, openAttemptSubquestion } from "./questions.js";
 import type { OpenAttemptSubquestionInput } from "./questions.js";
@@ -175,12 +175,14 @@ function validateActiveTimeSeconds(value: number | undefined): number | undefine
   return value;
 }
 
-function persistActiveTime(
+/** Save a reported episode total inside the active feedback transaction. */
+export function persistActiveTime(
   db: Database.Database,
   attemptId: number | null,
   activeTimeSeconds: number | undefined,
 ): void {
   if (activeTimeSeconds === undefined) return;
+  validateActiveTimeSeconds(activeTimeSeconds);
   if (attemptId === null) {
     throw new Error("Active study time requires an active attempt");
   }
@@ -801,7 +803,10 @@ export function openAttempt(
       if (db.prepare(`SELECT 1 FROM exposure_events exposure
         JOIN evidence_events evidence ON evidence.attempt_id = exposure.attempt_id
           AND evidence.objective_id = exposure.objective_id
-        WHERE exposure.objective_id = ? AND exposure.source_ref = ? LIMIT 1`)
+        WHERE exposure.objective_id = ?
+          AND exposure.source_ref = ?
+          AND ${EFFECTIVE_EVIDENCE_PREDICATE}
+        LIMIT 1`)
         .get(target.objectiveId, sourceRef)) continue;
       // This records a previously observed solution. It provides no new coaching,
       // including when the first subsequent attempt uses interview or mock mode.
@@ -1323,13 +1328,7 @@ export function effectiveEvidenceIdsForAttempt(db: Database.Database, attemptId:
       `SELECT evidence.id
        FROM evidence_events evidence
        WHERE evidence.attempt_id = ?
-         AND COALESCE((
-           SELECT revision.action
-           FROM evidence_revisions revision
-           WHERE revision.evidence_event_id = evidence.id
-           ORDER BY revision.seq DESC
-           LIMIT 1
-         ), 'restore') <> 'invalidate'
+         AND ${EFFECTIVE_EVIDENCE_PREDICATE}
        ORDER BY evidence.seq`,
     )
     .all(attemptId) as Array<{ id: string }>).map((row) => row.id);
@@ -1345,13 +1344,7 @@ function attemptHasCompleteEffectiveAssessment(
       `SELECT COUNT(DISTINCT evidence.objective_id) AS count
        FROM evidence_events evidence
        WHERE evidence.attempt_id = ?
-         AND COALESCE((
-           SELECT revision.action
-           FROM evidence_revisions revision
-           WHERE revision.evidence_event_id = evidence.id
-           ORDER BY revision.seq DESC
-           LIMIT 1
-         ), 'restore') <> 'invalidate'`,
+         AND ${EFFECTIVE_EVIDENCE_PREDICATE}`,
     )
     .get(attempt.id) as { count: number };
   return row.count === challenge.targets.length;
@@ -1636,11 +1629,7 @@ export function completeSessionFeedback(
         `Session ${sessionId} requires learner reconstruction or explicit opt-out before feedback can close`,
       );
     }
-    persistActiveTime(
-      db,
-      session.active_attempt_id,
-      validateActiveTimeSeconds(input.activeTimeSeconds),
-    );
+    persistActiveTime(db, session.active_attempt_id, input.activeTimeSeconds);
     setSessionToNextUnresolvedOrComplete(db, sessionId, true);
   })();
 }
@@ -1669,8 +1658,7 @@ export function resolveSessionReconstruction(
       throw new Error(`Session ${sessionId} reconstruction requires submitted learner work`);
     }
 
-    const activeTimeSeconds = validateActiveTimeSeconds(input.activeTimeSeconds);
-    persistActiveTime(db, session.active_attempt_id, activeTimeSeconds);
+    persistActiveTime(db, session.active_attempt_id, input.activeTimeSeconds);
     if (input.outcome === "completed") {
       const responseText = requireNonEmpty(input.responseText, "Reconstruction response");
       if (input.questionSeq !== undefined) {

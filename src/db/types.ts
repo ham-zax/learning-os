@@ -311,6 +311,9 @@ export const ChallengeTargetSchema = z.object({
 }).strict();
 export type ChallengeTarget = z.infer<typeof ChallengeTargetSchema>;
 
+/** IDs for newly authored study criteria. Stored and imported rubrics may use other IDs. */
+export const AuthoredCriterionIdSchema = z.string().min(1).max(64).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
+
 export const ChallengeCriterionSchema = z.object({
   id: z.string().min(1),
   objectiveId: z.string().min(1),

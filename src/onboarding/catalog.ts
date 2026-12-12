@@ -6,6 +6,7 @@ import type {
   CatalogTopic,
   IntakeArea,
   KnowledgeCatalog,
+  OnboardingIntake,
 } from "./types.js";
 import { assertSafeId, resolveContainedPath } from "../knowledge/safe-path.js";
 import { normalizeAreaKey } from "./types.js";
@@ -270,4 +271,30 @@ export function resolveCatalogArea(catalog: KnowledgeCatalog, area: IntakeArea):
   if (suggestions.length > 0) return { kind: "suggested", concepts: suggestions };
 
   return { kind: "missing", suggestedConceptId: normalized || "unnamed-concept" };
+}
+
+/** Canonical identity key for a resolved or missing onboarding area. */
+export function resolutionKey(resolution: CatalogResolution, area: IntakeArea): string {
+  if (resolution.kind === "concept") {
+    return `concept:${resolution.concept.topicId}/${resolution.concept.conceptId}`;
+  }
+  if (resolution.kind === "topic") return `topic:${resolution.topic.topicId}`;
+  if (resolution.kind === "ambiguous") return `ambiguous:${normalizeAreaKey(area.label)}`;
+  if (resolution.kind === "suggested") return `suggested:${normalizeAreaKey(area.label)}`;
+  return `missing:${resolution.suggestedConceptId}`;
+}
+
+/** Resolve an onboarding area against the catalog and return its canonical identity key. */
+export function resolveCatalogAreaKey(catalog: KnowledgeCatalog, area: IntakeArea): string {
+  return resolutionKey(resolveCatalogArea(catalog, area), area);
+}
+
+/** Collect all excluded areas from direct exclusions and structured exclusion claims. */
+export function excludedIntakeAreas(
+  intake: Pick<OnboardingIntake, "exclusions" | "sourceClaims">,
+): IntakeArea[] {
+  return [
+    ...(intake.exclusions ?? []),
+    ...(intake.sourceClaims ?? []).filter((claim) => claim.kind === "exclusion").map((claim) => claim.area),
+  ];
 }

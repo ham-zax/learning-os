@@ -307,6 +307,9 @@ describe("Layer 5 product journeys", () => {
     phase(await commit(episode, elasticityAnswer), "awaiting_assessment");
     const assessed = await call("study_assess", assessment(episode, false));
     expect(phase(assessed, "completion")).toMatchObject({ feedbackClosed: false });
+    expect(await call("study_assess", assessment(episode))).toMatchObject({
+      receipt: { replayed: true, feedbackClosed: false }, state: { feedbackClosed: false },
+    });
     expect(phase(await call("study_repair", {
       action: "close_feedback", sessionId: episode.sessionId,
     }), "completion")).toMatchObject({ feedbackClosed: true });
@@ -499,6 +502,118 @@ describe("Layer 5 product journeys", () => {
     expect(cards(b.profile)).toHaveLength(0);
     expect(evidence(a.profile)).toHaveLength(1);
     expect(cards(a.profile)).toHaveLength(1);
+  });
+
+  it("requires the original profile when the default conflicts with an open binding", async () => {
+    start();
+    const a = await onboard(studyPlan());
+    const b = await onboard(studyPlan("Second learner", "Astronomy", ["Orbits"]));
+    start(b.profile);
+    const recommendation = phase(await resume(a), "recommendation");
+    const input = { intentBinding: recommendation.intentBinding, promptText: "Explain elasticity.", criteria: [criterion] };
+    const before = snapshot();
+    await expect(call("study_open", input)).rejects.toMatchObject({ code: "INTENT_MISMATCH" });
+    expect(snapshot()).toEqual(before);
+    expect(await call("study_open", { ...input, ...a })).toMatchObject({ state: { profile: a.profile, goalId: a.goalId } });
+  });
+
+  it.each(["park", "abandon"] as const)("binds %s to the supplied attempt, session and goal before writing", async action => {
+    start();
+    const a = await onboard(studyPlan());
+    const first = await open(a, "Explain price elasticity.");
+    const b = await onboard({
+      ...studyPlan("Economics learner", "Astronomy", ["Orbital periods"]),
+      target: { mode: "existing_profile", profileId: a.profile },
+    });
+    const second = await open(b, "Explain orbits.");
+    const before = snapshot();
+    for (const target of [
+      { sessionId: second.sessionId },
+      { attemptId: second.attemptId },
+      { sessionId: first.sessionId, attemptId: second.attemptId },
+      { attemptId: 9999 },
+    ]) {
+      await expect(call("study_lifecycle", { ...a, action, ...target })).rejects.toMatchObject({
+        code: expect.stringMatching(/^(SESSION|ATTEMPT)_MISMATCH$/),
+      });
+      expect(snapshot()).toEqual(before);
+    }
+    expect(await call("study_lifecycle", { ...a, action, attemptId: first.attemptId }))
+      .toMatchObject({ state: { sessionId: first.sessionId, attemptId: first.attemptId } });
+    expect(await call("study_status", b)).toMatchObject({ openSessions: [{ sessionId: second.sessionId, isParked: false }] });
+  });
+
+  async function twoSessions() {
+    start();
+    const scope = await onboard(studyPlan("Economics learner", "Economics", ["Demand", "Supply"]));
+    const first = await open(scope, "What is demand?");
+    await call("study_lifecycle", { ...scope, action: "park", sessionId: first.sessionId });
+    const recommendation = phase(await resume(scope, { resumeParked: false }), "recommendation");
+    const state = phase(await call("study_open", {
+      ...scope, intentBinding: recommendation.intentBinding, promptText: "What is supply?", criteria: [criterion],
+    }), "awaiting_response");
+    const second = { ...scope, sessionId: state.sessionId, attemptId: state.attemptId, questionSeq: state.currentQuestionSeq! };
+    return { scope, first, second };
+  }
+
+  it("targets a parked attempt even when a newer session is active for the same goal", async () => {
+    const { scope, first, second } = await twoSessions();
+    const before = snapshot();
+    await expect(call("study_lifecycle", { ...scope, action: "unpark", attemptId: second.attemptId }))
+      .rejects.toMatchObject({ code: "SESSION_MISMATCH" });
+    await expect(call("study_lifecycle", { ...scope, action: "reject", attemptId: first.attemptId, sessionId: second.sessionId,
+      reason: "ambiguous", defectScope: "attempt_context", detail: "Missing context." })).rejects.toMatchObject({ code: "ATTEMPT_MISMATCH" });
+    expect(snapshot()).toEqual(before);
+    expect(await call("study_lifecycle", { ...scope, action: "abandon", attemptId: first.attemptId }))
+      .toMatchObject({ state: { phase: "abandoned", sessionId: first.sessionId, attemptId: first.attemptId } });
+    await expect(call("study_lifecycle", { ...scope, action: "abandon", attemptId: first.attemptId })).rejects.toThrow();
+    expect(await call("study_status", scope)).toMatchObject({ openSessions: [{ sessionId: second.sessionId }] });
+  });
+
+  it("rejects contradictory feedback targets and replays the saved feedback state across restarts", async () => {
+    const { scope, first, second } = await twoSessions();
+    await commit(second, "Quantity offered.");
+    await call("study_assess", assessment(second, false));
+    start();
+    const close = { ...scope, action: "close_feedback", sessionId: second.sessionId, activeTimeSeconds: 120 };
+    const before = snapshot();
+    await expect(call("study_repair", { ...close, attemptId: first.attemptId })).rejects.toMatchObject({ code: "ATTEMPT_MISMATCH" });
+    expect(snapshot()).toEqual(before);
+    expect(await call("study_assess", assessment(second))).toMatchObject({
+      receipt: { replayed: true, feedbackClosed: false }, state: { feedbackClosed: false },
+    });
+    expect(await call("study_repair", close)).toMatchObject({ receipt: { attemptId: second.attemptId, feedbackClosed: true } });
+    expect(await call("study_assess", assessment(second, false))).toMatchObject({ receipt: { replayed: true, feedbackClosed: true } });
+    expect(evidence(scope.profile)).toHaveLength(1);
+    expect(database(scope.profile, db => db.prepare("SELECT time_spent_seconds FROM attempts ORDER BY id").pluck().all()))
+      .toEqual([null, 120]);
+  });
+
+  it.each([
+    ["repair", 120, undefined, 120],
+    ["completed", undefined, 120, 120],
+    ["opted_out", undefined, 120, 120],
+    ["completed", 90, undefined, 90],
+    ["completed", 90, 0, 0],
+    ["opted_out", undefined, undefined, null],
+  ] as const)("records episode time for %s with repair %s and reconstruction %s", async (outcome, repairTime, finalTime, expected) => {
+    start();
+    const scope = await onboard(studyPlan());
+    const episode = await open(scope, "What is elasticity?");
+    await commit(episode, "Unsure.");
+    await call("study_assess", { ...assessment(episode), result: "incorrect", metCriterionIds: [] });
+    const target = { ...scope, sessionId: episode.sessionId, attemptId: episode.attemptId };
+    const repair = { ...target, action: "repair", explanation: elasticityAnswer };
+    if (outcome === "repair") {
+      await expect(call("study_repair", { ...repair, sessionId: 9999 })).rejects.toMatchObject({ code: "ATTEMPT_MISMATCH" });
+    }
+    await call("study_repair", { ...repair, activeTimeSeconds: repairTime,
+      ...(outcome === "repair" ? {} : { reconstructionQuestion: "Restate the relationship." }) });
+    if (outcome !== "repair") {
+      await call("study_repair", { ...target, action: "reconstruct", outcome, activeTimeSeconds: finalTime,
+        ...(outcome === "completed" ? { responseText: elasticityAnswer } : {}) });
+    }
+    expect(database(scope.profile, db => db.prepare("SELECT time_spent_seconds FROM attempts").pluck().get())).toBe(expected);
   });
 
   it("checks a revision against the original session goal before changing evidence or scheduling", async () => {

@@ -23,6 +23,7 @@ import {
   setSessionPracticalWork,
 } from "../db/database.js";
 import {
+  AuthoredCriterionIdSchema,
   ChallengeDefectScope,
   ChallengeRejectionReason,
   DeliveryContext,
@@ -48,6 +49,7 @@ import {
   commitAttemptResponse,
   getAttempt,
   getChallengeAttemptDisposition,
+  persistActiveTime,
   resumeSession,
 } from "../kernel/foundation.js";
 import {
@@ -98,6 +100,7 @@ const text = z.string().refine(value => value.trim().length > 0);
 const positive = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const nonNegative = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const scope = { profile: text.optional(), goalId: text.optional() };
+const sessionScope = { ...scope, sessionId: positive.optional(), attemptId: positive.optional() };
 
 const resumeSchema = z.object({
   ...scope,
@@ -113,7 +116,7 @@ const resumeSchema = z.object({
 }).strict().refine(input => !input.oneEpisode || input.availableMinutes === undefined);
 
 const criterionSchema = z.object({
-  id: text.transform(value => value.trim()).pipe(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/i)),
+  id: AuthoredCriterionIdSchema,
   description: text.transform(value => value.trim()),
   claimIds: z.array(text.transform(value => value.trim())).optional(),
 }).strict();
@@ -129,7 +132,7 @@ const openSchema = z.object({
 }).strict();
 
 const rejectSchema = z.object({
-  ...scope,
+  ...sessionScope,
   attemptId: positive,
   reason: ChallengeRejectionReason,
   defectScope: ChallengeDefectScope,
@@ -224,28 +227,28 @@ const showScaffoldSchema = z.object({
 }).strict();
 
 const recordRepairSchema = z.object({
-  ...scope,
+  ...sessionScope,
+  activeTimeSeconds: nonNegative.optional(),
   attemptId: positive,
   explanation: text,
   reconstructionQuestion: text.optional(),
 }).strict();
 
 const recordReconstructionSchema = z.object({
-  ...scope,
+  ...sessionScope,
+  activeTimeSeconds: nonNegative.optional(),
   attemptId: positive,
   outcome: z.enum(["completed", "opted_out"]),
   responseText: text.optional(),
 }).strict();
 
 const closeFeedbackSchema = z.object({
-  ...scope,
-  sessionId: positive.optional(),
-  attemptId: positive.optional(),
+  ...sessionScope,
   activeTimeSeconds: nonNegative.optional(),
 }).strict().refine(input => input.sessionId !== undefined || input.attemptId !== undefined);
 
 const reviseEvidenceSchema = z.object({
-  ...scope,
+  ...sessionScope,
   evidenceEventId: text.transform(v => v.trim()),
   revisionAction: EvidenceRevisionAction,
   reason: text.transform(v => v.trim()),
@@ -253,22 +256,18 @@ const reviseEvidenceSchema = z.object({
 }).strict();
 
 const parkSchema = z.object({
-  ...scope,
-  sessionId: positive.optional(),
+  ...sessionScope,
   note: text.optional(),
   nextMove: text.optional(),
 }).strict();
 
 const unparkSchema = z.object({
-  ...scope,
+  ...sessionScope,
   note: text.optional(),
   nextMove: text.optional(),
 }).strict();
 
-const abandonSchema = z.object({
-  ...scope,
-  sessionId: positive.optional(),
-}).strict();
+const abandonSchema = z.object(sessionScope).strict();
 
 const updateSettingsSchema = z.object({
   ...scope,
@@ -369,14 +368,37 @@ function assertCoachingAllowed(mode: string, code = "COACHING_DEFERRED") {
   }
 }
 
+/** An explicit target must never fall back to another open or parked session. */
+function resolveSessionTarget(
+  db: Database.Database,
+  input: { sessionId?: number; attemptId?: number; goalId?: string },
+) {
+  const { attemptId, goalId } = input;
+  const sessionId = input.sessionId ?? (attemptId !== undefined ? getAttempt(db, attemptId)?.session_id : null);
+  if (sessionId == null) {
+    if (attemptId !== undefined) fail("ATTEMPT_MISMATCH", "The requested attempt has no session.");
+    return null;
+  }
+  const session = getSession(db, sessionId);
+  if (attemptId !== undefined && session?.active_attempt_id !== attemptId) {
+    fail("ATTEMPT_MISMATCH", "The requested attempt is not active in this session.");
+  }
+  if (!session || (goalId !== undefined && session.goal_id !== goalId)) {
+    fail("SESSION_MISMATCH", "The requested session does not match the goal.");
+  }
+  if (session.phase === "complete") fail("INVALID_PHASE", "This session is no longer active.");
+  return session;
+}
+
 function resolveActiveAttemptContext(
   db: Database.Database,
   kernel: TeacherKernel,
   attemptId: number,
   goalId?: string,
+  sessionId?: number,
 ) {
   const attempt = getAttempt(db, attemptId);
-  if (!attempt || attempt.session_id === null) {
+  if (!attempt || attempt.session_id === null || (sessionId !== undefined && sessionId !== attempt.session_id)) {
     fail("ATTEMPT_MISMATCH", "The requested attempt is not active.");
   }
   const session = getSession(db, attempt.session_id);
@@ -757,13 +779,16 @@ export function createTrackedOperations({
     const { operationId, existing } = store.operationFor("reject", profile, attemptId);
     const previous = reconcile(existing);
     if (previous) {
-      if (!existing || existing.kind !== "reject" || existing.payloadHash !== payloadHash) fail("ATTEMPT_MISMATCH");
+      if (!existing || existing.kind !== "reject" || existing.payloadHash !== payloadHash ||
+          (input.sessionId !== undefined && existing.receipt.sessionId !== input.sessionId)) fail("ATTEMPT_MISMATCH");
       return { receipt: { ...existing.receipt, operationId }, replayed: true };
     }
     const operation = profileOperation(profile, true, (db, selected, kernel) => {
       const attempt = getAttempt(db, attemptId);
       const session = attempt?.session_id != null ? getSession(db, attempt.session_id) : undefined;
-      if (!attempt || !session || session.active_attempt_id !== attemptId || (goalId !== undefined && goalId !== session.goal_id)) fail("ATTEMPT_MISMATCH");
+      if (!attempt || !session || session.active_attempt_id !== attemptId ||
+          (input.sessionId !== undefined && input.sessionId !== session.id) ||
+          (goalId !== undefined && goalId !== session.goal_id)) fail("ATTEMPT_MISMATCH");
       if (attempt.submitted_at === null && expectedQuestionSeq !== undefined) {
         const presentation = getSessionQuestionPresentation(db, session.id);
         if (presentation.kind !== "question" || presentation.seq !== expectedQuestionSeq) fail("STALE_ATTEMPT", "Question sequence is stale.", { currentQuestionSeq: "seq" in presentation ? presentation.seq : null });
@@ -928,13 +953,12 @@ export function createTrackedOperations({
       }
 
       const intent = continuation.item.intent;
-      const calibratedMatch = findCalibratedPredictionCase(knowledgeRoot, intent, kernel.getChallenge);
-      const availableScaffolds = matchedScaffolds(kernel, intent);
       const practicalWork = continuation.practicalWork;
+      const calibratedMatch = practicalWork.preference === "conversation_only"
+        ? null
+        : findCalibratedPredictionCase(knowledgeRoot, intent, kernel.getChallenge);
+      const availableScaffolds = matchedScaffolds(kernel, intent);
       if (autoOpenCalibrated && calibratedMatch) {
-        if (practicalWork.preference === "conversation_only") {
-          fail("PRACTICAL_WORK_DEFERRED", "Practical work is deferred for this profile/session.", { practicalWork });
-        }
         const opened = openCalibratedEpisode(db, kernel, {
           knowledgeRoot,
           intent,
@@ -1163,7 +1187,7 @@ export function createTrackedOperations({
             evidenceEventIds: existingRows.map(e => e.id),
             relianceSummary: computeRelianceSummary(db, primaryObjectiveId),
             confidenceGuidance,
-            feedbackClosed: state.phase === "completion" || state.phase === "pending_attempt",
+            feedbackClosed: state.phase === "pending_attempt" || (state.phase === "completion" && state.feedbackClosed === true),
             ...(ungradable ? { assessmentStatus: "ungradable" as const, feedback: replayFeedback } : {}),
             replayed: true,
           },
@@ -1558,7 +1582,7 @@ export function createTrackedOperations({
   function recordRepair(raw: unknown) {
     const input = parse(recordRepairSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
-      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId, input.sessionId);
       if (ctx.feedback.attemptId !== input.attemptId || ctx.feedback.nextAction !== "review_gap") {
         fail("INVALID_PHASE", "Repair is only available when the attempt has an assessed gap to review.");
       }
@@ -1576,8 +1600,10 @@ export function createTrackedOperations({
         requireReconstruction: input.reconstructionQuestion !== undefined,
         ...(input.reconstructionQuestion ? { reconstructionQuestion: { promptText: input.reconstructionQuestion } } : {}),
       });
-      if (!input.reconstructionQuestion) {
-        kernel.completeSessionFeedback(ctx.session.id);
+      if (input.reconstructionQuestion) {
+        persistActiveTime(db, ctx.attempt.id, input.activeTimeSeconds);
+      } else {
+        kernel.completeSessionFeedback(ctx.session.id, { activeTimeSeconds: input.activeTimeSeconds });
       }
       const state = projectSessionState(db, kernel, {
         profile,
@@ -1609,7 +1635,7 @@ export function createTrackedOperations({
       fail("INVALID_ARGUMENT", "Omit responseText when outcome='opted_out'.");
     }
     return profileOperation(input.profile, true, (db, profile, kernel) => {
-      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
+      const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId, input.sessionId);
       if (ctx.feedback.nextAction !== "reconstruct") {
         fail("INVALID_PHASE", "Reconstruction is not currently pending for this attempt.");
       }
@@ -1618,12 +1644,14 @@ export function createTrackedOperations({
           fail("NO_PENDING_QUESTION", "No pending reconstruction question is saved.");
         }
         kernel.resolveSessionReconstruction(ctx.session.id, {
+          activeTimeSeconds: input.activeTimeSeconds,
           outcome: "completed",
           responseText: input.responseText!,
           questionSeq: ctx.presentation.seq,
         });
       } else {
         kernel.resolveSessionReconstruction(ctx.session.id, {
+          activeTimeSeconds: input.activeTimeSeconds,
           outcome: "opted_out",
         });
       }
@@ -1650,20 +1678,12 @@ export function createTrackedOperations({
   function closeFeedback(raw: unknown) {
     const input = parse(closeFeedbackSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
-      let sessionId = input.sessionId;
-      let attemptId = input.attemptId ?? null;
-      if (sessionId === undefined && attemptId !== null) {
-        const attempt = getAttempt(db, attemptId);
-        if (!attempt || attempt.session_id === null) fail("ATTEMPT_MISMATCH");
-        sessionId = attempt.session_id;
+      const session = resolveSessionTarget(db, input);
+      if (!session || session.phase !== "feedback" || session.active_attempt_id === null) {
+        fail("INVALID_PHASE", "This session has no pending feedback.");
       }
-      const session = getSession(db, sessionId!);
-      if (!session || (input.goalId !== undefined && session.goal_id !== input.goalId)) {
-        fail("INVALID_ARGUMENT", "Session not found.");
-      }
-      kernel.completeSessionFeedback(session.id, {
-        ...(input.activeTimeSeconds !== undefined ? { activeTimeSeconds: input.activeTimeSeconds } : {}),
-      });
+      const attemptId = session.active_attempt_id;
+      kernel.completeSessionFeedback(session.id, { activeTimeSeconds: input.activeTimeSeconds });
       const state = projectSessionState(db, kernel, {
         profile,
         sessionId: session.id,
@@ -1699,6 +1719,8 @@ export function createTrackedOperations({
       if (input.goalId !== undefined && event?.goal_id !== input.goalId) {
         fail("EVIDENCE_GOAL_MISMATCH", "The evidence does not belong to the requested goal.");
       }
+      if (input.attemptId !== undefined && event?.attempt_id !== input.attemptId) fail("ATTEMPT_MISMATCH");
+      if (input.sessionId !== undefined && event?.session_id !== input.sessionId) fail("SESSION_MISMATCH");
       let revised: ReturnType<TeacherKernel["reviseEvidence"]>;
       try {
         revised = kernel.reviseEvidence(input.evidenceEventId, {
@@ -1740,11 +1762,8 @@ export function createTrackedOperations({
     const input = parse(parkSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
       const goalId = resolveManagedGoalOrThrow(db, profile, input.goalId);
-      let sessionId = input.sessionId ?? null;
-      if (sessionId === null) {
-        const open = kernel.listResumableSessions(goalId);
-        sessionId = open[0]?.session.id ?? null;
-      }
+      const sessionId = resolveSessionTarget(db, { ...input, goalId })?.id
+        ?? kernel.listResumableSessions(goalId)[0]?.session.id ?? null;
       const bookmark = kernel.setGoalBookmark(goalId, {
         parkedSessionId: sessionId,
         note: input.note,
@@ -1763,6 +1782,10 @@ export function createTrackedOperations({
     const input = parse(unparkSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
       const goalId = resolveManagedGoalOrThrow(db, profile, input.goalId);
+      const target = resolveSessionTarget(db, { ...input, goalId });
+      if (target && kernel.getGoalBookmark(goalId).parkedSessionId !== target.id) {
+        fail("SESSION_MISMATCH", "The requested session is not parked.");
+      }
       const bookmark = kernel.setGoalBookmark(goalId, {
         parkedSessionId: null,
         note: input.note,
@@ -1781,7 +1804,7 @@ export function createTrackedOperations({
     recoverPending(profile);
     return profileOperation(profile, true, (db, selected, kernel) => {
       const goalId = resolveManagedGoalOrThrow(db, selected, input.goalId);
-      let targetSessionId = input.sessionId ?? null;
+      let targetSessionId = resolveSessionTarget(db, { ...input, goalId })?.id ?? null;
       if (targetSessionId === null) {
         const active = kernel.getStudyContinuation({ goalId, resumeParked: false });
         if (active.kind === "resume") {
@@ -1882,7 +1905,9 @@ export function createTrackedOperations({
             challenge && (challenge.taskForm === "implementation" || challenge.verification?.required),
           );
           const hasSubmittedWork = Boolean(
-            (attempt && attempt.submitted_at !== null) ||
+            (attempt && (attempt.submitted_at !== null || committedResponseForAttempt(
+              db, attempt, getSessionFeedback(db, resumed.session.id), getSessionQuestionPresentation(db, resumed.session.id),
+            ) !== null)) ||
             resumed.unresolvedVerificationAttempts.length > 0 ||
             resumed.unresolvedAssessmentAttempts.length > 0 ||
             ["awaiting_verification", "awaiting_assessment", "feedback"].includes(resumed.phase),
@@ -1893,8 +1918,8 @@ export function createTrackedOperations({
               activeAttemptId: attempt?.id ?? null,
               submitted: true,
               requiresPracticalWork,
-              recommendedActions: ["resume_tracked_study"],
-              message: "The active attempt already has submitted work. Preserve it and finish the assessment and feedback lifecycle; conversation_only will apply to subsequent challenges.",
+              recommendedActions: ["study_resume"],
+              message: "Use study_resume to finish the saved assessment and feedback. Conversation-only study applies to subsequent challenges.",
             };
           } else if (attempt && requiresPracticalWork && challenge) {
             recoveryGuidance = {
@@ -1904,8 +1929,8 @@ export function createTrackedOperations({
               requiresPracticalWork: true,
               taskForm: challenge.taskForm,
               verificationRequired: Boolean(challenge.verification?.required),
-              recommendedActions: ["reject_tracked_challenge", "park_tracked_study"],
-              message: "The active unsubmitted challenge requires practical work or verification. Offer a safe alternative: reject it for a conversational replacement or park/abandon the session without recording mastery evidence.",
+              recommendedActions: ["study_lifecycle"],
+              message: "Use study_lifecycle with action='reject' for a conversational replacement, 'park' to return later, or 'abandon' to end the session without recording mastery evidence.",
             };
           } else {
             recoveryGuidance = {

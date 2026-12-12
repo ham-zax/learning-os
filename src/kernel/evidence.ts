@@ -48,6 +48,15 @@ export const EVIDENCE_PROJECTOR_VERSION = "v3";
 const WEAKNESS_PROJECTOR_VERSION = "v2";
 const DURABILITY_FLOOR_SECONDS = 7 * 24 * 60 * 60;
 
+/** SQL predicate matching non-invalidated `evidence_events` rows (table alias `evidence`). */
+export const EFFECTIVE_EVIDENCE_PREDICATE = `COALESCE((
+  SELECT revision.action
+  FROM evidence_revisions revision
+  WHERE revision.evidence_event_id = evidence.id
+  ORDER BY revision.seq DESC
+  LIMIT 1
+), 'restore') <> 'invalidate'`;
+
 export interface CreateClaimInput {
   id: string;
   conceptId: string;
@@ -182,13 +191,7 @@ export function getEffectiveEvidenceEventsByObjective(
       `SELECT evidence.*
        FROM evidence_events evidence
        WHERE evidence.objective_id = ?
-         AND COALESCE((
-           SELECT revision.action
-           FROM evidence_revisions revision
-           WHERE revision.evidence_event_id = evidence.id
-           ORDER BY revision.seq DESC
-           LIMIT 1
-         ), 'restore') <> 'invalidate'
+         AND ${EFFECTIVE_EVIDENCE_PREDICATE}
        ORDER BY evidence.performed_at, evidence.seq`,
     )
     .all(objectiveId);
@@ -639,25 +642,19 @@ function computeDelay(
   return { delayAnchorAt, delaySeconds };
 }
 
-function hasPreResponseExposure(
+/** Prior feedback can share the next attempt's start millisecond. */
+export function countPreResponseExposures(
   db: Database.Database,
   objectiveId: string,
-  attempt: Attempt,
-  performedAt: string,
-): boolean {
-  return Boolean(
-    db
-      .prepare(
-        `SELECT 1
-         FROM exposure_events
-         WHERE objective_id = ?
-           AND occurred_at >= ?
-           AND occurred_at <= ?
-           AND NOT (attempt_id IS NOT NULL AND attempt_id < ? AND occurred_at = ?)
-         LIMIT 1`,
-      )
-      .get(objectiveId, attempt.started_at, performedAt, attempt.id, attempt.started_at),
-  );
+  attempt: Pick<Attempt, "id" | "started_at" | "submitted_at">,
+): number {
+  if (attempt.submitted_at === null) return 0;
+  return db.prepare(
+    `SELECT COUNT(*) FROM exposure_events
+     WHERE objective_id = ?
+       AND occurred_at >= ? AND occurred_at <= ?
+       AND NOT (attempt_id IS NOT NULL AND attempt_id < ? AND occurred_at = ?)`,
+  ).pluck().get(objectiveId, attempt.started_at, attempt.submitted_at, attempt.id, attempt.started_at) as number;
 }
 
 function computeRetrievalValid(
@@ -689,7 +686,7 @@ function computeRetrievalValid(
     return false;
   }
 
-  if (hasPreResponseExposure(db, objectiveResult.objectiveId, attempt, attempt.submitted_at)) {
+  if (countPreResponseExposures(db, objectiveResult.objectiveId, attempt) > 0) {
     return false;
   }
 
@@ -995,13 +992,7 @@ export function getEffectiveClaimObservations(
        JOIN evidence_events evidence ON evidence.id = observation.evidence_event_id
        JOIN claims claim ON claim.id = observation.claim_id
        WHERE observation.objective_id = ?
-         AND COALESCE((
-           SELECT revision.action
-           FROM evidence_revisions revision
-           WHERE revision.evidence_event_id = evidence.id
-           ORDER BY revision.seq DESC
-           LIMIT 1
-         ), 'restore') <> 'invalidate'
+         AND ${EFFECTIVE_EVIDENCE_PREDICATE}
        ORDER BY evidence.performed_at, evidence.seq, observation.seq`,
     )
     .all(objectiveId) as Array<Record<string, unknown>>;

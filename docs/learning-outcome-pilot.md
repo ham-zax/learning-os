@@ -64,8 +64,9 @@ Use `"followUp": null` until the learner returns. Relative database paths resolv
 
 ### What it reports
 
-Per entry: baseline and follow-up result and score, whether each was independent, hint level and pre-response exposures, the actual elapsed days between assessments, how late the follow-up was against the intended date, recorded active time, and any notes. Per condition: counts by follow-up status and descriptive means, each with its own n.
+Each entry shows the baseline and follow-up results, scores, independence, hints, pre-response exposures, lateness, recorded active time and notes. Each condition shows counts by follow-up status and descriptive means with their sample sizes.
 
+- **Timing.** `elapsedDays` measures the time between the baseline and follow-up assessments. Each event's `delaySeconds` measures the gap since the last other attempt or exposure on that objective. It is `null` if there was no prior contact. Practice on day 6 can leave a one-day gap at the day-7 follow-up.
 - **Corrections.** An invalidated evidence reference is followed to its corrected replacement; an invalidated reference with no replacement is reported as `invalidated` and excluded.
 - **Assistance.** A follow-up counts as independent only when the kernel recorded valid retrieval with no hint and no pre-response exposure. An assisted follow-up is listed as `assisted`, not as independent success, and is excluded from the delayed-score mean and from change. An assisted baseline is likewise excluded from change.
 - **Missing follow-ups.** `not_returned` (due, no evidence) and `pending` (not yet due) are counted, never scored as success or zero.

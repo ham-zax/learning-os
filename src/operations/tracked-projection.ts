@@ -23,6 +23,7 @@ import type {
   VerificationOutput,
 } from "../db/types.js";
 import { getAttempt, resumeSession, type ResumedSession } from "../kernel/foundation.js";
+import { EFFECTIVE_EVIDENCE_PREDICATE } from "../kernel/evidence.js";
 import { getSessionFeedback, type SessionFeedback } from "../kernel/feedback.js";
 import { allowsDesignInterviewProbe, getAttemptSubquestions, getSessionQuestionPresentation, type QuestionPresentation } from "../kernel/questions.js";
 import { getSessionScaffoldPresentations } from "../kernel/scaffolds.js";
@@ -42,8 +43,14 @@ export interface RelianceSummary {
   independentSuccessRate: number | null;
 }
 
-export function computeRelianceSummary(db: Database.Database, objectiveId?: string): RelianceSummary {
-  const whereObjective = objectiveId ? "AND evidence.objective_id = ?" : "";
+export function computeRelianceSummary(
+  db: Database.Database,
+  scope?: string | readonly string[],
+): RelianceSummary {
+  const objectiveIds = typeof scope === "string" ? [scope] : scope;
+  // SQLite treats an empty IN list as false. Only an omitted scope is profile-wide.
+  const whereObjective = objectiveIds === undefined ? ""
+    : `AND evidence.objective_id IN (${objectiveIds.map(() => "?").join(", ")})`;
   const sql = `
     SELECT
       COUNT(*) AS total,
@@ -52,15 +59,9 @@ export function computeRelianceSummary(db: Database.Database, objectiveId?: stri
     FROM evidence_events evidence
     WHERE evidence.result <> 'ungradable'
       ${whereObjective}
-      AND COALESCE((
-        SELECT revision.action
-        FROM evidence_revisions revision
-        WHERE revision.evidence_event_id = evidence.id
-        ORDER BY revision.seq DESC
-        LIMIT 1
-      ), 'restore') <> 'invalidate'
+      AND ${EFFECTIVE_EVIDENCE_PREDICATE}
   `;
-  const row = (objectiveId ? db.prepare(sql).get(objectiveId) : db.prepare(sql).get()) as {
+  const row = db.prepare(sql).get(...(objectiveIds ?? [])) as {
     total: number;
     clean_independent: number;
     assisted: number;

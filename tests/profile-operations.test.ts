@@ -4,13 +4,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createGoal, createSession, setGoalBookmark, setGoalObjective } from "../src/db/database.js";
+import { createConcept, createGoal, createSession, setGoalBookmark, setGoalObjective } from "../src/db/database.js";
 import { OperationError } from "../src/errors.js";
-import { openAttempt } from "../src/kernel/foundation.js";
+import { createLearningObjective, openAttempt } from "../src/kernel/foundation.js";
 import { openAttemptSubquestion } from "../src/kernel/questions.js";
 import { createProfileOperations, StudyProfileSchema } from "../src/operations/profile-operations.js";
 import { createTrackedOperations } from "../src/operations/tracked-operations.js";
 import { createProfile, getActiveProfile, openProfileDatabase } from "../src/profile/index.js";
+import { createLearningOsRuntime, type LearningOsRuntime } from "../src/runtime.js";
 import { CHALLENGE_ID, createKernelFixture, GOAL_ID, OBJECTIVE_ID } from "./helpers/kernel-fixture.js";
 
 const knowledgeRoot = fileURLToPath(new URL("../knowledge", import.meta.url));
@@ -22,6 +23,7 @@ describe("profile selection and learning continuity", () => {
   let dataDir: string;
   let profiles: ReturnType<typeof createProfileOperations>;
   let tracked: ReturnType<typeof createTrackedOperations> | undefined;
+  let runtime: LearningOsRuntime | undefined;
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "los-profile-ops-"));
@@ -30,6 +32,8 @@ describe("profile selection and learning continuity", () => {
   });
 
   afterEach(() => {
+    runtime?.close();
+    runtime = undefined;
     tracked?.close();
     tracked = undefined;
     rmSync(root, { force: true, recursive: true });
@@ -59,6 +63,23 @@ describe("profile selection and learning continuity", () => {
       dataDir, knowledgeRoot, coreRevision: "test", bindingStorePath: join(dataDir, "intent-bindings.json"),
     });
     return tracked;
+  }
+
+  async function seedGradedProfile(profile: string) {
+    seedPracticeProfile(profile);
+    profiles.select({ profile });
+    const { attemptId } = startAttempt(profile);
+    runtime = createLearningOsRuntime({ dataDir, knowledgeRoot, coreRevision: "test" });
+    await runtime.callTool("study_respond", {
+      profile, action: "commit", attemptId, expectedQuestionSeq: 1, responseText: "Mechanism explanation.",
+    });
+    await runtime.callTool("study_assess", {
+      profile, attemptId, result: "correct", metCriterionIds: ["mechanism"], rationale: "Explained accurately.",
+    });
+    const dueUtc = withDatabase(profile, db =>
+      db.prepare("SELECT due_at FROM review_cards WHERE objective_id = ?").pluck().get(OBJECTIVE_ID) as string,
+    );
+    return { rt: runtime, dueUtc };
   }
 
   function startAttempt(profile: string, goalId = GOAL_ID) {
@@ -339,5 +360,137 @@ describe("profile selection and learning continuity", () => {
     expect(getActiveProfile({ dataDir })?.id).toBe("active");
     expect(registry()).toEqual(before);
     expect(readFileSync(databasePath("active")).equals(databaseBefore)).toBe(true);
+  });
+
+  it("scopes study_status due counts and reliance to active goal memberships across public runtime calls", async () => {
+    const { rt, dueUtc } = await seedGradedProfile("learner");
+    const unrelatedConceptId = "unrelated-concept";
+    const unrelatedObjectiveId = `${unrelatedConceptId}:explain`;
+    withDatabase("learner", db => {
+      createConcept(db, { id: unrelatedConceptId, topicId: GOAL_ID, title: "Unrelated Concept" });
+      createLearningObjective(db, { id: unrelatedObjectiveId, conceptId: unrelatedConceptId, capabilityId: "explain" });
+      createGoal(db, { id: "unrelated", name: "Unrelated Goal", confirmedAt });
+      setGoalObjective(db, {
+        goalId: "unrelated", objectiveId: unrelatedObjectiveId, importance: "core", targetReadiness: "guided",
+      });
+      createGoal(db, { id: "shared", name: "Shared Goal", confirmedAt });
+      setGoalObjective(db, {
+        goalId: "shared", objectiveId: OBJECTIVE_ID, importance: "core", targetReadiness: "guided",
+      });
+    });
+
+    const dueMs = Date.parse(dueUtc);
+    const dueMinusFive = new Date(dueMs - 5 * 3600_000).toISOString().replace("Z", "-05:00");
+    const beforeDueUtc = new Date(dueMs - 1000).toISOString();
+
+    for (const now of [dueUtc, dueMinusFive]) {
+      const statuses = await Promise.all(
+        [GOAL_ID, "unrelated", "shared"].map(goalId => rt.callTool("study_status", { profile: "learner", goalId, now })),
+      );
+      expect(statuses.map(s => s.dueCount)).toEqual([1, 0, 1]);
+      expect(statuses.map(s => (s.dueObjectives as Array<{ objectiveId: string }>).map(o => o.objectiveId)))
+        .toEqual([[OBJECTIVE_ID], [], [OBJECTIVE_ID]]);
+      expect(statuses.map(s => (s.reliance as { totalGradableEvidence: number }).totalGradableEvidence))
+        .toEqual([1, 0, 1]);
+      expect(statuses.map(s => (s.reliance as { cleanIndependentCorrect: number }).cleanIndependentCorrect))
+        .toEqual([1, 0, 1]);
+      expect(statuses.map(s => (s.reliance as { independentSuccessRate: number | null }).independentSuccessRate))
+        .toEqual([1, null, 1]);
+    }
+
+    const beforeDue = await Promise.all(
+      [GOAL_ID, "unrelated", "shared"].map(goalId =>
+        rt.callTool("study_status", { profile: "learner", goalId, now: beforeDueUtc }),
+      ),
+    );
+    expect(beforeDue.map(s => s.dueCount)).toEqual([0, 0, 0]);
+    expect(beforeDue.map(s => s.dueObjectives)).toEqual([[], [], []]);
+    expect(beforeDue.map(s => (s.reliance as { totalGradableEvidence: number }).totalGradableEvidence))
+      .toEqual([1, 0, 1]);
+
+    const profileOnly = await rt.callTool("study_status", { profile: "learner", now: dueUtc });
+    expect(profileOnly).toMatchObject({
+      goal: null,
+      dueCount: 1,
+      dueObjectives: [expect.objectContaining({ objectiveId: OBJECTIVE_ID })],
+      reliance: {
+        totalGradableEvidence: 1, cleanIndependentCorrect: 1, assistedOrHinted: 0, independentSuccessRate: 1,
+      },
+    });
+
+    withDatabase("learner", db => setGoalObjective(db, {
+      goalId: "shared", objectiveId: OBJECTIVE_ID, importance: "core", targetReadiness: "guided", isActive: false,
+    }));
+    const inactiveShared = await rt.callTool("study_status", { profile: "learner", goalId: "shared", now: dueUtc });
+    expect(inactiveShared).toMatchObject({
+      goal: { id: "shared", totalActiveObjectives: 0 },
+      dueCount: 0,
+      dueObjectives: [],
+      reliance: {
+        totalGradableEvidence: 0, cleanIndependentCorrect: 0, assistedOrHinted: 0, independentSuccessRate: null,
+      },
+    });
+
+    await expect(rt.callTool("study_status", { profile: "learner", now: "not-a-timestamp" }))
+      .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(rt.callTool("study_status", { profile: "learner", now: "   " }))
+      .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(rt.callTool("study_status", { profile: "learner", goalId: "missing" }))
+      .rejects.toMatchObject({ code: "GOAL_NOT_FOUND" });
+  });
+
+  it("auto-selects sole goal scope and filters dueObjectives before slicing", async () => {
+    const { rt, dueUtc } = await seedGradedProfile("sole");
+    withDatabase("sole", db => setGoalObjective(db, {
+      goalId: GOAL_ID, objectiveId: OBJECTIVE_ID, importance: "core", targetReadiness: "guided", isActive: false,
+    }));
+    expect(await rt.callTool("study_status", { profile: "sole", now: dueUtc })).toMatchObject({
+      goal: { id: GOAL_ID, totalActiveObjectives: 0 },
+      dueCount: 0,
+      dueObjectives: [],
+      reliance: {
+        totalGradableEvidence: 0, cleanIndependentCorrect: 0, assistedOrHinted: 0, independentSuccessRate: null,
+      },
+    });
+
+    withDatabase("sole", db => {
+      createGoal(db, { id: "later", name: "Later Goal", confirmedAt });
+      createConcept(db, { id: "later-concept", topicId: GOAL_ID, title: "Later Concept" });
+      createLearningObjective(db, { id: "later-concept:explain", conceptId: "later-concept", capabilityId: "explain" });
+      setGoalObjective(db, {
+        goalId: "later", objectiveId: "later-concept:explain", importance: "core", targetReadiness: "guided",
+      });
+      db.prepare(`INSERT INTO review_cards
+        (objective_id, due_at, card_json, last_rating, source_review_seq, scheduler_version, updated_at)
+        VALUES (?, ?, '{}', 'Good', 1, 'fixture', ?)`).run("later-concept:explain", "2026-10-02T00:00:00.000Z", confirmedAt);
+
+      for (let i = 0; i < 16; i += 1) {
+        const suffix = String(i).padStart(2, "0");
+        const conceptId = `extra-${suffix}`;
+        const objectiveId = `${conceptId}:explain`;
+        createConcept(db, { id: conceptId, topicId: GOAL_ID, title: `Extra ${suffix}` });
+        createLearningObjective(db, { id: objectiveId, conceptId, capabilityId: "explain" });
+        setGoalObjective(db, {
+          goalId: GOAL_ID, objectiveId, importance: "core", targetReadiness: "guided",
+        });
+        db.prepare(`INSERT INTO review_cards
+          (objective_id, due_at, card_json, last_rating, source_review_seq, scheduler_version, updated_at)
+          VALUES (?, ?, '{}', 'Good', 1, 'fixture', ?)`).run(objectiveId, "2026-10-01T00:00:00.000Z", confirmedAt);
+      }
+    });
+
+    const laterStatus = await rt.callTool("study_status", {
+      profile: "sole", goalId: "later", now: "2026-10-03T00:00:00.000Z",
+    });
+    expect(laterStatus).toMatchObject({
+      dueCount: 1,
+      dueObjectives: [expect.objectContaining({ objectiveId: "later-concept:explain" })],
+    });
+
+    const crowdedStatus = await rt.callTool("study_status", {
+      profile: "sole", goalId: GOAL_ID, now: "2026-10-03T00:00:00.000Z",
+    });
+    expect(crowdedStatus.dueCount).toBe(16);
+    expect(crowdedStatus.dueObjectives).toHaveLength(15);
   });
 });
