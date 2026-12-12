@@ -616,6 +616,44 @@ describe("Layer 5 product journeys", () => {
     expect(database(scope.profile, db => db.prepare("SELECT time_spent_seconds FROM attempts").pluck().get())).toBe(expected);
   });
 
+  it("persists optional activeTimeSeconds through study_assess across default close, disconnect resume, repair overwrite, and stale replay", async () => {
+    start();
+    const scope = await onboard(studyPlan());
+
+    // 1. Default auto-close persists activeTimeSeconds and rejects invalid values at the MCP schema boundary.
+    const first = await open(scope, "What is price elasticity?");
+    await commit(first, elasticityAnswer);
+    await expect(call("study_assess", { ...assessment(first), activeTimeSeconds: -1 })).rejects.toThrow();
+    expect(await call("study_assess", { ...assessment(first), activeTimeSeconds: 74 })).toMatchObject({
+      receipt: { replayed: false, feedbackClosed: true },
+    });
+    expect(database(scope.profile, db => db.prepare("SELECT time_spent_seconds FROM attempts WHERE id = ?").pluck().get(first.attemptId))).toBe(74);
+
+    // 2. closeIfComplete: false + activeTimeSeconds survives disconnect and fresh study_resume auto-close.
+    const second = await open(scope, "What is opportunity cost?");
+    await commit(second, "The value of the next best foregone alternative.");
+    expect(await call("study_assess", { ...assessment(second, false), activeTimeSeconds: 82 })).toMatchObject({
+      receipt: { replayed: false, feedbackClosed: false },
+    });
+    start();
+    expect(await resume(scope)).toMatchObject({ state: { phase: "completion", feedbackClosed: true } });
+    expect(database(scope.profile, db => db.prepare("SELECT time_spent_seconds FROM attempts WHERE id = ?").pluck().get(second.attemptId))).toBe(82);
+
+    // 3. Gap assessment activeTimeSeconds is overwritten by study_repair and never clobbered by stale study_assess replay.
+    const third = await open(scope, "What shifts demand?");
+    await commit(third, "Unsure.");
+    const assessGap = { ...assessment(third), result: "incorrect" as const, metCriterionIds: [], activeTimeSeconds: 45 };
+    await call("study_assess", assessGap);
+    expect(database(scope.profile, db => db.prepare("SELECT time_spent_seconds FROM attempts WHERE id = ?").pluck().get(third.attemptId))).toBe(45);
+    await call("study_repair", {
+      ...scope, sessionId: third.sessionId, attemptId: third.attemptId,
+      action: "repair", explanation: "Non-price factors shift the entire demand curve.", activeTimeSeconds: 88,
+    });
+    expect(database(scope.profile, db => db.prepare("SELECT time_spent_seconds FROM attempts WHERE id = ?").pluck().get(third.attemptId))).toBe(88);
+    expect(await call("study_assess", assessGap)).toMatchObject({ receipt: { replayed: true, feedbackClosed: true } });
+    expect(database(scope.profile, db => db.prepare("SELECT time_spent_seconds FROM attempts WHERE id = ?").pluck().get(third.attemptId))).toBe(88);
+  });
+
   it("checks a revision against the original session goal before changing evidence or scheduling", async () => {
     start();
     const a = await onboard(studyPlan());

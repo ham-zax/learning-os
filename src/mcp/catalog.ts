@@ -156,6 +156,7 @@ export const StudyAssessSchema = z.object({
   learnerConfidence: z.enum(["low", "medium", "high"]).optional(),
   responseText: nonEmpty.optional(),
   closeIfComplete: z.boolean().optional(),
+  activeTimeSeconds: nonNegativeInt.optional(),
 }).strict();
 
 export const StudyAssistSchema = z.discriminatedUnion("kind", [

@@ -76,6 +76,11 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     try { return db.prepare("SELECT * FROM objective_projections WHERE objective_id = ?").get(OBJECTIVE_ID); }
     finally { db.close(); }
   }
+  function attemptTime(attemptId: number) {
+    const db = openProfileDatabase("learner", { dataDir });
+    try { return db.prepare("SELECT time_spent_seconds FROM attempts WHERE id = ?").pluck().get(attemptId) as number | null; }
+    finally { db.close(); }
+  }
   function seedClaim(id: string) {
     const db = openProfileDatabase("learner", { dataDir });
     try {
@@ -430,6 +435,143 @@ describe("Core tracked operations without a transport or Lab runtime", () => {
     expect(unparked.receipt.bookmark?.parkedSessionId).toBeNull();
     const abandoned = service!.abandon({ profile: "learner" });
     expect(abandoned.state.phase).toBe("abandoned");
+  });
+
+  it("persists optional activeTimeSeconds on assess while preserving NULL-when-unknown, replay safety, repair overwrite, and disconnect/resume survival", () => {
+    function openAndCommit(now: string, answer: string) {
+      const opened = service!.open(request(recommend(now)));
+      if (opened.state.phase !== "awaiting_response") throw new Error(`Expected awaiting_response, got ${opened.state.phase}`);
+      service!.commitAnswer({
+        profile: "learner",
+        attemptId: opened.receipt.attemptId,
+        responseText: answer,
+        expectedQuestionSeq: opened.state.currentQuestionSeq!,
+      });
+      return opened.receipt;
+    }
+
+    // 1. Omitted activeTimeSeconds stays NULL; retry with activeTimeSeconds is read-only and keeps NULL.
+    start();
+    const openUntimed = openAndCommit("2027-01-01T00:00:00Z", "Answer 1.");
+    const untimedReq = {
+      profile: "learner",
+      attemptId: openUntimed.attemptId,
+      result: "correct" as const,
+      metCriterionIds: ["mechanism"],
+      rationale: "Correct without timing.",
+    };
+    const untimed = service!.assess(untimedReq);
+    expect(untimed.receipt.feedbackClosed).toBe(true);
+    expect(attemptTime(openUntimed.attemptId)).toBeNull();
+    const untimedReplay = start().assess({ ...untimedReq, activeTimeSeconds: 73 });
+    expect(untimedReplay.receipt.replayed).toBe(true);
+    expect(attemptTime(openUntimed.attemptId)).toBeNull();
+
+    // 2. Default auto-close persists activeTimeSeconds (including 0) and rejects invalid values before writing.
+    const openAuto = openAndCommit("2027-01-10T00:00:00Z", "Answer 2.");
+    const autoReq = {
+      profile: "learner",
+      attemptId: openAuto.attemptId,
+      result: "correct" as const,
+      metCriterionIds: ["mechanism"],
+      rationale: "Correct with auto-close timing.",
+    };
+    expect(() => service!.assess({ ...autoReq, activeTimeSeconds: -1 })).toThrow();
+    expect(() => service!.assess({ ...autoReq, activeTimeSeconds: 1.5 })).toThrow();
+    expect(count("evidence_events")).toBe(1);
+    expect(attemptTime(openAuto.attemptId)).toBeNull();
+
+    const autoTimed = service!.assess({ ...autoReq, activeTimeSeconds: 73 });
+    expect(autoTimed.receipt.replayed).toBe(false);
+    expect(autoTimed.receipt.feedbackClosed).toBe(true);
+    expect(attemptTime(openAuto.attemptId)).toBe(73);
+    // Identical and omitted-time retries never overwrite or duplicate.
+    expect(start().assess({ ...autoReq, activeTimeSeconds: 73 }).receipt.replayed).toBe(true);
+    expect(start().assess(autoReq).receipt.replayed).toBe(true);
+    expect(attemptTime(openAuto.attemptId)).toBe(73);
+    expect(count("evidence_events")).toBe(2);
+
+    const openZero = openAndCommit("2027-01-20T00:00:00Z", "Answer 3.");
+    service!.assess({
+      profile: "learner",
+      attemptId: openZero.attemptId,
+      result: "correct",
+      metCriterionIds: ["mechanism"],
+      rationale: "Zero-second timing.",
+      activeTimeSeconds: 0,
+    });
+    expect(attemptTime(openZero.attemptId)).toBe(0);
+
+    // 3. closeIfComplete: false + activeTimeSeconds survives disconnect and fresh resume() auto-close.
+    const openDisconnect = openAndCommit("2027-02-01T00:00:00Z", "Answer 4.");
+    const deferred = service!.assess({
+      profile: "learner",
+      attemptId: openDisconnect.attemptId,
+      result: "correct",
+      metCriterionIds: ["mechanism"],
+      rationale: "Deferred close with timing.",
+      closeIfComplete: false,
+      activeTimeSeconds: 68,
+    });
+    expect(deferred.receipt.feedbackClosed).toBe(false);
+    expect(attemptTime(openDisconnect.attemptId)).toBe(68);
+    const resumedAfterDisconnect = start().resume({ profile: "learner", oneEpisode: true, now: "2027-02-01T00:05:00Z" });
+    expect(resumedAfterDisconnect.state.phase).toBe("completion");
+    if (resumedAfterDisconnect.state.phase === "completion") {
+      expect(resumedAfterDisconnect.state.feedbackClosed).toBe(true);
+    }
+    expect(attemptTime(openDisconnect.attemptId)).toBe(68);
+
+    // 4. closeIfComplete: false + activeTimeSeconds can be overwritten by closeFeedback, and stale assess replay never clobbers.
+    const openClose = openAndCommit("2027-02-10T00:00:00Z", "Answer 5.");
+    const closeAssessReq = {
+      profile: "learner",
+      attemptId: openClose.attemptId,
+      result: "correct" as const,
+      metCriterionIds: ["mechanism"],
+      rationale: "Deferred close then explicit closeFeedback.",
+      closeIfComplete: false,
+      activeTimeSeconds: 50,
+    };
+    service!.assess(closeAssessReq);
+    expect(attemptTime(openClose.attemptId)).toBe(50);
+    service!.closeFeedback({ profile: "learner", sessionId: openClose.sessionId, activeTimeSeconds: 95 });
+    expect(attemptTime(openClose.attemptId)).toBe(95);
+    expect(start().assess(closeAssessReq).receipt.replayed).toBe(true);
+    expect(attemptTime(openClose.attemptId)).toBe(95);
+
+    // 5. Incorrect assessment saves initial time; repair and reconstruction overwrite it (or preserve it when omitted), and stale assess replay never clobbers.
+    const openRepair = openAndCommit("2027-02-20T00:00:00Z", "Wrong answer.");
+    const repairAssessReq = {
+      profile: "learner",
+      attemptId: openRepair.attemptId,
+      result: "incorrect" as const,
+      metCriterionIds: [],
+      rationale: "Missed mechanism.",
+      activeTimeSeconds: 60,
+    };
+    const gap = service!.assess(repairAssessReq);
+    expect(gap.state.phase).toBe("feedback_repair");
+    expect(attemptTime(openRepair.attemptId)).toBe(60);
+    // Repair without activeTimeSeconds preserves 60; reconstruction with 105 overwrites it.
+    service!.recordRepair({
+      profile: "learner",
+      attemptId: openRepair.attemptId,
+      explanation: "Correct causal link.",
+      reconstructionQuestion: "Restate the causal link.",
+    });
+    expect(attemptTime(openRepair.attemptId)).toBe(60);
+    service!.recordReconstruction({
+      profile: "learner",
+      attemptId: openRepair.attemptId,
+      outcome: "completed",
+      responseText: "Cause precedes effect because of the invariant.",
+      activeTimeSeconds: 105,
+    });
+    expect(attemptTime(openRepair.attemptId)).toBe(105);
+    // Stale assess retry with earlier activeTimeSeconds must not overwrite 105.
+    expect(start().assess(repairAssessReq).receipt.replayed).toBe(true);
+    expect(attemptTime(openRepair.attemptId)).toBe(105);
   });
 
   it("records a rejection once and never resurrects an explicitly cancelled replacement", () => {

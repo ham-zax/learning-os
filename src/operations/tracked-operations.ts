@@ -172,6 +172,7 @@ const assessSchema = z.object({
   learnerConfidence: z.enum(["low", "medium", "high"]).optional(),
   responseText: text.optional(),
   closeIfComplete: z.boolean().optional(),
+  activeTimeSeconds: nonNegative.optional(),
 }).strict();
 
 const clarifySchema = z.object({
@@ -1206,8 +1207,10 @@ export function createTrackedOperations({
       const postFeedback = getSessionFeedback(db, session.id);
       let feedbackClosed = false;
       if (closeIfComplete && (postFeedback.nextAction === "complete_feedback" || postFeedback.nextAction === "review_ungradable")) {
-        kernel.completeSessionFeedback(session.id);
+        kernel.completeSessionFeedback(session.id, { activeTimeSeconds: input.activeTimeSeconds });
         feedbackClosed = true;
+      } else {
+        persistActiveTime(db, attempt.id, input.activeTimeSeconds);
       }
 
       const state = projectSessionState(db, kernel, {
