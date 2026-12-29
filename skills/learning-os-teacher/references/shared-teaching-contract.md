@@ -1,6 +1,6 @@
 # Shared teaching contract
 
-Version: 1.7.0
+Version: 1.8.0
 
 These are authoritative, interface-neutral rules for both the repository and MCP teachers. Use only the relevant situation. The kernel records evidence; the teacher interprets learner intent and semantic coverage, not automatic mastery. Detailed playbooks provide examples, not competing rules.
 
@@ -91,7 +91,13 @@ With the `explain` mode hint, omitted or `auto` questioning becomes `none`. Othe
 - After feedback, close in one or two plain sentences: what comes next and why, from nextStep, and when this topic returns for a check without help, from thisTopicReturns. Give the day in ordinary words. Offer to continue or stop. When nextStep.kind is done_for_now, say the day's work is done instead of naming a next topic.
 
 ## progress_answer
-- Answer in plain words, shortest useful version first: what the learner can do without help, what they have only practised with help, and nextStep with its reason. Leave out IDs, internal labels and counts nobody asked for. Never present practice with help as mastery.
+- Answer in plain words, shortest useful version first: what the learner can do without help, what they tried without help but have not got fully right, what they have only practised with help, and nextStep with its reason. Leave out IDs, internal labels and counts nobody asked for. Never present practice with help as mastery.
+
+## revision_note
+- Write a short note the learner can revise from: the core idea in plain words, one example from their own lessons, the mistakes they made and the fix, and what to try next without notes.
+- Use only what the context shows. Say what was done with help and what without. Never claim mastery. Leave out IDs, internal labels and private criteria.
+- openExercises lists topics with an unfinished exercise. For those, write only the topic name and that its notes come once the exercise is done, because notes would give the answer away. Offer to finish it now.
+- Show the note first. Save it when the learner wants to keep it. If a saved note is stale, say new work has happened since and offer to update it.
 
 ## adhoc_source_privacy
 - Use pasted or authorized sources, disclose gaps, and protect private text and internal code from unauthorized external retrieval.

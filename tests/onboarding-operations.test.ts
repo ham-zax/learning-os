@@ -4,7 +4,7 @@ import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createConcept, createTopic, listGoals, setGoalObjective } from "../src/db/database.js";
+import { createConcept, createTopic, getConcept, listGoals, setGoalObjective } from "../src/db/database.js";
 import { applyConfirmedOnboarding, getDurablePreparationContext } from "../src/onboarding/apply.js";
 import { loadKnowledgeCatalog } from "../src/onboarding/catalog.js";
 import { answerInformationNeed } from "../src/onboarding/cli.js";
@@ -487,14 +487,25 @@ describe("conversational onboarding without a transport", () => {
     expect(snapshot()).toEqual(before);
   });
 
-  it.each(["topic", "source", "title"] as const)("rolls back a conflicting existing concept %s", (conflict) => {
+  it("reuses a saved topic of the same name, even under another subject", () => {
+    onboarding.confirm(confirmation(economics).request);
+    readDb("economics", (db) => {
+      createTopic(db, { id: "unrelated", name: "Unrelated" });
+      createConcept(db, { id: "inductive-reasoning", topicId: "unrelated", title: "Inductive reasoning", difficulty: 3, source: "onboarding_custom" });
+    });
+    const second = onboarding.confirm(confirmation(philosophy({ mode: "existing_profile", profileId: "economics" })).request);
+    expect(second.activatedObjectives).toContainEqual(expect.objectContaining({ conceptId: "inductive-reasoning" }));
+    expect(readDb("economics", (db) => getConcept(db, "inductive-reasoning")?.topic_id)).toBe("unrelated");
+  });
+
+  it.each(["source", "title"] as const)("rolls back a conflicting existing concept %s", (conflict) => {
     const first = onboarding.confirm(confirmation(economics).request);
     readDb("economics", (db) => {
       createTopic(db, { id: "unrelated", name: "Unrelated" });
-      if (conflict !== "topic") createTopic(db, { id: "philosophy", name: "Philosophy" });
+      createTopic(db, { id: "philosophy", name: "Philosophy" });
       createConcept(db, {
         id: "inductive-reasoning",
-        topicId: conflict === "topic" ? "unrelated" : "philosophy",
+        topicId: "philosophy",
         title: conflict === "title" ? "A different concept" : "Inductive reasoning",
         difficulty: 3,
         source: conflict === "source" ? "knowledge_catalog" : "onboarding_custom",

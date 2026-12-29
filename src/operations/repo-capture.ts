@@ -14,6 +14,7 @@ const DEFAULT_TOPIC_NAME = "Repository Captures";
 const DEFAULT_TOPIC_ID = "repo-captures";
 const CAPTURE_GOAL_ID = "goal-repo-captures";
 const DEFAULT_GOAL_NAME = "Repository Learning";
+const MAX_PENDING_CAPTURES = 20;
 const STALE_MESSAGE = "The repository revision, source scope, or capture details changed since proposal. Re-propose before confirming.";
 
 const text = z.string().trim().min(1);
@@ -40,6 +41,11 @@ const lineOrderIssue = { path: ["endLine"], message: "The end line must be at or
 export const RepoCaptureProposeObjectSchema = z.object(captureFields).strict();
 export const RepoCaptureConfirmObjectSchema = z.object({
   ...captureFields,
+  // The token names the capture the learner approved, so the details may be left out.
+  repo: text.optional(),
+  path: text.optional(),
+  title: text.max(200).optional(),
+  problem: text.max(4096).optional(),
   confirmationToken: z.string().regex(/^[a-f0-9]{64}$/u),
   confirmed: z.boolean(),
 }).strict();
@@ -113,6 +119,21 @@ export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApp
   beforeApply?: () => void;
   maxSourceBytes?: number;
 }) {
+  // Captures shown by this process, kept in memory until confirmed.
+  const pending = new Map<string, CaptureInput>();
+
+  function approvedCapture(input: z.infer<typeof RepoCaptureConfirmSchema>): CaptureInput {
+    const { repo, path, title, problem } = input;
+    if (repo && path && title && problem) return { ...input, repo, path, title, problem };
+    const shown = pending.get(input.confirmationToken);
+    if (!shown) {
+      throw new OperationError("PROPOSAL_NOT_FOUND", "This capture proposal is no longer available. Nothing was saved.", false, {
+        recovery: "Call study_capture(action='propose') again with the same details, then confirm with the new confirmationToken.",
+      });
+    }
+    return { ...shown, ...(input.profile ? { profile: input.profile } : {}), ...(input.goalId ? { goalId: input.goalId } : {}) };
+  }
+
   const profileOptions = { dataDir: resolveRuntimeDataDir({ dataDir }) };
 
   function explicitProfile(profile: string): string {
@@ -153,12 +174,15 @@ export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApp
       if (source.status === "error") throw new OperationError(source.code, source.reason);
       const profileId = input.profile === undefined ? getActiveProfile(profileOptions)?.id ?? null : explicitProfile(input.profile);
       const goalId = profileId === null ? null : previewGoal(profileId, input.goalId);
+      const details = captureDetails(input, source, profileId, goalId, JSON.stringify(config.repos[source.repo]));
+      if (pending.size >= MAX_PENDING_CAPTURES) pending.delete(pending.keys().next().value!);
+      pending.set(details.confirmationToken, input);
       return {
         status: "ready_for_confirmation" as const,
         confirmationRequired: true as const,
-        confirmationGuidance: "Present this capture proposal and wait for explicit learner approval before calling study_capture(action='confirm', confirmed=true); set watchedFix=true if the learner already saw the fix.",
+        confirmationGuidance: "Present this capture in plain words and wait for explicit learner approval. Then call study_capture with only action='confirm', confirmed=true and confirmationToken. If the learner already saw the fix, propose again with watchedFix=true first.",
         ...(profileId === null ? { profileResolution: "profile_required" as const } : {}),
-        ...captureDetails(input, source, profileId, goalId, JSON.stringify(config.repos[source.repo])),
+        ...details,
         nextAction: "confirm_capture" as const,
       };
     },
@@ -167,7 +191,8 @@ export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApp
       if ((rawInput as { confirmed?: unknown } | null)?.confirmed !== true) {
         throw new OperationError("CONFIRMATION_REQUIRED", "Confirm the repository capture before writing it to a profile.");
       }
-      const input = parseRequestInput(RepoCaptureConfirmSchema, rawInput, { label: "repository capture confirmation" });
+      const { confirmationToken, ...confirmation } = parseRequestInput(RepoCaptureConfirmSchema, rawInput, { label: "repository capture confirmation" });
+      const input = approvedCapture({ ...confirmation, confirmationToken });
       // Use fresh snapshot entries so confirmation rechecks Git even for unchanged config.
       const config = structuredClone(getReposConfig());
       const source = await readPinnedBlobExcerpt({ ...input, reposConfig: config, maxSourceBytes });
@@ -186,7 +211,7 @@ export function createRepoCaptureOperations({ dataDir, getReposConfig, beforeApp
       }
       const goalId = previewGoal(profileId, input.goalId);
       const details = captureDetails(input, source, profileId, goalId, registration);
-      if (details.confirmationToken !== input.confirmationToken) staleCapture();
+      if (details.confirmationToken !== confirmationToken) staleCapture();
 
       beforeApply?.();
       const { provenance, proposed, watchedFixSemantics } = details;

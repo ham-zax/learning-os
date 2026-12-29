@@ -7,7 +7,7 @@ Use `teach_topic` for any subject, `teach_codebase` for approved sources. Omit `
 
 For tracked learning
 
-- Inspect `study_profile`. Select explicitly. For `study_onboard` and `study_capture`, propose first. Confirm only after approval. Then send only `confirmed` and the onboarding `confirmationToken`. Mark watched fixes assisted.
+- Inspect `study_profile`. Select explicitly. For `study_onboard` and `study_capture`, propose first. Confirm only after approval. Then send only `confirmed` and the `confirmationToken`. Mark watched fixes assisted.
 - `study_resume` takes `oneEpisode:true` or `minutes`. Keep `profile` and `goalId` on writes and retries. Pass `intentBinding` to `study_open`. Freeze criteria privately. Preserve `taskIdentity.familyId` across rewordings. Describe changes in `taskIdentity.transferBasis`.
 - Use `study_respond` with `expectedQuestionSeq`. Use `clarify` for Feynman teach-back. Split large tasks. Commit sufficient answers verbatim, even when wrong. Keep design probes neutral.
 - Record help via `study_assist` before display. Defer interview/mock coaching. Offer practice. After disconnects, check uncertain example delivery once.

@@ -82,6 +82,10 @@ export interface DeriveMissingConceptMaterializationInput {
 }
 
 export interface ApplyConfirmedOnboardingInput {
+  /** Add the confirmed topics to this existing goalId instead of creating a goal. */
+  extendGoal?: boolean;
+  /** Concepts already in the profile, which new topics may build on. */
+  savedConceptIds?: ReadonlySet<string>;
   intake: OnboardingIntake;
   catalog: KnowledgeCatalog;
   planningNow: string;
@@ -309,6 +313,7 @@ function buildMaterializationPlan(
   proposal: OnboardingProposal,
   catalog: KnowledgeCatalog,
   inputs: readonly MissingConceptMaterialization[],
+  savedConceptIds: ReadonlySet<string> = new Set(),
 ): MaterializationPlan {
   if (proposal.coverage.some((coverage) => coverage.action === "clarify_scope")) {
     throw new Error("Confirmed onboarding still contains clarify_scope curriculum.");
@@ -436,6 +441,7 @@ function buildMaterializationPlan(
         addCustomClosure(custom);
         continue;
       }
+      if (savedConceptIds.has(prerequisiteId)) continue;
       const catalogMatches = catalogById.get(prerequisiteId) ?? [];
       if (catalogMatches.length !== 1) {
         throw new Error(
@@ -597,8 +603,9 @@ export function buildOnboardingActivation(
   proposal: OnboardingProposal,
   catalog: KnowledgeCatalog,
   missingConcepts: readonly MissingConceptMaterialization[],
+  savedConceptIds?: ReadonlySet<string>,
 ) {
-  const { concepts, conceptByCoverageKey } = buildMaterializationPlan(proposal, catalog, missingConcepts);
+  const { concepts, conceptByCoverageKey } = buildMaterializationPlan(proposal, catalog, missingConcepts, savedConceptIds);
   const diagnosticMap = new Map(proposal.diagnostics.map((diagnostic) => [diagnostic.objectiveKey, diagnostic]));
   const byKey = new Map(proposal.objectives.map((objective) => {
     const concept = conceptByCoverageKey.get(objective.conceptKey);
@@ -801,6 +808,7 @@ export function applyConfirmedOnboarding(
     proposal,
     input.catalog,
     input.missingConcepts ?? [],
+    input.savedConceptIds,
   );
   const targetMode = input.targetMode ?? "create_profile";
   if (targetMode === "existing_profile" && !input.profile.id) {
@@ -824,13 +832,14 @@ export function applyConfirmedOnboarding(
   const applyToDatabase = (db: Database.Database, profile: LearnerProfile): AppliedOnboardingResult => db.transaction(() => {
     const goalId = explicitGoalId ?? goalIdFor(profileId, activation.concepts, existingProfile ? db : undefined);
     const previous = getDurablePreparationContext(db, goalId);
-    if (previous) {
+    if (input.extendGoal && !previous) throw new Error(`Goal not found: ${goalId}`);
+    if (previous && !input.extendGoal) {
       if (existingProfile) throw new Error(`Goal already exists: ${goalId}`);
       // Only a matching unpublished initialization can reach this retry path.
       return { profile, goalId, activatedObjectives: activation.activatedObjectives,
         ...summarizeOnboardingProgress(previous, activation.diagnostics) };
     }
-        createGoal(db, {
+        if (!previous) createGoal(db, {
           id: goalId,
           name: `Preparation: ${target}`,
           target,
@@ -853,8 +862,10 @@ export function applyConfirmedOnboarding(
             ensureObjective(db, prerequisiteId, "explain");
           }
         }
+        const alreadyInGoal = new Set(previous?.objectives.filter((objective) => objective.isActive).map((objective) => objective.objectiveId));
         for (const objective of activation.activatedObjectives) {
           ensureObjective(db, objective.conceptId, objective.capabilityId);
+          if (alreadyInGoal.has(objective.objectiveId)) continue;
           setGoalObjective(db, {
             goalId,
             objectiveId: objective.objectiveId,

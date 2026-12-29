@@ -13,6 +13,7 @@ import {
   type CurriculumExcerpt,
 } from "../knowledge/curriculum-retrieval.js";
 import {
+  isAllowedBlobPath,
   retrieveCodebaseExcerpts,
   type CodebaseExcerpt,
 } from "../knowledge/source-access.js";
@@ -135,6 +136,8 @@ export interface TeachCodebaseOkResult {
   contract: TeachingContractRef;
 }
 
+const MAX_LISTED_PATHS = 40;
+
 export interface TeachCodebaseNeedsSourceResult {
   mode: "ad_hoc_codebase";
   tracked: false;
@@ -144,6 +147,9 @@ export interface TeachCodebaseNeedsSourceResult {
   repo: string;
   reason: string;
   excerpts: [];
+  /** Approved files to choose from with focusPath, or approved repositories when this one is unknown. */
+  availablePaths?: string[];
+  availableRepos?: string[];
   teachingPreferences: ResolvedTeachingPreferences;
   provenance: RegisteredRepositoryProvenance;
   teachingDirective: string[];
@@ -316,6 +322,7 @@ export function createUniversalTeachingOperations(
         };
       }
 
+      const approved = getReposConfig().repos[retrieved.repo];
       return {
         mode: "ad_hoc_codebase",
         tracked: false,
@@ -325,6 +332,8 @@ export function createUniversalTeachingOperations(
         repo: retrieved.repo,
         reason: retrieved.reason,
         excerpts: [],
+        ...(approved ? { availablePaths: approved.allowedPaths.filter(isAllowedBlobPath).slice(0, MAX_LISTED_PATHS) }
+          : { availableRepos: configuredRepoNames(getReposConfig()) }),
         teachingPreferences,
         provenance,
         teachingDirective,

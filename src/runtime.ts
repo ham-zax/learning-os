@@ -68,6 +68,7 @@ import {
   findLearningGoal,
   levelHint,
   lastLessonOn,
+  openExerciseTopics,
   topicNotesFor,
   topicReturnsAt,
 } from "./learner-view.js";
@@ -468,6 +469,13 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         activeProfileId,
         profiles: profiles.map(p => ({ id: p.id, displayName: p.displayName })),
         goal: goalSummary,
+        ...(goal === null && goals.length > 1 ? {
+          goals: goals.map(({ id, name }) => {
+            const { topicsInPlan, lastStudied, readyToCheck } = describeGoal(db, id, now);
+            return { goalId: id, name, topicsInPlan, lastStudied, readyToCheck };
+          }),
+          goalChoice: "This learner has several goals. Name them by their topics, ask which one to look at, then pass its goalId.",
+        } : {}),
         openSessions: resumable.map(r => ({
           sessionId: r.session.id,
           goalId: r.session.goal_id,
@@ -492,7 +500,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         })),
         activeWeaknesses: activeWeaknesses.slice(0, 15),
         reliance: computeRelianceSummary(db, objectiveIds),
-        recentRevisionNotes: kernel.listRevisionNotes().slice(0, 10),
+        recentRevisionNotes: kernel.listRevisionNotes().slice(0, 10).map(({ id, title, scope, generatedAt, stale }) => ({ id, title, scope, generatedAt, stale })),
       };
     });
   }
@@ -511,7 +519,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     const target = input.action === "save"
       ? resolveMutationProfileOrThrow(input.profile, dataDir, defaultProfile).id
       : input.profile;
-    return withProfile(target, (_db, profileId, kernel) => {
+    return withProfile(target, (db, profileId, kernel) => {
       switch (input.action) {
         case "evidence_receipt": {
           if (!input.objectiveId) throw new OperationError("INVALID_ARGUMENT", "objectiveId is required.");
@@ -539,13 +547,16 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         }
         case "get_context": {
           const scope = parseNoteScope(input.scopeKind, input.scopeId);
+          const openExercises = openExerciseTopics(db);
           return {
             profile: profileId,
             action: "get_context",
+            ...(openExercises.length ? { openExercises } : {}),
             context: kernel.getRevisionNoteContext({
               scope,
               ...(input.maxInteractions !== undefined ? { maxInteractions: input.maxInteractions } : {}),
             }),
+            guidance: getTeachingContractSlice("revision_note"),
           };
         }
         case "save": {
@@ -762,9 +773,20 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         const { action, ...input } = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_lifecycle.parse>;
         if (action === "reject") return tracked.reject(input);
         if (action === "revise") return tracked.reviseEvidence(input);
-        if (action === "park") return tracked.park(input);
-        if (action === "unpark") return tracked.unpark(input);
-        return tracked.abandon(input);
+        if (action === "park") {
+          const parked = tracked.park(input);
+          const { profile, goalId } = parked.receipt;
+          const resume = (resumeParked: boolean) => ({ tool: "study_resume" as const, args: { profile, goalId, oneEpisode: true, resumeParked } });
+          return { ...parked, nextStep: {
+            kind: "parked", why: "This exercise is saved. The learner can stop here, or work on something else now and return to it later.",
+            workOnSomethingElse: resume(false), returnToThis: resume(true),
+          } };
+        }
+        const result = action === "unpark" ? tracked.unpark(input) : tracked.abandon(input);
+        const { profile, goalId } = result.receipt;
+        const now = new Date().toISOString();
+        return { ...result, nextStep: withProfile(profile, (db, _profile, kernel) =>
+          describeNextStep(db, kernel.getStudyContinuation({ goalId, oneEpisode: true, now }), { profile, goalId, now })) };
       }
 
       case "study_status":

@@ -56,6 +56,10 @@ export function explainWhyNow(db: Database.Database, intent: ChallengeIntent, no
   const topic = topicOf(db, intent.objectiveId);
   const last = getEffectiveEvidenceEventsByObjective(db, intent.objectiveId).at(-1);
   const when = last ? daysAgo(last.performed_at, now) : null;
+  if (intent.deliveryContext === "interview" || intent.deliveryContext === "mock") {
+    return last ? `This is ${intent.deliveryContext === "mock" ? "mock" : "interview"} practice on ${topic}, which you last worked on ${when}. Feedback comes at the end.`
+      : `You have not studied ${topic} yet. This tests it without a lesson first, so a normal lesson may help more.`;
+  }
   switch (intent.reasonKind) {
     case "due_retrieval":
       return getFirstCheck(db, intent.objectiveId)
@@ -92,8 +96,8 @@ export function explainWhyNow(db: Database.Database, intent: ChallengeIntent, no
  * already shown the answer, so say so instead of asking on every topic.
  */
 export function levelHint(db: Database.Database, goalId: string): string | null {
-  const { doneWithoutHelp, practisedWithHelp } = describeGoal(db, goalId, new Date().toISOString());
-  if (doneWithoutHelp.length < 2 || practisedWithHelp.length > 0) return null;
+  const { doneWithoutHelp, practisedWithHelp, triedWithoutHelp } = describeGoal(db, goalId, new Date().toISOString());
+  if (doneWithoutHelp.length < 2 || practisedWithHelp.length > 0 || triedWithoutHelp) return null;
   return `This learner answered ${list(doneWithoutHelp)} without help and has needed no teaching so far. Do not ask whether the topic is new or rusty. Give the question at once, at a demanding level, and teach only the gaps the answer shows.`;
 }
 
@@ -188,6 +192,8 @@ export interface LearnerOverview {
   topicsInPlan: string[];
   doneWithoutHelp: string[];
   practisedWithHelp: string[];
+  /** The latest answer had no help and was not fully right. Left out when empty, so nobody reads out an empty heading. */
+  triedWithoutHelp?: string[];
   /** An exercise is open, or only part of the topic is done. */
   inProgress: string[];
   notStarted: string[];
@@ -203,7 +209,7 @@ export function describeGoal(db: Database.Database, goalId: string, now: string)
   const open = new Set(listResumableSessions(db, goalId)
     .flatMap((entry) => entry.activeAttemptState?.challenge.targets.map((target) => target.objectiveId) ?? []));
   // A topic can have several objectives. It still belongs under exactly one heading.
-  const standings = new Map<string, Set<"doneWithoutHelp" | "practisedWithHelp" | "inProgress" | "notStarted">>();
+  const standings = new Map<string, Set<"doneWithoutHelp" | "practisedWithHelp" | "triedWithoutHelp" | "inProgress" | "notStarted">>();
   for (const { objective_id: id } of getGoalObjectives(db, goalId)) {
     const topic = topicOf(db, id);
     const events = getEffectiveEvidenceEventsByObjective(db, id).filter((event) => event.result !== "ungradable");
@@ -212,15 +218,22 @@ export function describeGoal(db: Database.Database, goalId: string, now: string)
     if (latest && (last === null || latest > last)) last = latest;
     const returnsAt = topicReturnsAt(db, id);
     if (returnsAt && returnsAt <= now) add(overview.readyToCheck, topic);
-    const standing = events.some((event) => event.result === "correct" && event.retrieval_valid && event.hint_level === 0)
-      ? "doneWithoutHelp" : events.length ? "practisedWithHelp" : open.has(id) ? "inProgress" : "notStarted";
+    const unaided = (event: (typeof events)[number]) => Boolean(event.retrieval_valid) && event.hint_level === 0;
+    const standing = events.some((event) => event.result === "correct" && unaided(event)) ? "doneWithoutHelp"
+      : events.length ? (unaided(events.at(-1)!) ? "triedWithoutHelp" : "practisedWithHelp") : open.has(id) ? "inProgress" : "notStarted";
     standings.set(topic, (standings.get(topic) ?? new Set()).add(standing));
   }
   for (const [topic, found] of standings) {
-    overview[found.size === 1 ? [...found][0]! : "inProgress"].push(topic);
+    (overview[found.size === 1 ? [...found][0]! : "inProgress"] ??= []).push(topic);
   }
   overview.lastStudied = last && daysAgo(last, now);
   return overview;
+}
+
+/** Topics with an exercise the learner has not finished, so notes and recaps can keep its answer back. */
+export function openExerciseTopics(db: Database.Database): string[] {
+  return [...new Set(listGoals(db).flatMap((goal) => listResumableSessions(db, goal.id))
+    .flatMap((entry) => entry.activeAttemptState?.challenge.targets.map((target) => topicOf(db, target.objectiveId)) ?? []))];
 }
 
 /** Authored notes for a tracked concept. Custom concepts and mismatched subjects return null. */
@@ -257,10 +270,11 @@ export function findLearningGoal(
       .filter((id) => getLearningObjective(db, id)?.concept_id === match.conceptId);
     const concept = ids.length ? getConcept(db, match.conceptId) : undefined;
     if (!concept || concept.topic_id !== match.topicId) continue;
-    const { doneWithoutHelp, practisedWithHelp, inProgress, readyToCheck } = describeGoal(db, goal.id, now);
+    const { doneWithoutHelp, practisedWithHelp, triedWithoutHelp, inProgress, readyToCheck } = describeGoal(db, goal.id, now);
     const standing = readyToCheck.includes(concept.title) ? "ready for a check without help"
       : doneWithoutHelp.includes(concept.title) ? "answered without help before"
       : practisedWithHelp.includes(concept.title) ? "practised with help so far"
+      : triedWithoutHelp?.includes(concept.title) ? "tried without help, not fully right yet"
       : inProgress.includes(concept.title) ? "in progress"
       : "in the plan, not started";
     const open = listResumableSessions(db, goal.id).find((entry) =>

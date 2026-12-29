@@ -22,12 +22,16 @@ import {
   type KnowledgeCatalog,
   type OnboardingProposal,
 } from "../onboarding/types.js";
+import { getConcept, getTopic, listGoals } from "../db/database.js";
+import type { Concept, Goal } from "../db/types.js";
+import { readProfile } from "./profile-operations.js";
 import {
   completeProfileInitialization,
   completeProfileSelection,
   deriveProfileId,
   getActiveProfile,
   getProfile,
+  listProfiles,
   hasPendingProfileInitialization,
   hasPendingProfileSelection,
   openProfileDatabase,
@@ -116,6 +120,8 @@ const proposalFields = {
   intake: OnboardingIntakeSchema,
   topic: z.string().trim().optional(),
   missingConcepts: z.array(MissingConceptMaterializationSchema).optional(),
+  extendGoalId: nonBlank.optional()
+    .describe("Add topics to this existing goal instead of making a second one. Put only the new topics in intake. Purpose, time and deadline come from the goal."),
 };
 
 export const OnboardingProposeInputSchema = z.strictObject({
@@ -208,6 +214,7 @@ function materializeMissing(
   proposal: OnboardingProposal,
   catalog: KnowledgeCatalog,
   needs: InformationNeed[],
+  saved: SavedCurriculum,
 ): MissingConceptMaterialization[] {
   const missingConcepts = (input.missingConcepts ?? []).map(validateMissingMaterialization);
   const explicitKeys = new Set(missingConcepts.map((concept) => concept.coverageKey));
@@ -220,20 +227,27 @@ function materializeMissing(
       continue;
     }
     try {
-      missingConcepts.push(deriveMissingConceptMaterialization({
+      const derived = deriveMissingConceptMaterialization({
         proposal,
         catalog,
         coverageKey: coverage.key,
         topic: coverage.topicId ? undefined : (
           input.topic ?? proposal.interpretedTarget.outcome ?? proposal.interpretedTarget.role ?? undefined
         ),
-      }));
+      });
+      // A topic this learner already has keeps its saved subject and order.
+      const known = saved.concepts.get(derived.conceptId);
+      const sameTopic = known?.source === "onboarding_custom" && normalizeAreaKey(known.title) === normalizeAreaKey(derived.title);
+      missingConcepts.push(known && sameTopic ? {
+        ...derived, topicId: known.topic_id, topicName: saved.topicNames.get(known.topic_id) ?? derived.topicName,
+        title: known.title, difficulty: known.difficulty, prerequisites: [...known.prerequisites], tags: [...known.tags],
+      } : derived);
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       needs.push(blockingNeed("concept_scope", coverage.label, error.message));
     }
   }
-  applyStudyOrder(input.buildsOn ?? [], missingConcepts, proposal, catalog, needs);
+  applyStudyOrder(input.buildsOn ?? [], missingConcepts, proposal, catalog, needs, saved);
   return missingConcepts.sort((left, right) => left.coverageKey.localeCompare(right.coverageKey));
 }
 
@@ -244,11 +258,14 @@ function applyStudyOrder(
   proposal: OnboardingProposal,
   catalog: KnowledgeCatalog,
   needs: InformationNeed[],
+  saved: SavedCurriculum,
 ): void {
   const reject = (subject: string, reason: string) => needs.push(blockingNeed("concept_scope", subject, reason));
   const custom = new Map(missingConcepts.map((concept) => [concept.conceptId, concept]));
   const customNamed = (name: string) =>
     missingConcepts.find((concept) => [concept.title, concept.conceptId].some((value) => normalizeAreaKey(value) === normalizeAreaKey(name)));
+  const savedNamed = (name: string) => [...saved.concepts.values()]
+    .find((concept) => [concept.title, concept.id].some((value) => normalizeAreaKey(value) === normalizeAreaKey(name)))?.id;
   const libraryNamed = (name: string) => {
     const key = normalizeAreaKey(name);
     const planned = proposal.coverage.find((item) => item.conceptId && item.disposition === "include" && normalizeAreaKey(item.label) === key)?.conceptId;
@@ -261,9 +278,13 @@ function applyStudyOrder(
       reject(topic, "buildsOn can only order topics in this plan that are outside the library. Use the name from intake, or leave this one out.");
       continue;
     }
+    if (saved.concepts.has(dependent.conceptId)) {
+      reject(topic, `${topic} is already saved for this learner, so its order cannot change here. Leave it out of buildsOn.`);
+      continue;
+    }
     const prerequisites = new Set(dependent.prerequisites);
     for (const name of names) {
-      const conceptId = customNamed(name)?.conceptId ?? libraryNamed(name);
+      const conceptId = customNamed(name)?.conceptId ?? savedNamed(name) ?? libraryNamed(name);
       if (conceptId) prerequisites.add(conceptId);
       else reject(name, `${topic} builds on ${name}, but ${name} is not in the plan. Add it to mustCover or remove it from buildsOn.`);
     }
@@ -288,7 +309,24 @@ function orderUnknown(missingConcepts: readonly MissingConceptMaterialization[])
   return missingConcepts.length > 1 && missingConcepts.every((concept) => !concept.prerequisites?.length);
 }
 
-function prepareProposal(input: OnboardingProposeInput, catalog: KnowledgeCatalog) {
+/** What the target profile already holds. New plans build on it instead of colliding with it. */
+type SavedCurriculum = { concepts: Map<string, Concept>; topicNames: Map<string, string>; goals: Goal[] };
+
+function readSavedCurriculum(dataDir: string, profileId: string | null): SavedCurriculum {
+  const profile = profileId === null ? undefined : getProfile(profileId, { dataDir });
+  if (!profile) return { concepts: new Map(), topicNames: new Map(), goals: [] };
+  return readProfile(dataDir, profile, (db) => {
+    const concepts = (db.prepare("SELECT id FROM concepts ORDER BY id").all() as Array<{ id: string }>)
+      .map(({ id }) => getConcept(db, id)!);
+    return {
+      concepts: new Map(concepts.map((concept) => [concept.id, concept])),
+      topicNames: new Map(concepts.map(({ topic_id: id }) => [id, getTopic(db, id)?.name ?? id])),
+      goals: listGoals(db),
+    };
+  });
+}
+
+function prepareProposal(input: OnboardingProposeInput, catalog: KnowledgeCatalog, saved: SavedCurriculum) {
   const normalizedIntake = normalizeOnboardingIntake(input.intake);
   const proposal = buildOnboardingProposal({ intake: input.intake, catalog, now: input.now ?? new Date().toISOString() });
   const planningNow = proposal.timeBudget.now;
@@ -308,16 +346,17 @@ function prepareProposal(input: OnboardingProposeInput, catalog: KnowledgeCatalo
   }
 
   const missingConcepts = proposal.status === "ready_for_confirmation"
-    ? materializeMissing(input, proposal, catalog, needs)
+    ? materializeMissing(input, proposal, catalog, needs, saved)
     : [];
   // Keep the requested topic bound to the preview even when overrides supply every topic.
   const preview = { ...proposal, ...(input.topic === undefined ? {} : { topic: input.topic }) };
   if (proposal.status === "ready_for_confirmation" && needs.length === 0 && target && resolvedProfileId) {
     try {
-      const activation = buildOnboardingActivation(proposal, catalog, missingConcepts);
+      const activation = buildOnboardingActivation(proposal, catalog, missingConcepts, new Set(saved.concepts.keys()));
       const confirmationToken = sha256({
         v: 1, target, normalizedIntake, planningNow, proposal: preview,
         missingConcepts, catalogFingerprint: fingerprintCatalog(catalog),
+        ...(input.extendGoalId === undefined ? {} : { extendGoalId: input.extendGoalId }),
       });
       return {
         status: "ready_for_confirmation" as const,
@@ -391,7 +430,7 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
 }) {
   const profileStore = { dataDir };
   // Proposals shown by this process, kept in memory until confirmed. Nothing is saved before approval.
-  const pending = new Map<string, Pick<OnboardingConfirmInput, "intake" | "topic" | "missingConcepts" | "planningNow" | "target">>();
+  const pending = new Map<string, Pick<OnboardingConfirmInput, "intake" | "topic" | "missingConcepts" | "planningNow" | "target" | "extendGoalId">>();
 
   function approvedProposal(input: OnboardingConfirmInput) {
     const { intake, planningNow, target } = input;
@@ -405,9 +444,54 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
     return { ...input, ...shown, intake: shown.intake, planningNow: shown.planningNow, target: shown.target };
   }
 
+  /** The profile a plan belongs to. An added topic defaults to the learner's current profile. */
+  function profileOf(input: Pick<OnboardingProposeInput, "target" | "extendGoalId">): string | null {
+    if (input.target) return input.target.mode === "existing_profile" ? input.target.profileId : null;
+    if (input.extendGoalId === undefined) return null;
+    const profiles = listProfiles(profileStore);
+    return getActiveProfile(profileStore)?.id ?? (profiles.length === 1 ? profiles[0]!.id : null);
+  }
+
+  /** An added topic takes the goal's own aim, schedule and deadline. */
+  function withGoalDetails<T extends Pick<OnboardingProposeInput, "intake" | "target" | "extendGoalId">>(input: T, saved: SavedCurriculum): T {
+    if (input.extendGoalId === undefined) return input;
+    const goal = saved.goals.find(({ id }) => id === input.extendGoalId);
+    const profileId = profileOf(input);
+    if (!goal || profileId === null) {
+      throw new OperationError("GOAL_NOT_FOUND", `Goal "${input.extendGoalId}" was not found in this learner's profile.`, false, {
+        recovery: "List goals with study_profile(action='goals'), then pass that goalId as extendGoalId and its profile as target.",
+      });
+    }
+    const { minutes_per_day: minutesPerDay, days_per_week: daysPerWeek, minutes_per_week: minutesPerWeek } = goal;
+    const availability = minutesPerDay !== null && daysPerWeek !== null ? { minutesPerDay, daysPerWeek }
+      : minutesPerWeek !== null ? { minutesPerWeek } : input.intake.availability;
+    return {
+      ...input,
+      target: { mode: "existing_profile" as const, profileId },
+      intake: {
+        ...input.intake,
+        targetRole: goal.target_role ?? undefined,
+        targetOutcome: goal.target_outcome ?? (goal.target_role ? undefined : goal.target ?? goal.name),
+        purpose: goal.purpose, deadlineAt: goal.deadline, availability,
+      },
+    };
+  }
+
+  /** Points at a goal the learner already has, so a new topic does not become a second goal by accident. */
+  function existingGoalGuidance(input: OnboardingProposeInput): string | null {
+    if (input.extendGoalId !== undefined) return null;
+    const profileId = profileOf(input) ?? getActiveProfile(profileStore)?.id ?? null;
+    const goals = readSavedCurriculum(dataDir, profileId).goals;
+    if (goals.length === 0) return null;
+    return `This learner already has: ${goals.slice(0, 5).map((goal) => `${goal.name} (goalId ${goal.id})`).join("; ")}. To add topics to one of these, propose again with extendGoalId and only the new topics. Confirm this separate plan only if they want one.`;
+  }
+
   function propose(raw: unknown) {
-    const input = parseRequestInput(OnboardingProposeInputSchema, expandAreaNames(raw), { label: "onboarding proposal" });
-    const prepared = prepareProposal(input, loadKnowledgeCatalog(knowledgeRoot));
+    const parsed = parseRequestInput(OnboardingProposeInputSchema, expandAreaNames(raw), { label: "onboarding proposal" });
+    const saved = readSavedCurriculum(dataDir, profileOf(parsed));
+    const input = withGoalDetails(parsed, saved);
+    const prepared = prepareProposal(input, loadKnowledgeCatalog(knowledgeRoot), saved);
+    const goalGuidance = existingGoalGuidance(input);
     const result = {
       proposal: prepared.preview,
       target: prepared.target,
@@ -422,11 +506,13 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
         ...concept, ...(prerequisites ? { prerequisites: [...prerequisites] } : {}), ...(tags ? { tags: [...tags] } : {}),
       })),
       planningNow: prepared.planningNow, target: prepared.target,
+      ...(input.extendGoalId === undefined ? {} : { extendGoalId: input.extendGoalId }),
     });
     return {
       ...result,
       status: prepared.status,
       confirmationToken: prepared.confirmationToken,
+      ...(goalGuidance ? { existingGoalGuidance: goalGuidance } : {}),
       ...(levelUnknown(input.intake) ? { levelGuidance: "The plan does not know the learner's level. Unless they have said, ask in one question how well they know these topics before you present it. If they know some well, propose again with those in strengths. If they are new to some or want the basics, use existingExperience with depth none, so those are taught first." } : {}),
       ...(orderUnknown(prepared.missingConcepts) ? { orderGuidance: "These topics are outside the library, so the plan does not know their order. If one builds on another, propose again with buildsOn so the foundation comes first." } : {}),
       confirmationGuidance: "Present this proposal in plain words and wait for explicit learner approval. Then call study_onboard with only action='confirm', confirmed=true and confirmationToken. If the learner changes anything, propose again.",
@@ -437,11 +523,16 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
     if (typeof raw !== "object" || raw === null || !("confirmed" in raw) || raw.confirmed !== true) {
       throw new OperationError("CONFIRMATION_REQUIRED", "Confirm the current onboarding proposal before provisioning.");
     }
-    const input = approvedProposal(
+    const approved = approvedProposal(
       parseRequestInput(OnboardingConfirmInputSchema, expandAreaNames(raw), { label: "onboarding confirmation" }),
     );
+    const profile = profileOf(approved);
+    // Reading a profile can touch its files, so own the store first.
+    if (profile !== null && getProfile(profile, profileStore)) beforeApply?.();
+    const saved = readSavedCurriculum(dataDir, profile);
+    const input = withGoalDetails(approved, saved);
     const catalog = loadKnowledgeCatalog(knowledgeRoot);
-    const prepared = prepareProposal({ ...input, now: input.planningNow }, catalog);
+    const prepared = prepareProposal({ ...input, now: input.planningNow }, catalog, saved);
     if (prepared.status !== "ready_for_confirmation") {
       throw new OperationError("PROPOSAL_INCOMPLETE", "Resolve the onboarding proposal's blocking information needs.", false, {
         unresolvedQuestions: prepared.preview.unresolvedQuestions,
@@ -453,7 +544,7 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
       });
     }
     const { activation, profileId, proposal } = prepared;
-    const goalId = confirmedGoalId(proposal, prepared.confirmationToken);
+    const goalId = input.extendGoalId ?? confirmedGoalId(proposal, prepared.confirmationToken);
     const existing = getProfile(profileId, profileStore);
     if (!existing && input.target.mode === "existing_profile") {
       throw new OperationError("PROFILE_NOT_FOUND", `Profile not found: ${profileId}`);
@@ -464,7 +555,11 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
       const db = openProfileDatabase(profileId, profileStore);
       try {
         const context = getDurablePreparationContext(db, goalId);
-        if (context && matchesPreparation(context, proposal, prepared.normalizedIntake, activation)) {
+        const inGoal = new Set(context?.objectives.filter((objective) => objective.isActive).map((objective) => objective.objectiveId));
+        const applied = context && (input.extendGoalId !== undefined
+          ? activation.activatedObjectives.every((objective) => inGoal.has(objective.objectiveId))
+          : matchesPreparation(context, proposal, prepared.normalizedIntake, activation));
+        if (applied) {
           if (hasPendingProfileInitialization(existing, profileStore)) {
             if ((input.selectProfile ?? (getActiveProfile(profileStore) === null)) && getActiveProfile(profileStore)?.id !== profileId) {
               selectProfile(profileId, profileStore);
@@ -491,7 +586,7 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
         if (input.target.mode === "create_profile") {
           throw new OperationError("PROFILE_EXISTS", `Profile already exists: ${profileId}`);
         }
-        if (context) {
+        if (context && input.extendGoalId === undefined) {
           throw new OperationError("GOAL_CONFLICT", `Existing goal differs from the confirmed onboarding plan: ${goalId}`);
         }
       } finally {
@@ -512,6 +607,8 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
         : { id: profileId, displayName: existing!.displayName },
       targetMode: input.target.mode,
       goalId,
+      extendGoal: input.extendGoalId !== undefined,
+      savedConceptIds: new Set(saved.concepts.keys()),
       selectAfterApply: input.selectProfile ?? (getActiveProfile(profileStore) === null),
       profileStore,
     });

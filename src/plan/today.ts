@@ -992,7 +992,12 @@ export function getTodayMission(
     (db.prepare(`SELECT id FROM learning_objectives WHERE capability_id = 'implement'`).all() as
       Array<{ id: string }>).map((row) => row.id),
   );
-  const relevantStates = loadedStates.filter((state) =>
+  // An interview or mock tests what the learner has studied. New topics only when there is nothing else.
+  const rehearsalStates = (input.mainDeliveryContext === "interview" || input.mainDeliveryContext === "mock") &&
+    focusTargetObjectiveIds.size === 0
+    ? loadedStates.filter((state) => state.readiness !== "unknown" || state.awaitingFirstCheck) : [];
+  const rehearsal = rehearsalStates.length > 0;
+  const relevantStates = rehearsal ? rehearsalStates : loadedStates.filter((state) =>
     isRelevant(state, now, eligibleRetestKeys, db),
   );
   const deferredPracticalObjectiveIds = practicalWork === "conversation_only"
@@ -1062,7 +1067,7 @@ export function getTodayMission(
   // With an active focus, unrelated overdue debt stays in this bounded lane even when that
   // objective also needs ordinary forward progress; it does not displace the focus main block.
   let warmupBudget = Math.min(5, remaining);
-  const routineDue = states.filter((state) => {
+  const routineDue = rehearsal ? [] : states.filter((state) => {
     if (alreadyPlanned.has(state.config.objective_id)) return false;
     if (!isDue(state, now, db)) return false;
     const outsideFocus =
@@ -1186,7 +1191,7 @@ export function getTodayMission(
   if (transferPreview) addBlocked(blocked, transferPreview.blocked);
 
   const forwardStates = states.filter((state) =>
-    needsForwardProgress(state, eligibleRetestKeys) && !alreadyPlanned.has(state.config.objective_id));
+    (rehearsal || needsForwardProgress(state, eligibleRetestKeys)) && !alreadyPlanned.has(state.config.objective_id));
   const mainForwardStates =
     focusTargetObjectiveIds.size > 0
       ? forwardStates.filter(

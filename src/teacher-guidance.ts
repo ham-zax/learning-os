@@ -54,6 +54,7 @@ const REQUIRED_SITUATIONS = [
   "why_now",
   "next_step",
   "progress_answer",
+  "revision_note",
   "adhoc_source_privacy",
   "adhoc_explain",
   "adhoc_stepwise",
@@ -138,6 +139,8 @@ export function getResponseGuidance(
 
 export interface TrackedGuidanceInput {
   phase: string;
+  /** Present on a recommendation, before a session exists. */
+  intent?: { deliveryContext?: string };
   deliveryContext?: string;
   designInterviewProbes?: boolean;
   pedagogy?: { stage: PedagogyStage } | null;
@@ -161,6 +164,7 @@ export function getTrackedPhaseGuidance(
       return getTeachingGuidance(
         "challenge_authoring",
         "why_now",
+        ...(state.intent?.deliveryContext === "interview" || state.intent?.deliveryContext === "mock" ? ["interview_mock"] : []),
         ...(state.pedagogy?.stage ? [state.pedagogy.stage] : []),
       );
     case "awaiting_response": {

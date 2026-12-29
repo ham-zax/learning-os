@@ -89,6 +89,16 @@ describe("learner journey across sessions", () => {
     expect((await call("study_status")).goal).toMatchObject({ doneWithoutHelp: ["Caching", "Scalability Fundamentals"], practisedWithHelp: [] });
   });
 
+  it("never calls an answer given without help practice with help", async () => {
+    await study({ taught: true });
+    expect((await call("study_status")).goal).not.toHaveProperty("triedWithoutHelp");
+    vi.setSystemTime(new Date("2026-09-15T18:00:00Z"));
+    const check = await study({ correct: false });
+    expect(check.offered.state.intent).toMatchObject({ conceptId: "scalability", reasonKind: "due_retrieval" });
+    expect((await call("study_status")).goal).toMatchObject({
+      triedWithoutHelp: ["Scalability Fundamentals"], practisedWithHelp: [], doneWithoutHelp: [] });
+  });
+
   it("gives a timed session room for a returning design check", async () => {
     await study({ taught: true });
     await study({ taught: true });

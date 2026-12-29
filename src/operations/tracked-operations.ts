@@ -1881,7 +1881,7 @@ export function createTrackedOperations({
         (input.practicalWork === undefined && input.clearSessionPracticalWork !== true) ||
         (input.practicalWork !== undefined && input.clearSessionPracticalWork === true)
       ) {
-        fail("INVALID_ARGUMENT");
+        fail("INVALID_ARGUMENT", "scope='session' needs a sessionId and either practicalWork or clearSessionPracticalWork=true. Every other setting belongs to scope='profile'.");
       }
       return profileOperation(input.profile, true, (db, selected, kernel) => {
         if (input.goalId !== undefined && getSession(db, input.sessionId!)?.goal_id !== input.goalId) {
@@ -1954,16 +1954,23 @@ export function createTrackedOperations({
     }
 
     if (input.sessionId !== undefined || input.clearSessionPracticalWork !== undefined) {
-      fail("INVALID_ARGUMENT");
+      fail("INVALID_ARGUMENT", "sessionId and clearSessionPracticalWork need scope='session'.");
     }
     const hasPref = input.questionChunking !== undefined || input.practicalWork !== undefined || input.inputMode !== undefined;
     const hasFocus = input.focusObjectiveIds !== undefined && input.focusObjectiveIds.length > 0;
     const hasClear = input.clearFocus === true;
     if ((!hasPref && !hasFocus && !hasClear) || (hasFocus && hasClear)) {
-      fail("INVALID_ARGUMENT");
+      fail("INVALID_ARGUMENT", "Pass one setting to change: inputMode, questionChunking, practicalWork, focusObjectiveIds or clearFocus. Do not set and clear the focus together.");
     }
-    return profileOperation(input.profile, true, (db, selected) => {
+    return profileOperation(input.profile, true, (db, selected, kernel) => {
       const targetGoalId = (hasFocus || hasClear) ? resolveManagedGoalOrThrow(db, selected, input.goalId) : undefined;
+      if (hasFocus) {
+        const inGoal = kernel.getGoalObjectives(targetGoalId!).map((objective) => objective.objective_id);
+        const unknown = input.focusObjectiveIds!.filter((id) => !inGoal.includes(id));
+        if (unknown.length > 0) {
+          fail("INVALID_ARGUMENT", `Not in this goal: ${unknown.join(", ")}. Choose focusObjectiveIds from: ${inGoal.join(", ")}.`);
+        }
+      }
       let interactionPreferences = getInteractionPreferences(db);
       if (hasPref) {
         interactionPreferences = setInteractionPreferences(db, {

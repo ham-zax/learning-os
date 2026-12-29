@@ -254,8 +254,8 @@ describe("profile selection and learning continuity", () => {
     });
     const study = startTracked();
     const availableGoals = [
-      { goalId: "next", name: "Next goal", purpose: "interview" },
-      { goalId: GOAL_ID, name: "Goal", purpose: "interview" },
+      { goalId: "next", name: "Next goal", purpose: "interview", topics: [] },
+      { goalId: GOAL_ID, name: "Goal", purpose: "interview", topics: ["Concept"] },
     ];
     for (const continueStudy of [() => study.resume(), () => study.park({})]) {
       expect(continueStudy).toThrowError(expect.objectContaining({

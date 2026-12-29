@@ -1,0 +1,134 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createLearningOsRuntime, type LearningOsRuntime } from "../src/runtime.js";
+
+/** Everything around the lesson itself, through the public tools only. */
+describe("paths around a lesson", () => {
+  let dir: string;
+  let runtime: LearningOsRuntime;
+  let scope: { profile: string; goalId: string };
+  const call = async (tool: string, args: unknown = {}) => await runtime.callTool(tool, args) as any;
+  const git = (...args: string[]) => execFileSync("git", ["-C", join(dir, "repo"), "-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { encoding: "utf8" }).trim();
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-14T18:00:00Z"));
+    dir = mkdtempSync(join(tmpdir(), "learner-paths-"));
+    mkdirSync(join(dir, "repo"));
+    writeFileSync(join(dir, "repo", "pool.ts"), "export const size = 4;\nexport const idle = 30;\n");
+    git("init", "-q");
+    git("add", ".");
+    git("commit", "-qm", "init");
+    runtime = createLearningOsRuntime({ dataDir: join(dir, "store"), bindingStorePath: join(dir, "store", "bindings.json"),
+      reposConfig: { repos: { shop: { repoPath: join(dir, "repo"), commit: git("rev-parse", "HEAD"), allowedPaths: ["pool.ts"] } } },
+      coreRevision: "test", env: {} });
+    const shown = await call("study_onboard", { action: "propose", topic: "System design",
+      target: { mode: "create_profile", displayName: "Me" },
+      intake: { targetOutcome: "Pass backend interviews", purpose: "interview", deadlineAt: null,
+        availability: { minutesPerDay: 30, daysPerWeek: 5 }, mustCover: ["Caching"] } });
+    const plan = await call("study_onboard", { action: "confirm", confirmed: true, confirmationToken: shown.confirmationToken });
+    scope = { profile: plan.selectedProfile, goalId: plan.goalId };
+  });
+  afterEach(() => {
+    runtime.close();
+    vi.useRealTimers();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function open(extra: object = {}) {
+    const { state } = await call("study_resume", { ...scope, oneEpisode: true, ...extra });
+    const opened = await call("study_open", { ...scope, intentBinding: state.intentBinding, promptText: `Explain ${state.intent.objectiveId}.`,
+      criteria: [{ id: "m", description: "names the mechanism" }] });
+    return { topic: state.intent.conceptId as string, attemptId: opened.state.attemptId as number, seq: opened.state.currentQuestionSeq as number };
+  }
+  async function finish({ attemptId, seq }: { attemptId: number; seq: number }) {
+    await call("study_respond", { ...scope, action: "commit", attemptId, expectedQuestionSeq: seq, responseText: "My answer." });
+    return await call("study_assess", { ...scope, attemptId, result: "correct", rationale: "Checked.", metCriterionIds: ["m"] });
+  }
+
+  it("adds topics to the learner's goal instead of making a second one", async () => {
+    await finish(await open());
+    const separate = await call("study_onboard", { action: "propose", target: { mode: "existing_profile", profileId: scope.profile },
+      intake: { targetOutcome: "Pass backend interviews", purpose: "interview", deadlineAt: null,
+        availability: { minutesPerDay: 30, daysPerWeek: 5 }, mustCover: ["Database Indexing"] } });
+    expect(separate.existingGoalGuidance).toContain(scope.goalId);
+
+    // Only the new topics are needed, and they may build on topics already in the goal.
+    const added = await call("study_onboard", { action: "propose", extendGoalId: scope.goalId, buildsOn: [{ topic: "Cost tuning", needs: ["Caching"] }],
+      intake: { mustCover: ["Database Indexing", { label: "Cost tuning", custom: true }] } });
+    expect(added).not.toHaveProperty("existingGoalGuidance");
+    const confirm = { action: "confirm", confirmed: true, confirmationToken: added.confirmationToken };
+    expect(await call("study_onboard", confirm)).toMatchObject({ goalId: scope.goalId, alreadyApplied: false });
+    expect(await call("study_onboard", confirm)).toMatchObject({ goalId: scope.goalId, alreadyApplied: true });
+    expect((await call("study_profile", { action: "goals", profile: scope.profile })).goals).toHaveLength(1);
+    expect((await call("study_status")).goal).toMatchObject({ doneWithoutHelp: ["Scalability Fundamentals"], minutesPerDay: 30,
+      topicsInPlan: ["Caching", "Cost tuning", "Database Indexing", "Scalability Fundamentals", "SQL Fundamentals"] });
+    await expect(call("study_onboard", { action: "propose", extendGoalId: "nope", intake: { mustCover: ["Caching"] } }))
+      .rejects.toMatchObject({ code: "GOAL_NOT_FOUND" });
+
+    // A separate goal is still possible, and status then tells the goals apart by topic.
+    await call("study_onboard", { action: "confirm", confirmed: true, confirmationToken: separate.confirmationToken });
+    const status = await call("study_status");
+    expect(status).toMatchObject({ goal: null, goalChoice: expect.any(String) });
+    expect(status.goals.map((goal: any) => goal.topicsInPlan.length).sort()).toEqual([2, 5]);
+  });
+
+  it("lets the learner park an exercise, work on something else, and come back", async () => {
+    await call("study_onboard", { action: "confirm", confirmed: true, confirmationToken: (await call("study_onboard", { action: "propose",
+      extendGoalId: scope.goalId, intake: { mustCover: ["Database Indexing"] } })).confirmationToken });
+    const parked = await open();
+    const { nextStep } = await call("study_lifecycle", { ...scope, action: "park", attemptId: parked.attemptId });
+    const other = await call(nextStep.workOnSomethingElse.tool, nextStep.workOnSomethingElse.args);
+    expect(other.state).toMatchObject({ phase: "recommendation" });
+    expect(other.state.intent.conceptId).not.toBe(parked.topic);
+    await finish(await open({ resumeParked: false }));
+    expect((await call(nextStep.returnToThis.tool, nextStep.returnToThis.args)).state).toMatchObject({ attemptId: parked.attemptId });
+    const dropped = await call("study_lifecycle", { ...scope, action: "abandon", attemptId: parked.attemptId });
+    expect(dropped.nextStep).toMatchObject({ kind: "recommend", topic: expect.any(String) });
+  });
+
+  it("rehearses studied topics in a mock interview, and says so when there are none", async () => {
+    const early = await call("study_resume", { ...scope, oneEpisode: true, deliveryContext: "mock" });
+    expect(early.whyNow).toContain("You have not studied Scalability Fundamentals yet");
+    expect(early.teachingGuidance.situations).toContain("interview_mock");
+    await finish(await open());
+    // Caching is next to learn, but a mock tests what was studied.
+    expect((await call("study_resume", { ...scope, oneEpisode: true })).state.intent.conceptId).toBe("caching");
+    const mock = await call("study_resume", { ...scope, oneEpisode: true, deliveryContext: "mock" });
+    expect(mock.state.intent).toMatchObject({ conceptId: "scalability", deliveryContext: "mock" });
+    expect(mock.whyNow).toContain("mock practice on Scalability Fundamentals");
+  });
+
+  it("offers readable files when a code question matches none, and saves code with only the token", async () => {
+    expect(await call("teach_codebase", { repo: "shop", question: "why is the site slow at noon?" }))
+      .toMatchObject({ status: "needs_source", availablePaths: ["pool.ts"] });
+    expect(await call("teach_codebase", { repo: "other", question: "why?" })).toMatchObject({ availableRepos: ["shop"] });
+    const shown = await call("study_capture", { action: "propose", repo: "shop", path: "pool.ts", title: "Pool size", problem: "Requests queued." });
+    const confirm = { action: "confirm", confirmed: true, confirmationToken: shown.confirmationToken };
+    expect(await call("study_capture", confirm)).toMatchObject({ status: "captured", goalId: scope.goalId });
+    expect(await call("study_capture", confirm)).toMatchObject({ alreadyCaptured: true });
+    await expect(call("study_capture", { ...confirm, confirmationToken: "0".repeat(64) })).rejects.toMatchObject({ code: "PROPOSAL_NOT_FOUND" });
+  });
+
+  it("explains settings mistakes, guides notes, and keeps status short", async () => {
+    await expect(call("study_settings", scope)).rejects.toThrow("Pass one setting to change");
+    await expect(call("study_settings", { ...scope, focusObjectiveIds: ["nope"] })).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT", message: expect.stringContaining("caching:design") });
+    const note = { scopeKind: "concept", scopeId: "scalability" };
+    const context = await call("study_notes", { action: "get_context", ...note });
+    expect(context.guidance.join(" ")).toContain("mistakes they made");
+    expect(context).not.toHaveProperty("openExercises");
+    // Notes must not print the answer to an exercise the learner still has to do.
+    const exercise = await open();
+    expect(await call("study_notes", { action: "get_context", ...note })).toMatchObject({ openExercises: ["Scalability Fundamentals"] });
+    await finish(exercise);
+    expect(await call("study_notes", { action: "get_context", ...note })).not.toHaveProperty("openExercises");
+    await call("study_notes", { action: "save", ...note, title: "Scaling", markdown: "Add servers behind a balancer." });
+    const [listed] = (await call("study_status")).recentRevisionNotes;
+    expect(listed).toMatchObject({ title: "Scaling", stale: false });
+    expect(listed).not.toHaveProperty("markdown");
+  });
+});

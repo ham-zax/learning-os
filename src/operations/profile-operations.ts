@@ -5,6 +5,7 @@ import { getGoal, getGoalBookmark, getGoalObjectives, listGoals } from "../db/da
 import type { Goal } from "../db/types.js";
 import { OperationError } from "../errors.js";
 import { listResumableSessions } from "../kernel/foundation.js";
+import { describeGoal } from "../learner-view.js";
 import {
   getActiveProfile,
   getProfile,
@@ -41,8 +42,9 @@ function profileChoices(profiles: LearnerProfile[]) {
   return profiles.map(({ id, displayName }) => ({ id, displayName }));
 }
 
-function goalChoices(goals: Goal[]) {
-  return goals.map(({ id, name, purpose }) => ({ goalId: id, name, purpose }));
+/** Goals can share a name, so the topics tell them apart. */
+export function goalChoices(db: Database.Database, goals: Goal[]) {
+  return goals.map(({ id, name, purpose }) => ({ goalId: id, name, purpose, topics: describeGoal(db, id, new Date().toISOString()).topicsInPlan }));
 }
 
 function invalidProfileId(): never {
@@ -107,7 +109,7 @@ export function resolveManagedGoalOrThrow(db: Database.Database, profileId: stri
     if (getGoal(db, explicitGoalId)) return explicitGoalId;
     throw new OperationError("GOAL_NOT_FOUND", `Goal "${explicitGoalId}" was not found in profile "${profileId}".`, false, {
       profile: profileId,
-      availableGoals: goalChoices(listGoals(db)),
+      availableGoals: goalChoices(db, listGoals(db)),
       recovery: "List goals with study_profile(action='goals') and ask the learner which goal to use.",
     });
   }
@@ -123,7 +125,7 @@ export function resolveManagedGoalOrThrow(db: Database.Database, profileId: stri
   }
   throw new OperationError("GOAL_SELECTION_REQUIRED", `Profile "${profileId}" has multiple learning goals; specify goalId.`, false, {
     profile: profileId,
-    availableGoals: goalChoices(goals),
+    availableGoals: goalChoices(db, goals),
     recovery: "Ask the learner which goal to continue and pass goalId.",
   });
 }
