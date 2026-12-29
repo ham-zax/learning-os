@@ -473,7 +473,7 @@ describe("tracked runtime teachingDecision & assistance continuity", () => {
     expect(resumed.state.phase).toBe("awaiting_response");
     expect(resumed.teachingDecision).toMatchObject({
       learnerState: "unassessed",
-      recommendedMove: "ask_independently",
+      recommendedMove: "offer_worked_example",
     });
 
     const active = resumed.state as Extract<TrackedSessionState, { phase: "awaiting_response" }>;

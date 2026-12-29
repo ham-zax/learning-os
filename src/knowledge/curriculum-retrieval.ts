@@ -2,7 +2,8 @@
  * DB-free authored curriculum retrieval authority for universal ad-hoc teaching.
  *
  * Reads only manifest metadata and top-level Summary / Definition / Overview
- * sections from authored concept markdown files under a trusted knowledge root.
+ * plus key point and pitfall (misconceptions, gotchas, mistakes) sections from authored concept
+ * markdown files under a trusted knowledge root.
  * Never exposes challenges, scaffolds, practice questions, or private rubrics,
  * and rejects symlinks, path traversal, and oversized files.
  */
@@ -12,11 +13,15 @@ import { resolveContainedPath } from "./safe-path.js";
 const MAX_MANIFEST_BYTES = 128 * 1024;
 const MAX_MARKDOWN_BYTES = 32 * 1024;
 const MAX_EXCERPT_BYTES = 3500;
+const SUMMARY_HEADING = /^(?:Summary|Definition|Overview)[ \t]*\r?\n/u;
+const KEY_POINT_HEADING = /^(?:Key Points|Key Terms|Key Insights)[ \t]*\r?\n/u;
+const PITFALL_HEADING = /^(?:Common Misconceptions|Gotchas|Common Mistakes)[ \t]*\r?\n/u;
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const STOP_WORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "explain", "for", "from",
   "how", "i", "in", "is", "it", "learn", "me", "of", "on", "or", "please", "teach", "tell", "that",
   "the", "this", "to", "what", "when", "where", "why", "with", "work", "works", "about",
+  "difference", "help", "if", "my", "need", "problem", "should", "solve", "understand", "use", "used", "we", "you",
 ]);
 
 export interface CurriculumExcerpt {
@@ -27,6 +32,10 @@ export interface CurriculumExcerpt {
   sourceRef: string;
   excerpt: string;
   truncated: boolean;
+  /** Authored key points or terms, or null when the note has none. */
+  keyPoints: string | null;
+  /** Authored misconceptions, gotchas and mistakes, or null when the note has none. */
+  pitfalls: string | null;
 }
 
 interface RawTopicEntry {
@@ -36,6 +45,7 @@ interface RawTopicEntry {
 interface RawConceptEntry {
   id?: unknown;
   title?: unknown;
+  aliases?: unknown;
 }
 
 interface RawTopicManifest {
@@ -49,7 +59,7 @@ function tokens(text: string): string[] {
     .split(/[^a-z0-9]+/u)
     .filter((word) => word.length >= 2 && !STOP_WORDS.has(word))
     .map((word) =>
-      word.length > 4 && word.endsWith("s") && !word.endsWith("ss") && word !== "postgres"
+      word.length > 3 && word.endsWith("s") && !word.endsWith("ss") && word !== "postgres"
         ? word.slice(0, -1)
         : word,
     );
@@ -79,10 +89,19 @@ const CONTEXT_ALIASES = new Map([
   ["postgresql", "database"],
 ]);
 
-function supportsQualifier(qualifier: TopicQualifier, names: Set<string>, context: Set<string>): boolean {
+function containsPhrase(words: string[], phrase: string[]): boolean {
+  return phrase.length > 0 && words.some((_, i) => phrase.every((word, j) => words[i + j] === word));
+}
+
+function supportsQualifier(
+  qualifier: TopicQualifier,
+  names: Set<string>,
+  context: Set<string>,
+  minNameTerms: number,
+): boolean {
   const { precedingTerms, terms } = qualifier;
   // A preposition inside the concept name does not start a domain qualifier.
-  if (precedingTerms.length && new Set(precedingTerms.filter((term) => names.has(term))).size < 2) {
+  if (precedingTerms.length && new Set(precedingTerms.filter((term) => names.has(term))).size < minNameTerms) {
     return true;
   }
   const extraTerms = terms.filter((term) => !precedingTerms.includes(term));
@@ -124,11 +143,18 @@ function readManifest(root: string, ...parts: string[]): Record<string, unknown>
   }
 }
 
+function sectionText(section: string | undefined): string {
+  return (section ?? "")
+    .slice((section ?? "").indexOf("\n") + 1)
+    .replace(/\[([^\]]+)\]\([^)]+\)/gu, "$1")
+    .trim();
+}
+
 function readSummary(
   root: string,
   topicId: string,
   conceptId: string,
-): { sourceRef: string; excerpt: string; truncated: boolean } | null {
+): Pick<CurriculumExcerpt, "sourceRef" | "excerpt" | "truncated" | "keyPoints" | "pitfalls"> | null {
   const candidatePaths: string[][] = [
     [topicId, "concepts", `${conceptId}.md`],
     [topicId, conceptId, "concept.md"],
@@ -136,21 +162,19 @@ function readSummary(
   ];
   for (const parts of candidatePaths) {
     const raw = readApprovedFile(root, parts, MAX_MARKDOWN_BYTES);
-    const summary = raw
-      ?.split(/^##\s+/mu)
-      .slice(1)
-      .find((section) => /^(?:Summary|Definition|Overview)[ \t]*\r?\n/u.test(section));
+    const sections = raw?.split(/^##\s+/mu).slice(1) ?? [];
+    const summary = sectionText(sections.find((section) => SUMMARY_HEADING.test(section)));
     if (!summary) continue;
 
-    const text = summary
-      .slice(summary.indexOf("\n") + 1)
-      .replace(/\[([^\]]+)\]\([^)]+\)/gu, "$1")
-      .trim();
-    if (!text) continue;
-    const bytes = Buffer.from(text, "utf8");
-    const truncated = bytes.length > MAX_EXCERPT_BYTES;
-    const excerpt = bytes.subarray(0, MAX_EXCERPT_BYTES).toString("utf8").replace(/\uFFFD$/u, "");
-    return { sourceRef: `knowledge/${parts.join("/")}`, excerpt, truncated };
+    const joined = (heading: RegExp) =>
+      sections.filter((section) => heading.test(section)).map(sectionText).filter(Boolean).join("\n") || null;
+    return {
+      sourceRef: `knowledge/${parts.join("/")}`,
+      excerpt: Buffer.from(summary, "utf8").subarray(0, MAX_EXCERPT_BYTES).toString("utf8").replace(/\uFFFD$/u, ""),
+      truncated: Buffer.byteLength(summary, "utf8") > MAX_EXCERPT_BYTES,
+      keyPoints: joined(KEY_POINT_HEADING),
+      pitfalls: joined(PITFALL_HEADING),
+    };
   }
   return null;
 }
@@ -202,7 +226,7 @@ export function findCurriculumSummary(
   if (typeof question !== "string") return null;
   const orderedQuery = tokens(question);
   const query = [...new Set(orderedQuery)];
-  if (query.length < 2) return null;
+  if (!query.length) return null;
   const qualifiers = topicQualifiers(question);
 
   const root = resolveTrustedKnowledgeRoot(knowledgeRoot);
@@ -217,6 +241,8 @@ export function findCurriculumSummary(
     topicName: string;
     conceptId: string;
     title: string;
+    /** Alias words that matched, so context checks can recognise them. */
+    aliasTerms: string[];
   }
 
   const candidates: Candidate[] = [];
@@ -227,6 +253,7 @@ export function findCurriculumSummary(
     if (typeof topicId !== "string" || !ID_RE.test(topicId)) continue;
     const manifest = readManifest(root, topicId) as RawTopicManifest | null;
     if (!Array.isArray(manifest?.concepts)) continue;
+    const topicTerms = tokens(`${typeof manifest.topicName === "string" ? manifest.topicName : ""} ${topicId}`);
 
     for (const concept of manifest.concepts as RawConceptEntry[]) {
       if (
@@ -249,18 +276,30 @@ export function findCurriculumSummary(
       const prefixLength = Math.max(2, Math.ceil(titleTokens.length / 2));
       const prefixMatch =
         titleTokens.length >= prefixLength &&
-        orderedQuery.some((_, i) =>
-          titleTokens.slice(0, prefixLength).every((word, j) => orderedQuery[i + j] === word),
-        );
-      const normalMatch = nameMatch || (overlap >= 2 && overlap / query.length >= 0.5);
+        containsPhrase(orderedQuery, titleTokens.slice(0, prefixLength));
+      // Authored aliases are unambiguous everyday names, so one contiguous hit is enough.
+      const aliasTerms = (Array.isArray(concept.aliases) ? concept.aliases : [])
+        .map((alias) => (typeof alias === "string" ? tokens(alias) : []))
+        .filter((alias) => containsPhrase(orderedQuery, alias))
+        .sort((a, b) => b.length - a.length)[0] ?? [];
+      // A one-word title such as "Pods" matches only when nothing else in the
+      // question points to another subject.
+      const known = new Set([...names, ...topicTerms]);
+      const bareTitleMatch =
+        titleTokens.length === 1 &&
+        query.includes(titleTokens[0]!) &&
+        query.every((term) => known.has(term) || known.has(CONTEXT_ALIASES.get(term) ?? term));
+      const strongMatch = nameMatch || bareTitleMatch || aliasTerms.length > 0;
+      const normalMatch = strongMatch || (overlap >= 2 && overlap / query.length >= 0.5);
       if (!normalMatch && !prefixMatch) continue;
 
       (normalMatch ? candidates : prefixCandidates).push({
-        score: (nameMatch ? 10 : 0) + overlap * (overlap / query.length),
+        score: (strongMatch ? 10 : 0) + aliasTerms.length + overlap * (overlap / query.length),
         topicId,
         topicName: typeof manifest.topicName === "string" ? manifest.topicName : topicId,
         conceptId: concept.id,
         title: concept.title,
+        aliasTerms,
       });
     }
   }
@@ -269,15 +308,15 @@ export function findCurriculumSummary(
     candidates.push(prefixCandidates[0]!);
   }
   candidates.sort((a, b) => b.score - a.score);
-  for (const { score: _score, ...concept } of candidates) {
+  for (const { score: _score, aliasTerms, ...concept } of candidates) {
     const summary = readSummary(root, concept.topicId, concept.conceptId);
     if (!summary) continue;
 
     // A title (or title prefix) can name different concepts in different fields.
     // Require authored context for an explicit qualifier before returning a match.
-    const names = new Set(tokens(concept.title + " " + concept.conceptId));
+    const names = new Set([...tokens(concept.title + " " + concept.conceptId), ...aliasTerms]);
     const context = new Set([...names, ...tokens(concept.topicName + " " + summary.excerpt)]);
-    if (qualifiers.every((qualifier) => supportsQualifier(qualifier, names, context))) {
+    if (qualifiers.every((qualifier) => supportsQualifier(qualifier, names, context, aliasTerms.length ? 1 : 2))) {
       return { ...concept, ...summary };
     }
   }

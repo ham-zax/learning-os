@@ -90,6 +90,19 @@ describe("Scope 3 & 4 pedagogy, FIRe-Lite compression, and confusion-pair discri
     });
   });
 
+  it.each([
+    ["an unset strategy", { strategy: null }, {}, "worked_example"],
+    ["a learn objective awaiting its baseline", { diagnosticPending: true, initialDiagnosticKind: "baseline" }, {}, "worked_example"],
+    ["a requested check without a strategy", { strategy: null, diagnosticPending: true, initialDiagnosticKind: "baseline" }, {}, "independent"],
+    ["claimed experience", { strategy: "diagnose_first" }, {}, "independent"],
+    ["a taught objective awaiting its baseline", { readiness: "exposed", diagnosticPending: true, initialDiagnosticKind: "baseline" }, {}, "independent"],
+    ["a due review", { strategy: null }, { reasonKind: "due_retrieval" }, "independent"],
+    ["an interview", { strategy: null }, { deliveryContext: "interview" }, "independent"],
+    ["a transfer check", { strategy: null }, { novelty: "transfer" }, "transfer"],
+  ] as const)("teaches before testing only when nothing suggests prior knowledge | %s", (_name, objective, intent, stage) => {
+    expect(derivePedagogyDirective({ intent: makeIntent(intent), objective: makePrepObj(objective) }).stage).toBe(stage);
+  });
+
   it("derives non-evidence confidence guidance for uncertain wins and high-confidence misses", () => {
     expect(deriveConfidenceFeedbackDirective("low", "correct")).toBe("confirm_uncertain_success");
     expect(deriveConfidenceFeedbackDirective("high", "incorrect")).toBe("hypercorrection_repair");

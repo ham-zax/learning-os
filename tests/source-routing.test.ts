@@ -223,6 +223,13 @@ describe("Authored curriculum grounding", () => {
     "Explain cache consistency in economics",
     "Explain state ownership in economics",
     "Explain linked lists of historical events",
+    "Explain closure in topology",
+    "How do whales form pods?",
+    "How do I build a raft?",
+    "How does card tokenization protect payments?",
+    "What is a load balancer in electrical grids?",
+    "How do intervals work in music?",
+    "What problem does Kafka solve?",
   ])("does not return an unrelated summary | %s", (question) => {
     expect(findCurriculumSummary(KNOWLEDGE_ROOT, question)).toBeNull();
   });
@@ -243,6 +250,13 @@ describe("Authored curriculum grounding", () => {
     ["Explain the event loop in simple terms", "js-event-loop"],
     ["Explain circuit breaker in distributed systems", "circuit-breaker"],
     ["Explain the model in the loop in trader", "model-in-the-loop"],
+    ["What is a closure in JavaScript?", "js-closures"],
+    ["why does my useEffect run twice", "react-hooks-effects"],
+    ["how do retries cause duplicate payments", "retries-idempotency-and-uncertain-outcomes"],
+    ["what is caching and when should I use it", "caching"],
+    ["what is a pod", "pods"],
+    ["explain database indexes", "database-indexing"],
+    ["how does attention work in transformers", "attention"],
   ])("returns the authored summary | %s", (question, conceptId) => {
     expect(findCurriculumSummary(KNOWLEDGE_ROOT, question)).toMatchObject({
       conceptId,

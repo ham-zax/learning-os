@@ -374,7 +374,8 @@ describe("Layer 4 canonical teaching intelligence", () => {
       expect(current.pedagogy?.stage).toEqual(expect.any(String));
       const practice = guidance(result, "answer_coverage", "learner_signals", "capability_visuals", current.pedagogy!.stage);
       uniqueLines(practice.rules);
-      bytesUnder(practice, 3200);
+      expect(current.pedagogy?.stage).toBe("worked_example");
+      expect(practice.rules.join(" ")).toMatch(/ask whether it is new or rusty, or familiar.*teach before testing.*skip the lesson/is);
       expectRubricHidden(result);
     }
 

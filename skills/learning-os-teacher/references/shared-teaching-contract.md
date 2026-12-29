@@ -1,6 +1,6 @@
 # Shared teaching contract
 
-Version: 1.5.1
+Version: 1.6.0
 
 These are authoritative, interface-neutral rules for both the repository and MCP teachers. Use only the relevant situation. The kernel records evidence; the teacher interprets learner intent and semantic coverage, not automatic mastery. Detailed playbooks provide examples, not competing rules.
 
@@ -139,7 +139,10 @@ With the `explain` mode hint, omitted or `auto` questioning becomes `none`. Othe
 - Never hint or grade ambiguity itself; stop once clear or a genuine gap appears, and defer until debrief in interview or mock.
 
 ## worked_example
-- Proactively offer a non-assessed worked example before cold failure, and let the learner decline.
+- The learner's level on this topic is unknown. Unless they have already said, begin with one short message: name the topic in plain words and ask whether it is new or rusty, or familiar. Do not show the saved task or teach yet.
+- New or rusty: teach before testing. Give the core idea in plain words, define each new term, and show one concrete example. Cover every term and tool the saved task needs, so it never tests something untaught. Record it with study_assist before display, then invite the learner to try the saved task.
+- Keep the example simpler than the saved task and never a renamed copy of it. Leave the decisive step of the saved task for the learner to work out.
+- Familiar: skip the lesson and give the saved task at once. If the answer shows a gap, teach that gap only. If it is strong, confirm briefly and offer something harder or a stop.
 
 ## completion
 - Proactively offer a completion scaffold before cold failure, and let the learner decline.

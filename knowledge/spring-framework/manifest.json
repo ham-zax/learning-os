@@ -6,6 +6,7 @@
     {
       "id": "ioc-container",
       "title": "IoC Container",
+      "aliases": ["inversion of control"],
       "file": "concepts/ioc-container.md",
       "prerequisites": [],
       "difficulty": 2,
@@ -30,6 +31,7 @@
     {
       "id": "beans",
       "title": "Spring Beans",
+      "aliases": ["spring bean"],
       "file": "concepts/beans.md",
       "prerequisites": [
         "ioc-container"
@@ -67,6 +69,7 @@
     {
       "id": "configuration",
       "title": "Configuration Approaches",
+      "aliases": ["spring configuration"],
       "file": "concepts/configuration.md",
       "prerequisites": [
         "beans"
@@ -92,6 +95,7 @@
     {
       "id": "autowiring",
       "title": "Autowiring",
+      "aliases": ["autowired"],
       "file": "concepts/autowiring.md",
       "prerequisites": [
         "dependency-injection",
@@ -105,6 +109,7 @@
     {
       "id": "aop",
       "title": "Aspect-Oriented Programming",
+      "aliases": ["spring aop"],
       "file": "concepts/aop.md",
       "prerequisites": [
         "beans",

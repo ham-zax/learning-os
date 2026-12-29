@@ -23,6 +23,7 @@
     {
       "id": "relational-constraints-and-index-cost",
       "title": "Relational constraints and index cost",
+      "aliases": ["unique constraint", "foreign key constraint", "cost of an index"],
       "difficulty": 2,
       "prerequisites": [],
       "confusableWith": [
@@ -38,6 +39,7 @@
     {
       "id": "latency-percentiles-and-capacity-metrics",
       "title": "Latency percentiles and capacity metrics",
+      "aliases": ["p99 latency", "p95 latency", "tail latency", "latency percentile"],
       "difficulty": 1,
       "prerequisites": [
         "server-request-lifecycle-and-network-boundaries"
@@ -56,6 +58,7 @@
     {
       "id": "runtime-request-execution-and-concurrency",
       "title": "Runtime request execution and concurrency",
+      "aliases": ["concurrency vs parallelism"],
       "difficulty": 2,
       "prerequisites": [
         "server-request-lifecycle-and-network-boundaries"
@@ -73,6 +76,7 @@
     {
       "id": "resource-saturation-and-backpressure",
       "title": "Resource saturation and backpressure",
+      "aliases": ["backpressure"],
       "difficulty": 3,
       "prerequisites": [
         "runtime-request-execution-and-concurrency",
@@ -92,6 +96,7 @@
     {
       "id": "database-transactions-and-concurrent-correctness",
       "title": "Database transactions and concurrent correctness",
+      "aliases": ["database transaction", "transaction isolation", "isolation level", "lost update", "race condition in the database", "optimistic locking", "pessimistic locking"],
       "difficulty": 3,
       "prerequisites": [
         "relational-constraints-and-index-cost"
@@ -110,6 +115,7 @@
     {
       "id": "database-connection-and-resource-pressure",
       "title": "Database connection and resource pressure",
+      "aliases": ["connection pool", "connection pooling"],
       "difficulty": 3,
       "prerequisites": [
         "resource-saturation-and-backpressure",
@@ -128,6 +134,7 @@
     {
       "id": "authorization-and-tenant-isolation",
       "title": "Authorization and tenant isolation",
+      "aliases": ["tenant isolation", "multi-tenant authorization"],
       "difficulty": 2,
       "prerequisites": [
         "server-request-lifecycle-and-network-boundaries"
@@ -160,6 +167,7 @@
     {
       "id": "state-ownership-and-cache-consistency",
       "title": "State ownership and cache consistency",
+      "aliases": ["cache invalidation", "stale cache"],
       "difficulty": 3,
       "prerequisites": [
         "database-transactions-and-concurrent-correctness"
@@ -177,6 +185,7 @@
     {
       "id": "queue-delivery-and-worker-failure",
       "title": "Queue delivery and worker failure",
+      "aliases": ["at least once delivery", "dead letter queue", "visibility timeout"],
       "difficulty": 3,
       "prerequisites": [
         "resource-saturation-and-backpressure"
@@ -193,6 +202,7 @@
     {
       "id": "retries-idempotency-and-uncertain-outcomes",
       "title": "Retries, idempotency and uncertain outcomes",
+      "aliases": ["idempotency key", "idempotency", "idempotent request", "duplicate payment", "retry safely"],
       "difficulty": 4,
       "prerequisites": [
         "queue-delivery-and-worker-failure",
@@ -249,6 +259,7 @@
     {
       "id": "replication-and-distributed-consistency",
       "title": "Replication and distributed consistency",
+      "aliases": ["replication lag", "eventual consistency", "read your own writes"],
       "difficulty": 5,
       "prerequisites": [
         "retries-idempotency-and-uncertain-outcomes",

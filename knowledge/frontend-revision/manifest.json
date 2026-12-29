@@ -19,6 +19,7 @@
     {
       "id": "js-coercion-equality",
       "title": "Coercion and Equality",
+      "aliases": ["type coercion", "double equals", "triple equals"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-coercion-equality.md",
@@ -30,6 +31,7 @@
     {
       "id": "js-scope",
       "title": "Scope and Identifier Resolution",
+      "aliases": ["lexical scope", "block scope"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-scope.md",
@@ -41,6 +43,7 @@
     {
       "id": "js-hoisting",
       "title": "Hoisting",
+      "aliases": ["temporal dead zone"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-hoisting.md",
@@ -52,6 +55,7 @@
     {
       "id": "js-closures",
       "title": "Closures",
+      "aliases": ["javascript closure"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-closures.md",
@@ -63,6 +67,7 @@
     {
       "id": "js-this-binding",
       "title": "this Binding",
+      "aliases": ["this keyword in javascript"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-this-binding.md",
@@ -74,6 +79,7 @@
     {
       "id": "js-prototypes",
       "title": "Prototypes and Prototype Chain",
+      "aliases": ["prototypal inheritance", "javascript prototype"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-prototypes.md",
@@ -85,6 +91,7 @@
     {
       "id": "js-promises",
       "title": "Promises and Chaining",
+      "aliases": ["javascript promise", "promise chaining", "promise chain"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-promises.md",
@@ -118,6 +125,7 @@
     {
       "id": "js-dom-events",
       "title": "DOM Event Propagation",
+      "aliases": ["event bubbling", "event capturing"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-dom-events.md",
@@ -140,6 +148,7 @@
     {
       "id": "js-same-origin-cors",
       "title": "Same-Origin Policy and CORS",
+      "aliases": ["cors"],
       "difficulty": 1,
       "prerequisites": [],
       "file": "concepts/js-same-origin-cors.md",
@@ -162,6 +171,7 @@
     {
       "id": "react-state-rendering",
       "title": "React State, Identity, and Rendering",
+      "aliases": ["react rerender", "react re-render", "re-rendering", "re-render", "rerender"],
       "difficulty": 2,
       "prerequisites": [
         "react-fundamentals"
@@ -186,6 +196,7 @@
     {
       "id": "react-hooks-effects",
       "title": "React Hooks, Closures, and Effects",
+      "aliases": ["useeffect", "react hook", "stale closure"],
       "difficulty": 2,
       "prerequisites": [
         "react-fundamentals",
@@ -241,6 +252,7 @@
     {
       "id": "react-server-rendering",
       "title": "React Server Rendering, Hydration, and Server Components",
+      "aliases": ["react server component", "react hydration"],
       "difficulty": 3,
       "prerequisites": [
         "react-fundamentals"
@@ -254,6 +266,7 @@
     {
       "id": "react-performance",
       "title": "React Performance and React Compiler",
+      "aliases": ["usememo", "usecallback"],
       "difficulty": 3,
       "prerequisites": [
         "react-state-rendering",
@@ -268,6 +281,7 @@
     {
       "id": "react-fiber-internals",
       "title": "React Fiber, Reconciliation, Lanes, and Commit",
+      "aliases": ["react fiber"],
       "difficulty": 4,
       "prerequisites": [
         "react-state-rendering"
@@ -281,6 +295,7 @@
     {
       "id": "angular-signals-reactivity",
       "title": "Angular Signals and Reactive State",
+      "aliases": ["angular signal"],
       "difficulty": 3,
       "prerequisites": [
         "angular-fundamentals"

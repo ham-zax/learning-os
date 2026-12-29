@@ -55,10 +55,18 @@ function deriveStage({
     return consecutiveFailures >= 2 ? "completion" : "independent";
   }
 
-  // Diagnostic checks and due FSRS reviews always probe independently.
-  if (objective.diagnosticPending || intent.reasonKind === "due_retrieval") {
-    return "independent";
+  // Due FSRS reviews always probe independently.
+  if (intent.reasonKind === "due_retrieval") return "independent";
+
+  // Teach before testing when nothing suggests the learner knows this yet: a
+  // "learn" objective, or one with neither a strategy nor a requested diagnostic.
+  // The taught attempt is assisted, so a later session still checks it cold.
+  const teachFirst = objective.strategy === "learn" || (objective.strategy === null && !objective.diagnosticPending);
+  if (teachFirst && objective.readiness === "unknown" && consecutiveFailures < 2) {
+    return "worked_example";
   }
+
+  if (objective.diagnosticPending) return "independent";
 
   // ZPD step-down: 2+ consecutive misses step down to completion scaffolding
   // rather than repeating cold failure.
@@ -68,13 +76,10 @@ function deriveStage({
 
   // Expertise-reversal fix: honor preparation_strategy on new/unknown objectives.
   if (intent.reasonKind === "new_objective" || objective.readiness === "unknown") {
-    if (objective.strategy === "learn") {
-      return "worked_example";
-    }
     if (objective.strategy === "transfer_practice") {
       return "transfer";
     }
-    // diagnose_first, refresh, or unset -> probe independently first.
+    // diagnose_first or refresh -> probe independently first.
     return "independent";
   }
 

@@ -48,6 +48,7 @@ export type ConceptFile = z.infer<typeof ConceptFileSchema>;
 export const ManifestEntrySchema = z.object({
   id: SafeIdSchema,
   title: z.string().trim().min(1),
+  aliases: z.array(z.string().trim().min(1)).optional(), // unambiguous everyday names used by ad-hoc retrieval
   file: z.string().min(1).refine((value) => !value.startsWith('/') && !value.includes('\\') && !value.includes('\0') && !value.split('/').includes('..'), 'File must be a contained relative path').optional(), // optional path relative to the topic directory
   source: z.string().optional(),
   sourceId: z.string().optional(),

@@ -66,7 +66,7 @@ describe("Universal teaching consolidation", () => {
 
   describe("Authoritative teaching contract and directive assembly", () => {
     it("loads slices and ad-hoc directives from the single canonical Core contract", () => {
-      expect(teachingContractVersion).toBe("1.5.1");
+      expect(teachingContractVersion).toBe("1.6.0");
       expect(teachingContractSha256).toMatch(/^[a-f0-9]{64}$/);
       expect(getTeachingContractSlice("unknown_situation")).toEqual([]);
       expect(getTeachingContractSlice("adhoc_source_privacy").length).toBeGreaterThan(0);
@@ -351,7 +351,7 @@ describe("Universal teaching consolidation", () => {
       symlinkSync(outsideSecret, join(knowledge, "demo", "concepts", "linked-concept.md"));
       writeFileSync(
         join(knowledge, "demo", "concepts", "real-concept.md"),
-        "## Summary\nSafe authored concept summary.\n## Practice Questions\nHidden rubric question.\n",
+        "## Summary\nSafe authored concept summary.\n## Key Points\nA key point.\n## Gotchas\nA real pitfall.\n## Practice Questions\nHidden rubric question.\n## Common Mistakes\nAnother pitfall.\n",
       );
 
       expect(findConceptSummaryById(knowledge, "linked-concept")).toBeNull();
@@ -360,6 +360,8 @@ describe("Universal teaching consolidation", () => {
       const safe = findConceptSummaryById(knowledge, "real-concept");
       expect(safe?.excerpt).toBe("Safe authored concept summary.");
       expect(safe?.excerpt).not.toContain("Hidden rubric question");
+      expect(safe?.keyPoints).toBe("A key point.");
+      expect(safe?.pitfalls).toBe("A real pitfall.\nAnother pitfall.");
     });
   });
 
