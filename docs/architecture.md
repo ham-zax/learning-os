@@ -198,6 +198,14 @@ FSRS answers when another retrieval attempt is useful. It does not decide:
 - which task form or delivery context should be used;
 - whether interview urgency should override ordinary review ordering.
 
+Reviews land at least a day apart. FSRS minute-long learning steps are off because each review is a whole exercise.
+
+FSRS starts only after an unaided answer. A lesson that teaches first ends with an assisted answer, so `src/scheduler/first-check.ts` derives one unaided check about a day later. The planner offers it before new topics, with a changed task and no teaching first. The check writes no review event and gives no credit. A prerequisite taught and answered correctly opens the next topic in the meantime. A failed check closes it again until it is repaired. Due topics return oldest first, up to three in one sitting before new material. A prerequisite blocks a topic only when the plan can offer that prerequisite. For topics outside the library, the proposal records their order through `buildsOn`.
+
+### Learner view owns the plain-language answer
+
+`src/learner-view.ts` turns the same planner decision into sentences for the learner: why this task now, what comes next, when a topic returns, and which topics are done with or without help. `study_resume`, `study_assess`, `study_repair`, `study_status` and `teach_topic` all use it, so every entry point gives the same answer.
+
 ### Challenge selector owns task form
 
 Given due objectives, derived weakness signals, goal urgency, prerequisites, and recent task history, the selector chooses the next challenge.

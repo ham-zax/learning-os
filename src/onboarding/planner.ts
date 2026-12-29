@@ -161,9 +161,10 @@ function collectCandidates(
       claim.kind === "requirement" || claim.kind === "coverage"
         ? claim.importance ?? "important"
         : "important";
+    // The learner asking for a topic is the same as mustCover. Only outside material leaves their level open.
     const signal: CandidateSignal =
       claim.kind === "requirement"
-        ? "requirement"
+        ? claim.source === "user_statement" ? "must_cover" : "requirement"
         : claim.kind === "coverage"
           ? "coverage"
           : "weakness";
@@ -408,9 +409,12 @@ function addLongHorizonPrerequisites(
   for (const candidate of existing) {
     if (candidate.excluded || strategyFor(candidate, purpose, horizon) !== "learn") continue;
     if (candidate.resolution.kind !== "concept") continue;
+    const { topicId } = candidate.resolution.concept;
     for (const prerequisiteId of candidate.resolution.concept.prerequisites) {
       const prerequisiteArea: IntakeArea = {
-        label: prerequisiteId,
+        label: catalog.topics
+          .find((topic) => topic.topicId === topicId)?.concepts
+          .find((concept) => concept.conceptId === prerequisiteId)?.title ?? prerequisiteId,
         topicId: candidate.resolution.concept.topicId,
         conceptId: prerequisiteId,
       };
@@ -549,7 +553,7 @@ function diagnosticsFor(
           kind === "prerequisite_check"
             ? "Confirm the known prerequisite/foundation gap before spending acquisition time."
             : objective.strategy === "learn"
-              ? "Establish a baseline before acquisition work; self-reported weakness is not itself evidence."
+              ? "Teach this first if it is new or rusty, or let the learner answer at once if it is familiar. The first assessed answer sets the starting point."
               : "Self-report, resume, and requirement claims are planning signals only; use an evidence-producing diagnostic before strong starting assumptions.",
       };
     })

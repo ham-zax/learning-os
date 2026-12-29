@@ -16,6 +16,9 @@ const CURRENT_PARAMETERS: FSRSParameters = generatorParameters({
   // ts-fsrs seeds fuzzing deterministically from (review_time, reps, difficulty * stability),
   // preserving replayable scheduling while avoiding same-day review clumping.
   enable_fuzz: true,
+  // Minute-long relearning steps suit flashcards. A whole exercise repeated ten minutes
+  // later tests short-term memory, so every review lands at least a day away.
+  enable_short_term: false,
 });
 
 function toJsonRecord(value: unknown): Record<string, unknown> {

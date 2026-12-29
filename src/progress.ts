@@ -19,7 +19,7 @@ import { getLearningObjective, listResumableSessions } from "./kernel/foundation
 import { resolveManagedProfileOrThrow } from "./operations/profile-operations.js";
 import { computeRelianceSummary } from "./operations/tracked-projection.js";
 import { resolveRuntimeDataDir, resolveRuntimeProfileId } from "./runtime-config.js";
-import { getObjectiveReviewCard } from "./scheduler/index.js";
+import { topicReturnsAt } from "./learner-view.js";
 
 interface ProgressOptions {
   dataDir?: string;
@@ -84,7 +84,7 @@ function objectiveProgress(db: Database.Database, link: GoalObjective) {
     requireTransfer: link.require_transfer,
     delayedRetention: projection.durability_state,
     requireDelayedRetention: link.require_durability,
-    dueAt: getObjectiveReviewCard(db, objective.id)?.due_at ?? null,
+    dueAt: topicReturnsAt(db, objective.id),
     assistance: { totalGradableEvidence, cleanIndependentCorrect, assistedOrHinted },
     unresolvedMisconceptions: unresolved.filter(item => item.claimKind === "misconception").length,
     unresolvedErrors: unresolved.filter(item => item.claimKind === "error_claim").length,

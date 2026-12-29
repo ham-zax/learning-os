@@ -50,6 +50,10 @@ const REQUIRED_SITUATIONS = [
   "adhoc_presentation",
   "adhoc_grounding",
   "adhoc_curriculum_context",
+  "adhoc_learning_goal",
+  "why_now",
+  "next_step",
+  "progress_answer",
   "adhoc_source_privacy",
   "adhoc_explain",
   "adhoc_stepwise",
@@ -156,6 +160,7 @@ export function getTrackedPhaseGuidance(
     case "recommendation":
       return getTeachingGuidance(
         "challenge_authoring",
+        "why_now",
         ...(state.pedagogy?.stage ? [state.pedagogy.stage] : []),
       );
     case "awaiting_response": {
@@ -178,7 +183,10 @@ export function getTrackedPhaseGuidance(
       return getTeachingGuidance("reconstruction_guidance");
     case "completion":
     case "pending_attempt":
-      return state.feedback?.nextAction === "complete_feedback" ? getTeachingGuidance("successful_feedback") : undefined;
+      if (state.feedback?.nextAction === "complete_feedback") return getTeachingGuidance("successful_feedback", "next_step");
+      return state.phase === "completion" ? getTeachingGuidance("next_step") : undefined;
+    case "no_action":
+      return getTeachingGuidance("next_step");
     default:
       return undefined;
   }

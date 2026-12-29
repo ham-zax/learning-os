@@ -20,7 +20,8 @@ import type {
   DurabilityState,
   WeaknessLifecycle,
 } from "../db/types.js";
-import { selectNextChallenge } from "../selection/selector.js";
+import { getFirstCheck } from "../scheduler/first-check.js";
+import { selectNextChallenge, taughtPrerequisiteCounts } from "../selection/selector.js";
 import { getEffectiveEvidenceEventsByObjective } from "../kernel/evidence.js";
 import type {
   BlockedSelectionCandidate,
@@ -116,6 +117,8 @@ type GoalObjectiveState = {
   recentFailure: boolean;
   blockingMisconceptionCount: number;
   dueAt: string | null;
+  /** Practised only with help so far; dueAt is then the first unaided check. */
+  awaitingFirstCheck: boolean;
   weaknesses: Array<{
     key: string;
     category: string;
@@ -153,6 +156,8 @@ const MIN_TASK_START_MINUTES: Record<TaskForm, number> = {
 };
 
 const MAX_INITIAL_DIAGNOSTICS_PER_MISSION = 1;
+const MAX_CHECKS_BEFORE_NEW = 3;
+const SITTING_MS = 12 * 60 * 60 * 1000;
 const AUTO_RETEST_DELAY_MS = 7 * 86_400_000;
 const FIRE_LITE_IMPLICIT_WINDOW_MS = 7 * 86_400_000;
 
@@ -284,6 +289,7 @@ function loadGoalObjectiveState(
       lifecycle: WeaknessLifecycle;
     }>;
 
+  const firstCheck = getFirstCheck(db, config.objective_id);
   return {
     config,
     readiness: row.readiness,
@@ -297,7 +303,8 @@ function loadGoalObjectiveState(
         : row.last_qualifying_evidence_at === null),
     recentFailure: row.recent_failure === 1,
     blockingMisconceptionCount: row.blocking_misconception_count,
-    dueAt: row.due_at,
+    dueAt: row.due_at ?? firstCheck?.checkAt ?? null,
+    awaitingFirstCheck: firstCheck !== null,
     weaknesses,
   };
 }
@@ -535,11 +542,13 @@ function transferEligibleNow(state: GoalObjectiveState): boolean {
   );
 }
 
+type SelectionOptions = { suppressTransfer?: boolean; suppressRetest?: boolean };
+
 function candidateFor(
   state: GoalObjectiveState,
   urgency: number,
   eligibleRetestKeys: ReadonlySet<string>,
-  options: { suppressTransfer?: boolean; suppressRetest?: boolean } = {},
+  options: SelectionOptions = {},
 ): ObjectiveSelectionCandidate {
   return {
     objectiveId: state.config.objective_id,
@@ -628,7 +637,9 @@ function deriveFocusPrerequisites(
         }>;
         if (
           allForConcept.some(
-            (item) => READINESS_RANK[item.readiness] >= READINESS_RANK[policy.minimumReadiness],
+            (item) =>
+              READINESS_RANK[item.readiness] >= READINESS_RANK[policy.minimumReadiness] ||
+              taughtPrerequisiteCounts(db, item.objective_id, policy.minimumReadiness),
           )
         ) {
           continue;
@@ -681,7 +692,7 @@ function selectIntent(
   deliveryContext: DeliveryContext,
   eligibleRetestKeys: ReadonlySet<string>,
   preferredObjectiveIds: ReadonlySet<string>,
-  options: { suppressTransfer?: boolean; suppressRetest?: boolean } = {},
+  options: SelectionOptions = {},
   additionalCandidates: readonly ObjectiveSelectionCandidate[] = [],
 ) {
   const stateObjectiveIds = new Set(states.map((state) => state.config.objective_id));
@@ -708,6 +719,16 @@ function selectIntent(
       input.knowledgeRoot,
     ),
   });
+}
+
+function recentReviewCount(db: Database.Database, goalId: string, now: string): number {
+  const since = new Date(Date.parse(now) - SITTING_MS).toISOString();
+  return (db.prepare(
+    `SELECT COUNT(DISTINCT evidence.attempt_id) AS n
+     FROM evidence_events evidence
+     JOIN sessions session ON session.id = evidence.session_id
+     WHERE session.goal_id = ? AND session.mode = 'review' AND evidence.performed_at >= ?`,
+  ).get(goalId, since) as { n: number }).n;
 }
 
 function taskMinutes(intent: ChallengeIntent, available: number): number {
@@ -780,7 +801,7 @@ function selectFittingIntent(
   eligibleRetestKeys: ReadonlySet<string>,
   preferredObjectiveIds: ReadonlySet<string>,
   availableMinutes: number,
-  options: { suppressTransfer?: boolean; suppressRetest?: boolean } = {},
+  options: SelectionOptions = {},
   additionalCandidates: readonly ObjectiveSelectionCandidate[] = [],
 ): ChallengeSelectionResult {
   const remainingStates = [...states];
@@ -998,11 +1019,51 @@ export function getTodayMission(
   // Infinity is an internal no-time-filter sentinel, never a learner budget or telemetry.
   let remaining = input.availableMinutes ?? Number.POSITIVE_INFINITY;
 
+  // Topics still being learned come back when due, before anything new starts: first without
+  // help, then as spaced reviews. They get a full time slot because the task can be a design
+  // or coding exercise. After a few checks in one sitting, new material gets its turn.
+  const dueChecks = recentReviewCount(db, input.goalId, now) >= MAX_CHECKS_BEFORE_NEW ? [] : states.filter((state) =>
+    (state.awaitingFirstCheck || needsForwardProgress(state, eligibleRetestKeys)) &&
+    isDue(state, now, db) &&
+    (focusTargetObjectiveIds.size === 0 || preferredObjectiveIds.has(state.config.objective_id)),
+  );
+  // Oldest due date first, so topics return in the order the learner was told.
+  dueChecks.sort((left, right) =>
+    left.dueAt!.localeCompare(right.dueAt!) || left.config.objective_id.localeCompare(right.config.objective_id));
+  for (const state of dueChecks) {
+    const result = selectFittingIntent(
+      db,
+      [state],
+      input,
+      now,
+      deadlineAt,
+      input.mainDeliveryContext ?? "review",
+      eligibleRetestKeys,
+      preferredObjectiveIds,
+      remaining,
+      { suppressTransfer: true },
+    );
+    addBlocked(blocked, result.blocked);
+    if (!result.intent) continue;
+    const minutes = taskMinutes(result.intent, remaining);
+    items.push({
+      kind: "retrieval",
+      objectiveId: result.intent.objectiveId,
+      minutes,
+      reason: missionReason(result.intent, state, preferredObjectiveIds.has(result.intent.objectiveId)),
+      intent: result.intent,
+    });
+    remaining -= minutes;
+    break;
+  }
+  const alreadyPlanned = new Set(items.map((item) => item.objectiveId));
+
   // Warm-up is intentionally bounded: routine due retrieval only, max 3 items / 5 minutes.
   // With an active focus, unrelated overdue debt stays in this bounded lane even when that
   // objective also needs ordinary forward progress; it does not displace the focus main block.
   let warmupBudget = Math.min(5, remaining);
   const routineDue = states.filter((state) => {
+    if (alreadyPlanned.has(state.config.objective_id)) return false;
     if (!isDue(state, now, db)) return false;
     const outsideFocus =
       focusTargetObjectiveIds.size > 0 &&
@@ -1124,7 +1185,8 @@ export function getTodayMission(
       : null;
   if (transferPreview) addBlocked(blocked, transferPreview.blocked);
 
-  const forwardStates = states.filter((state) => needsForwardProgress(state, eligibleRetestKeys));
+  const forwardStates = states.filter((state) =>
+    needsForwardProgress(state, eligibleRetestKeys) && !alreadyPlanned.has(state.config.objective_id));
   const mainForwardStates =
     focusTargetObjectiveIds.size > 0
       ? forwardStates.filter(

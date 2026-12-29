@@ -1,0 +1,274 @@
+/**
+ * Plain-language view of where the learner is and what comes next.
+ *
+ * One owner for the sentences that lessons, status and ad-hoc teaching share, so
+ * every part of Learning OS gives the same answer. Read-only: it grades nothing,
+ * schedules nothing and never exposes private criteria.
+ */
+import type Database from "better-sqlite3";
+import { getConcept, getGoalObjectives, listGoals } from "./db/database.js";
+import { getLearningObjective, listResumableSessions } from "./kernel/foundation.js";
+import { getEffectiveEvidenceEventsByObjective } from "./kernel/evidence.js";
+import { getAttemptSubquestions } from "./kernel/questions.js";
+import { findConceptSummaryById, type CurriculumExcerpt } from "./knowledge/curriculum-retrieval.js";
+import { getFirstCheck } from "./scheduler/first-check.js";
+import { getObjectiveReviewCard } from "./scheduler/index.js";
+import type { ChallengeIntent } from "./selection/types.js";
+import type { StudyContinuation } from "./study/continuation.js";
+
+const DAY_MS = 86_400_000;
+
+function daysAgo(then: string, now: string): string {
+  const days = Math.round((Date.parse(now) - Date.parse(then)) / DAY_MS);
+  if (days <= 0) return "earlier today";
+  return days === 1 ? "yesterday" : `${days} days ago`;
+}
+
+function list(names: readonly string[]): string {
+  return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+function topicOf(db: Database.Database, objectiveId: string): string {
+  const objective = getLearningObjective(db, objectiveId);
+  return (objective && getConcept(db, objective.concept_id)?.title) ?? "this topic";
+}
+
+/** Goal topics that name this concept as a prerequisite. */
+function topicsBuildingOn(db: Database.Database, goalId: string, conceptId: string): string[] {
+  const titles = getGoalObjectives(db, goalId).flatMap((link) => {
+    const objective = getLearningObjective(db, link.objective_id);
+    const concept = objective && getConcept(db, objective.concept_id);
+    return concept?.prerequisites.includes(conceptId) ? [concept.title] : [];
+  });
+  return [...new Set(titles)];
+}
+
+/** The last answer was right and a later check is already set, so work before then is extra. */
+function isOptionalPractice(db: Database.Database, intent: ChallengeIntent, now: string): boolean {
+  if (intent.weakness || (intent.reasonKind !== "weak_capability" && intent.reasonKind !== "reinforcement")) return false;
+  const returnsAt = topicReturnsAt(db, intent.objectiveId);
+  return returnsAt !== null && returnsAt > now &&
+    getEffectiveEvidenceEventsByObjective(db, intent.objectiveId).at(-1)?.result === "correct";
+}
+
+/** Why this task, why now, in words a teacher can say to the learner. */
+export function explainWhyNow(db: Database.Database, intent: ChallengeIntent, now: string): string {
+  const topic = topicOf(db, intent.objectiveId);
+  const last = getEffectiveEvidenceEventsByObjective(db, intent.objectiveId).at(-1);
+  const when = last ? daysAgo(last.performed_at, now) : null;
+  switch (intent.reasonKind) {
+    case "due_retrieval":
+      return getFirstCheck(db, intent.objectiveId)
+        ? `You learned ${topic} with help ${when}. This short check, without hints, shows what stuck.`
+        : `You last practised ${topic} ${when}. Recalling it now helps you keep it.`;
+    case "recurring_weakness":
+      return `The same gap in ${topic} has come up more than once, so we work on it before anything new.`;
+    case "resolved_weakness_retest":
+      return `You fixed a mistake in ${topic} earlier. This checks that the fix held.`;
+    case "transfer_needed":
+      return `You can handle ${topic} in a familiar case. This tries it in a new situation.`;
+    case "reinforcement":
+      return `You know ${topic}. This keeps it fresh.`;
+    case "weak_capability":
+      if (intent.weakness) return `Your last answer on ${topic} left a gap, so we close it now.`;
+      if (getFirstCheck(db, intent.objectiveId)) {
+        return `You practised ${topic} with help ${when}. It comes back by itself for a check without help, so more practice now is optional.`;
+      }
+      if (isOptionalPractice(db, intent, now)) {
+        return `You answered ${topic} without help ${when}. It comes back by itself later, so more practice now is optional.`;
+      }
+      return last ? `You have started ${topic} but have not yet done it without help.` : `${topic} is next in your plan.`;
+    default: {
+      const next = topicsBuildingOn(db, intent.goalId, intent.conceptId);
+      return next.length
+        ? `${topic} comes first because ${list(next)} ${next.length === 1 ? "builds" : "build"} on it.`
+        : `${topic} is the next new topic in your plan.`;
+    }
+  }
+}
+
+/**
+ * Teachers ask whether a new topic is familiar. Someone who keeps answering without help has
+ * already shown the answer, so say so instead of asking on every topic.
+ */
+export function levelHint(db: Database.Database, goalId: string): string | null {
+  const { doneWithoutHelp, practisedWithHelp } = describeGoal(db, goalId, new Date().toISOString());
+  if (doneWithoutHelp.length < 2 || practisedWithHelp.length > 0) return null;
+  return `This learner answered ${list(doneWithoutHelp)} without help and has needed no teaching so far. Do not ask whether the topic is new or rusty. Give the question at once, at a demanding level, and teach only the gaps the answer shows.`;
+}
+
+export interface LastLesson {
+  when: string;
+  question: string;
+  taught: string | null;
+  answer: string | null;
+  result: string;
+}
+
+const MAX_LESSON_TEXT = 1500;
+const clip = (text: string | null) => text && (text.length > MAX_LESSON_TEXT ? `${text.slice(0, MAX_LESSON_TEXT)}…` : text);
+
+/** What the learner last met on this topic, so a later task tests only what was covered. */
+export function lastLessonOn(db: Database.Database, objectiveId: string, now: string): LastLesson | null {
+  const last = getEffectiveEvidenceEventsByObjective(db, objectiveId).filter((event) => event.attempt_id !== null).at(-1);
+  if (!last) return null;
+  const attempt = db.prepare(`SELECT attempt.response_text, challenge.public_prompt
+    FROM attempts attempt
+    JOIN challenge_versions challenge ON challenge.challenge_id = attempt.challenge_id AND challenge.version = attempt.challenge_version
+    WHERE attempt.id = ?`).get(last.attempt_id) as { response_text: string | null; public_prompt: string } | undefined;
+  if (!attempt) return null;
+  const taught = db.prepare(`SELECT artifact.content
+    FROM exposure_events exposure
+    JOIN teaching_artifacts artifact ON artifact.id = exposure.teaching_artifact_id
+    WHERE exposure.objective_id = ?
+    ORDER BY exposure.seq DESC LIMIT 1`).get(objectiveId) as { content: string } | undefined;
+  return {
+    when: daysAgo(last.performed_at, now), question: clip(attempt.public_prompt)!,
+    taught: clip(taught?.content ?? null), answer: clip(attempt.response_text), result: last.result,
+  };
+}
+
+export interface NextStep {
+  /** done_for_now: everything new is covered, and more practice today is optional. */
+  kind: "resume" | "recommend" | "done_for_now" | "no_action";
+  topic: string | null;
+  why: string;
+  suggestedNextOperation?: { tool: "study_resume"; args: Record<string, unknown> };
+}
+
+export function describeNextStep(
+  db: Database.Database,
+  continuation: StudyContinuation,
+  target: { profile: string; goalId: string; now: string },
+): NextStep {
+  const suggestedNextOperation = {
+    tool: "study_resume" as const,
+    args: { profile: target.profile, goalId: target.goalId, oneEpisode: true },
+  };
+  if (continuation.kind === "resume") {
+    const attempt = listResumableSessions(db, target.goalId)
+      .find((entry) => entry.session.id === continuation.commitment.sessionId)?.activeAttemptState;
+    const objectiveId = attempt?.challenge.targets[0]?.objectiveId;
+    const topic = objectiveId ? topicOf(db, objectiveId) : null;
+    const started = attempt?.attempt.submitted_at != null || attempt?.exposureEvents.length || attempt?.hintObservations.length ||
+      (attempt && getAttemptSubquestions(db, attempt.attempt.id).some((step) => step.response_text !== null));
+    if (topic && !started) {
+      return { kind: "resume", topic, suggestedNextOperation, why: `${topic} is open and waiting for your first answer.` };
+    }
+    return { kind: "resume", topic, suggestedNextOperation,
+      why: `You have an unfinished exercise${topic ? ` on ${topic}` : ""}. It is saved where you left it.` };
+  }
+  if (continuation.kind === "recommend") {
+    const { intent } = continuation.item;
+    if (isOptionalPractice(db, intent, target.now)) {
+      return { kind: "done_for_now", topic: topicOf(db, intent.objectiveId), suggestedNextOperation,
+        why: "You have covered everything new for now. This is a good place to stop. These topics come back by themselves for a check without help, and more practice today is optional." };
+    }
+    return { kind: "recommend", topic: topicOf(db, intent.objectiveId), suggestedNextOperation,
+      why: explainWhyNow(db, intent, target.now) };
+  }
+  const upcoming = getGoalObjectives(db, target.goalId)
+    .flatMap(({ objective_id: id }) => {
+      const at = topicReturnsAt(db, id);
+      return at && at > target.now ? [{ topic: topicOf(db, id), at }] : [];
+    })
+    .sort((left, right) => left.at.localeCompare(right.at))[0];
+  return { kind: "no_action", topic: upcoming?.topic ?? null,
+    why: upcoming ? `Nothing needs work now. ${upcoming.topic} comes back on ${upcoming.at.slice(0, 10)}.`
+      : "Nothing needs work now. You can add another topic or stop here." };
+}
+
+/** When this objective next comes back for an unaided check, or null if never assessed. */
+export function topicReturnsAt(db: Database.Database, objectiveId: string): string | null {
+  return getObjectiveReviewCard(db, objectiveId)?.due_at ?? getFirstCheck(db, objectiveId)?.checkAt ?? null;
+}
+
+export interface LearnerOverview {
+  lastStudied: string | null;
+  topicsInPlan: string[];
+  doneWithoutHelp: string[];
+  practisedWithHelp: string[];
+  /** An exercise is open, or only part of the topic is done. */
+  inProgress: string[];
+  notStarted: string[];
+  readyToCheck: string[];
+}
+
+export function describeGoal(db: Database.Database, goalId: string, now: string): LearnerOverview {
+  const overview: LearnerOverview = {
+    lastStudied: null, topicsInPlan: [], doneWithoutHelp: [], practisedWithHelp: [], inProgress: [], notStarted: [], readyToCheck: [],
+  };
+  let last: string | null = null;
+  const add = (names: string[], name: string) => { if (!names.includes(name)) names.push(name); };
+  const open = new Set(listResumableSessions(db, goalId)
+    .flatMap((entry) => entry.activeAttemptState?.challenge.targets.map((target) => target.objectiveId) ?? []));
+  // A topic can have several objectives. It still belongs under exactly one heading.
+  const standings = new Map<string, Set<"doneWithoutHelp" | "practisedWithHelp" | "inProgress" | "notStarted">>();
+  for (const { objective_id: id } of getGoalObjectives(db, goalId)) {
+    const topic = topicOf(db, id);
+    const events = getEffectiveEvidenceEventsByObjective(db, id).filter((event) => event.result !== "ungradable");
+    add(overview.topicsInPlan, topic);
+    const latest = events.at(-1)?.performed_at;
+    if (latest && (last === null || latest > last)) last = latest;
+    const returnsAt = topicReturnsAt(db, id);
+    if (returnsAt && returnsAt <= now) add(overview.readyToCheck, topic);
+    const standing = events.some((event) => event.result === "correct" && event.retrieval_valid && event.hint_level === 0)
+      ? "doneWithoutHelp" : events.length ? "practisedWithHelp" : open.has(id) ? "inProgress" : "notStarted";
+    standings.set(topic, (standings.get(topic) ?? new Set()).add(standing));
+  }
+  for (const [topic, found] of standings) {
+    overview[found.size === 1 ? [...found][0]! : "inProgress"].push(topic);
+  }
+  overview.lastStudied = last && daysAgo(last, now);
+  return overview;
+}
+
+/** Authored notes for a tracked concept. Custom concepts and mismatched subjects return null. */
+export function topicNotesFor(
+  db: Database.Database,
+  knowledgeRoot: string,
+  conceptId: string,
+): Pick<CurriculumExcerpt, "sourceRef" | "excerpt" | "keyPoints" | "pitfalls"> | null {
+  const match = findConceptSummaryById(knowledgeRoot, conceptId);
+  if (!match || getConcept(db, conceptId)?.topic_id !== match.topicId) return null;
+  const { sourceRef, excerpt, keyPoints, pitfalls } = match;
+  return { sourceRef, excerpt, keyPoints, pitfalls };
+}
+
+export interface LearningGoalLink {
+  profile: string;
+  goalId: string;
+  goalName: string;
+  topic: string;
+  standing: string;
+  /** An unfinished exercise on this topic. Help with it must be recorded first. */
+  openAttemptId?: number;
+}
+
+/** Connects an ad-hoc question to a goal that already contains the topic. */
+export function findLearningGoal(
+  db: Database.Database,
+  profile: string,
+  match: { topicId: string; conceptId: string },
+  now: string,
+): LearningGoalLink | null {
+  for (const goal of listGoals(db)) {
+    const ids = getGoalObjectives(db, goal.id).map((link) => link.objective_id)
+      .filter((id) => getLearningObjective(db, id)?.concept_id === match.conceptId);
+    const concept = ids.length ? getConcept(db, match.conceptId) : undefined;
+    if (!concept || concept.topic_id !== match.topicId) continue;
+    const { doneWithoutHelp, practisedWithHelp, inProgress, readyToCheck } = describeGoal(db, goal.id, now);
+    const standing = readyToCheck.includes(concept.title) ? "ready for a check without help"
+      : doneWithoutHelp.includes(concept.title) ? "answered without help before"
+      : practisedWithHelp.includes(concept.title) ? "practised with help so far"
+      : inProgress.includes(concept.title) ? "in progress"
+      : "in the plan, not started";
+    const open = listResumableSessions(db, goal.id).find((entry) =>
+      entry.activeAttemptState?.challenge.targets.some((target) => ids.includes(target.objectiveId)));
+    return {
+      profile, goalId: goal.id, goalName: goal.name, topic: concept.title, standing,
+      ...(open?.activeAttempt ? { openAttemptId: open.activeAttempt.id } : {}),
+    };
+  }
+  return null;
+}

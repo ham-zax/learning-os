@@ -74,7 +74,8 @@ describe("repair followed by selected transfer and scheduled retention", () => {
       vi.setSystemTime(new Date("2026-09-16T13:00:00Z"));
       // Independence requires two successful distinct frozen tasks, not one repaired answer.
       const confirmationIntent = next();
-      expect(confirmationIntent.reasonKind).toBe("due_retrieval");
+      // An hour later this is more practice, not a due review: a success is reviewed days later.
+      expect(confirmationIntent).toMatchObject({ reasonKind: "weak_capability" });
       const confirmation = open(confirmationIntent, "nested-async-call",
         "An async function calls another async function before reaching its own await. Explain which prefixes finish before control returns to the caller.");
       answer(confirmation.attemptId,

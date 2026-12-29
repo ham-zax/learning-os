@@ -423,7 +423,7 @@ export function getSessionQuestionPresentation(db: Database.Database, sessionId:
       scopeNote: question.scope_note,
       contextText: question.context_text,
       promptText: question.prompt_text,
-      markdown: `${orientation}\n\n${question.context_text}\n\n${question.prompt_text}`,
+      markdown: [orientation, ...new Set([question.context_text.trim(), question.prompt_text.trim()])].join("\n\n"),
     };
   })();
 }

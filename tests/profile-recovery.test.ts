@@ -74,7 +74,8 @@ describe("profile recovery and registry coordination", () => {
       const db = new Database(${JSON.stringify(join(dataDir, "profiles", "registry.json.lock.db"))});
       db.exec('BEGIN IMMEDIATE');
       console.log('locked');
-      setInterval(() => {}, 1000);
+      // Keep a reference: garbage collection closes an unused handle and drops its lock.
+      setInterval(() => db.open, 1000);
     `);
     children.push(holder);
     await once(holder.stdout!, "data");

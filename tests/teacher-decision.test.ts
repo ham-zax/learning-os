@@ -550,7 +550,7 @@ describe("tracked runtime teachingDecision & assistance continuity", () => {
       rationale: "Explains the stale read and lost update under READ COMMITTED.",
     }) as TrackedCallResult;
     expect(assessed.state.phase).toBe("completion");
-    expect(assessed.teachingGuidance?.situations).toEqual(["successful_feedback"]);
+    expect(assessed.teachingGuidance?.situations).toEqual(["successful_feedback", "next_step"]);
     expect(assessed.teachingDecision).toMatchObject({
       learnerState: "assisted_success",
       recommendedMove: "confirm_and_advance",
@@ -587,7 +587,7 @@ describe("tracked runtime teachingDecision & assistance continuity", () => {
 
     const assessed = await runtime.callTool("study_assess", assessArgs) as TrackedCallResult;
     expect(assessed.state.phase).toBe("completion");
-    expect(assessed.teachingGuidance?.situations).toEqual(["successful_feedback"]);
+    expect(assessed.teachingGuidance?.situations).toEqual(["successful_feedback", "next_step"]);
     expect(assessed.teachingDecision).toMatchObject({
       learnerState: "correct",
       recommendedMove: "reinforce_reasoning",
@@ -598,7 +598,7 @@ describe("tracked runtime teachingDecision & assistance continuity", () => {
     // Idempotent replay preserves the same feedback, guidance, and decision
     const replayed = await runtime.callTool("study_assess", assessArgs) as TrackedCallResult;
     expect(replayed.receipt?.replayed).toBe(true);
-    expect(replayed.teachingGuidance?.situations).toEqual(["successful_feedback"]);
+    expect(replayed.teachingGuidance?.situations).toEqual(["successful_feedback", "next_step"]);
     expect(replayed.teachingDecision).toEqual(assessed.teachingDecision);
 
     // Next challenge: ungradable assessment auto-closes with explain_limitation
@@ -625,7 +625,7 @@ describe("tracked runtime teachingDecision & assistance continuity", () => {
     };
     const ungradable = await runtime.callTool("study_assess", ungradableArgs) as TrackedCallResult;
     expect(ungradable.state.phase).toBe("completion");
-    expect(ungradable.teachingGuidance).toBeUndefined();
+    expect(ungradable.teachingGuidance?.situations).toEqual(["next_step"]);
     expect(ungradable.teachingDecision).toMatchObject({
       learnerState: "ungradable",
       recommendedMove: "explain_limitation",

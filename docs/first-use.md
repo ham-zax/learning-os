@@ -48,6 +48,8 @@ Restart the client and check that it discovers the Learning OS tools. If setup r
 
 Ask the connected teacher to explain a topic. For example, say “Explain price elasticity slowly, with one example and no quiz.” The teacher can call `teach_topic` without creating a profile or recording evidence.
 
+If the topic is already in one of your goals, the reply also names that goal and offers to practise it there. The question itself still earns no credit.
+
 The CLI can show the same tool result as JSON. It returns teaching guidance and any matching authored curriculum excerpt. The agent turns that result into a lesson.
 
 ```bash
@@ -101,6 +103,8 @@ Use the returned `goalId` to name the goal when you ask the teacher to resume. W
 learning-os study study_resume \
   '{"profile":"economics-learner","goalId":"YOUR_GOAL_ID","oneEpisode":true}'
 ```
+
+A new topic starts with teaching if it is new or rusty, or goes straight to the question if you know it. Each lesson ends with what comes next and when the topic returns. Topics practised with help come back on a later day for a short check without help. Ask “where am I?” at any time for a plain summary.
 
 ## Register a repository and capture a learning target
 

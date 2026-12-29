@@ -33,7 +33,7 @@ describe("shared teaching contract", () => {
   it("uses the authoritative packaged bytes and version", () => {
     const doc = readFileSync(new URL("../skills/learning-os-teacher/references/shared-teaching-contract.md", import.meta.url));
     expect(teachingContractSha256).toBe(createHash("sha256").update(doc).digest("hex"));
-    expect(teachingContractVersion).toBe("1.6.0");
+    expect(teachingContractVersion).toBe("1.7.0");
     const answerCoverage = getTeachingGuidance("answer_coverage").rules.join(" ");
     expect(answerCoverage).toContain("single-criterion atomic split");
     expect(answerCoverage).toContain("Never credit an undemonstrated required point");
@@ -245,16 +245,18 @@ describe("shared teaching contract", () => {
     expect(getTrackedPhaseGuidance({
       phase: "completion",
       feedback: { nextAction: "complete_feedback" },
-    })?.situations).toEqual(["successful_feedback"]);
+    })?.situations).toEqual(["successful_feedback", "next_step"]);
 
     expect(getTrackedPhaseGuidance({
       phase: "pending_attempt",
       feedback: { nextAction: "complete_feedback" },
-    })?.situations).toEqual(["successful_feedback"]);
+    })?.situations).toEqual(["successful_feedback", "next_step"]);
 
     expect(getTrackedPhaseGuidance({
       phase: "completion",
       feedback: { nextAction: "review_ungradable" },
-    })).toBeUndefined();
+    })?.situations).toEqual(["next_step"]);
+    expect(getTrackedPhaseGuidance({ phase: "no_action" })?.situations).toEqual(["next_step"]);
+    expect(getTrackedPhaseGuidance({ phase: "pending_attempt" })).toBeUndefined();
   });
 });

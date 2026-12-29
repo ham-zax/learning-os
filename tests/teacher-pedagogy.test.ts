@@ -269,6 +269,7 @@ describe("Scope 3 & 4 pedagogy, FIRe-Lite compression, and confusion-pair discri
       registerChallenge(db, {
         id: "ch-base-1",
         version: 1,
+        taskIdentity: { familyId: "base-1" },
         publicPrompt: "Explain base 1.",
         taskForm: "explanation",
         deliveryContext: "practice",
@@ -279,6 +280,7 @@ describe("Scope 3 & 4 pedagogy, FIRe-Lite compression, and confusion-pair discri
       registerChallenge(db, {
         id: "ch-base-2",
         version: 1,
+        taskIdentity: { familyId: "base-2" },
         publicPrompt: "Explain base 2.",
         taskForm: "explanation",
         deliveryContext: "practice",
@@ -331,6 +333,7 @@ describe("Scope 3 & 4 pedagogy, FIRe-Lite compression, and confusion-pair discri
       db.prepare(`UPDATE review_cards SET due_at = ? WHERE objective_id = ?`)
         .run("2026-09-08T00:00:00Z", "base:explain");
 
+      expect(kernel.getObjectiveEvidenceReceipt("base:explain").projection.readiness).toBe("independent");
       const mission = getTodayMission(db, {
         goalId: "g1",
         now: "2026-09-11T00:00:00Z",

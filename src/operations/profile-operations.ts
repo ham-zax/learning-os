@@ -13,6 +13,7 @@ import {
   type LearnerProfile,
 } from "../profile/index.js";
 import { resolveRuntimeDataDir } from "../runtime-config.js";
+import { getDueFirstChecks } from "../scheduler/first-check.js";
 import { getDueObjectives } from "../scheduler/index.js";
 
 const profileIdSchema = z.string().max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
@@ -144,7 +145,7 @@ function profileSelectionRecovery(availableProfiles: ReturnType<typeof profileCh
   };
 }
 
-function readProfile<T>(dataDir: string, profile: LearnerProfile, read: (db: Database.Database) => T): T {
+export function readProfile<T>(dataDir: string, profile: LearnerProfile, read: (db: Database.Database) => T): T {
   // The managed write opener initializes the schema, so summaries use a read-only connection.
   try {
     const db = new Database(join(dataDir, "profiles", profile.id, "tutor.db"), { readonly: true, fileMustExist: true });
@@ -162,7 +163,10 @@ function readProfile<T>(dataDir: string, profile: LearnerProfile, read: (db: Dat
 
 function summarizeGoals(db: Database.Database, profileId: string, now?: string) {
   const asOf = now === undefined ? undefined : new Date(now).toISOString();
-  const dueIds = new Set(getDueObjectives(db, { asOf }).map(objective => objective.objectiveId));
+  const dueIds = new Set([
+    ...getDueObjectives(db, { asOf }),
+    ...getDueFirstChecks(db, asOf ?? new Date().toISOString()),
+  ].map(objective => objective.objectiveId));
   const goals = listGoals(db).map(goal => {
     const { note, nextMove, parkedSessionId, updatedAt } = getGoalBookmark(db, goal.id);
     const objectives = getGoalObjectives(db, goal.id);

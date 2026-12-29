@@ -45,7 +45,8 @@ const deadlineDateOrTime = z.string().refine(
   "Expected ISO-8601 date or timestamp with offset.",
 );
 const purpose = z.enum(["interview", "role_readiness", "long_term_mastery"]);
-const experienceDepth = z.enum(["none", "exposed", "working", "deep"]);
+const experienceDepth = z.enum(["none", "exposed", "working", "deep"])
+  .describe("none: new to it, or wants the basics; taught first. Any other value: the learner tries a question before any teaching.");
 const areaFields = {
   label: nonBlank,
   topicId: nonBlank.optional(),
@@ -120,15 +121,19 @@ const proposalFields = {
 export const OnboardingProposeInputSchema = z.strictObject({
   ...proposalFields,
   target: OnboardingTargetProfileSchema.optional(),
+  buildsOn: z.array(z.strictObject({ topic: nonBlank, needs: z.array(nonBlank).min(1) })).optional()
+    .describe("Study order for topics outside the library: which topics each one needs first, by the names used in intake. Library topics already have an order."),
   now: timestamp.optional(),
 });
 
+/** The token names the proposal the learner approved, so nothing else is needed. */
 export const OnboardingConfirmInputSchema = z.strictObject({
   ...proposalFields,
+  intake: OnboardingIntakeSchema.optional(),
   confirmationToken: z.string().regex(/^[a-f0-9]{64}$/i),
   confirmed: z.boolean(),
-  planningNow: timestamp,
-  target: OnboardingTargetProfileSchema,
+  planningNow: timestamp.optional(),
+  target: OnboardingTargetProfileSchema.optional(),
   selectProfile: z.boolean().optional(),
   confirmedAt: timestamp.optional(),
 });
@@ -139,6 +144,31 @@ export type OnboardingConfirmInput = z.infer<typeof OnboardingConfirmInputSchema
 
 type NormalizedIntake = ReturnType<typeof normalizeOnboardingIntake>;
 type Activation = ReturnType<typeof buildOnboardingActivation>;
+
+const AREA_LISTS = ["stack", "mustCover", "weakAreas", "strengths", "existingExperience", "currentStudyPlan", "exclusions", "depriorities"];
+const asArea = (value: unknown) => typeof value === "string" ? { label: value } : value;
+
+/** Accept a bare topic name where a { label } is expected. */
+export function expandAreaNames(raw: unknown): unknown {
+  const input = raw as { intake?: Record<string, unknown> } | null | undefined;
+  if (typeof input?.intake !== "object" || input.intake === null) return raw;
+  const intake = { ...input.intake };
+  for (const key of AREA_LISTS) {
+    if (Array.isArray(intake[key])) intake[key] = (intake[key] as unknown[]).map(asArea);
+  }
+  if (Array.isArray(intake.sourceClaims)) {
+    intake.sourceClaims = intake.sourceClaims.map((claim: unknown) =>
+      typeof claim === "object" && claim !== null && "area" in claim ? { ...claim, area: asArea(claim.area) } : claim);
+  }
+  return { ...input, intake };
+}
+
+function levelUnknown(intake: OnboardingProposeInput["intake"]): boolean {
+  return ![intake.strengths, intake.weakAreas, intake.existingExperience].some((items) => items?.length) &&
+    !intake.sourceClaims?.some(({ kind }) => kind === "experience" || kind === "strength" || kind === "weakness");
+}
+
+const MAX_PENDING_PROPOSALS = 20;
 
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => {
@@ -203,7 +233,59 @@ function materializeMissing(
       needs.push(blockingNeed("concept_scope", coverage.label, error.message));
     }
   }
+  applyStudyOrder(input.buildsOn ?? [], missingConcepts, proposal, catalog, needs);
   return missingConcepts.sort((left, right) => left.coverageKey.localeCompare(right.coverageKey));
+}
+
+/** Record which topics a custom topic needs first, so the foundation is taught first. */
+function applyStudyOrder(
+  order: NonNullable<OnboardingProposeInput["buildsOn"]>,
+  missingConcepts: MissingConceptMaterialization[],
+  proposal: OnboardingProposal,
+  catalog: KnowledgeCatalog,
+  needs: InformationNeed[],
+): void {
+  const reject = (subject: string, reason: string) => needs.push(blockingNeed("concept_scope", subject, reason));
+  const custom = new Map(missingConcepts.map((concept) => [concept.conceptId, concept]));
+  const customNamed = (name: string) =>
+    missingConcepts.find((concept) => [concept.title, concept.conceptId].some((value) => normalizeAreaKey(value) === normalizeAreaKey(name)));
+  const libraryNamed = (name: string) => {
+    const key = normalizeAreaKey(name);
+    const planned = proposal.coverage.find((item) => item.conceptId && item.disposition === "include" && normalizeAreaKey(item.label) === key)?.conceptId;
+    return planned ?? catalog.topics.flatMap((topic) => topic.concepts)
+      .find((concept) => concept.conceptId === key || normalizeAreaKey(concept.title) === key)?.conceptId;
+  };
+  for (const { topic, needs: names } of order) {
+    const dependent = customNamed(topic);
+    if (!dependent) {
+      reject(topic, "buildsOn can only order topics in this plan that are outside the library. Use the name from intake, or leave this one out.");
+      continue;
+    }
+    const prerequisites = new Set(dependent.prerequisites);
+    for (const name of names) {
+      const conceptId = customNamed(name)?.conceptId ?? libraryNamed(name);
+      if (conceptId) prerequisites.add(conceptId);
+      else reject(name, `${topic} builds on ${name}, but ${name} is not in the plan. Add it to mustCover or remove it from buildsOn.`);
+    }
+    dependent.prerequisites = [...prerequisites].sort();
+  }
+  const needsItself = (conceptId: string) => {
+    const seen = new Set<string>();
+    const queue = [...(custom.get(conceptId)?.prerequisites ?? [])];
+    for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
+      if (id === conceptId) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      queue.push(...(custom.get(id)?.prerequisites ?? []));
+    }
+    return false;
+  };
+  const circular = missingConcepts.filter((concept) => needsItself(concept.conceptId)).map((concept) => concept.title);
+  if (circular.length > 0) reject(circular.join(", "), "These topics need each other first, so none could start. Remove one direction from buildsOn.");
+}
+
+function orderUnknown(missingConcepts: readonly MissingConceptMaterialization[]): boolean {
+  return missingConcepts.length > 1 && missingConcepts.every((concept) => !concept.prerequisites?.length);
 }
 
 function prepareProposal(input: OnboardingProposeInput, catalog: KnowledgeCatalog) {
@@ -308,9 +390,23 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
   dataDir: string; knowledgeRoot: string; beforeApply?: () => void;
 }) {
   const profileStore = { dataDir };
+  // Proposals shown by this process, kept in memory until confirmed. Nothing is saved before approval.
+  const pending = new Map<string, Pick<OnboardingConfirmInput, "intake" | "topic" | "missingConcepts" | "planningNow" | "target">>();
+
+  function approvedProposal(input: OnboardingConfirmInput) {
+    const { intake, planningNow, target } = input;
+    if (intake && planningNow && target) return { ...input, intake, planningNow, target };
+    const shown = pending.get(input.confirmationToken.toLowerCase());
+    if (!shown?.intake || !shown.planningNow || !shown.target) {
+      throw new OperationError("PROPOSAL_NOT_FOUND", "This proposal is no longer available. Nothing was saved.", false, {
+        recovery: "Call study_onboard(action='propose') again with the same details, then confirm with the new confirmationToken. Ask the learner again only if the plan changed.",
+      });
+    }
+    return { ...input, ...shown, intake: shown.intake, planningNow: shown.planningNow, target: shown.target };
+  }
 
   function propose(raw: unknown) {
-    const input = parseRequestInput(OnboardingProposeInputSchema, raw, { label: "onboarding proposal" });
+    const input = parseRequestInput(OnboardingProposeInputSchema, expandAreaNames(raw), { label: "onboarding proposal" });
     const prepared = prepareProposal(input, loadKnowledgeCatalog(knowledgeRoot));
     const result = {
       proposal: prepared.preview,
@@ -319,11 +415,21 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
       missingConcepts: prepared.missingConcepts,
     };
     if (prepared.status === "collecting") return { ...result, status: prepared.status };
+    if (pending.size >= MAX_PENDING_PROPOSALS) pending.delete(pending.keys().next().value!);
+    pending.set(prepared.confirmationToken, {
+      intake: input.intake, topic: input.topic,
+      missingConcepts: prepared.missingConcepts.map(({ prerequisites, tags, ...concept }) => ({
+        ...concept, ...(prerequisites ? { prerequisites: [...prerequisites] } : {}), ...(tags ? { tags: [...tags] } : {}),
+      })),
+      planningNow: prepared.planningNow, target: prepared.target,
+    });
     return {
       ...result,
       status: prepared.status,
       confirmationToken: prepared.confirmationToken,
-      confirmationGuidance: "Present this proposal and wait for explicit learner approval before calling study_onboard(action='confirm', confirmed=true).",
+      ...(levelUnknown(input.intake) ? { levelGuidance: "The plan does not know the learner's level. Unless they have said, ask in one question how well they know these topics before you present it. If they know some well, propose again with those in strengths. If they are new to some or want the basics, use existingExperience with depth none, so those are taught first." } : {}),
+      ...(orderUnknown(prepared.missingConcepts) ? { orderGuidance: "These topics are outside the library, so the plan does not know their order. If one builds on another, propose again with buildsOn so the foundation comes first." } : {}),
+      confirmationGuidance: "Present this proposal in plain words and wait for explicit learner approval. Then call study_onboard with only action='confirm', confirmed=true and confirmationToken. If the learner changes anything, propose again.",
     };
   }
 
@@ -331,7 +437,9 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
     if (typeof raw !== "object" || raw === null || !("confirmed" in raw) || raw.confirmed !== true) {
       throw new OperationError("CONFIRMATION_REQUIRED", "Confirm the current onboarding proposal before provisioning.");
     }
-    const input = parseRequestInput(OnboardingConfirmInputSchema, raw, { label: "onboarding confirmation" });
+    const input = approvedProposal(
+      parseRequestInput(OnboardingConfirmInputSchema, expandAreaNames(raw), { label: "onboarding confirmation" }),
+    );
     const catalog = loadKnowledgeCatalog(knowledgeRoot);
     const prepared = prepareProposal({ ...input, now: input.planningNow }, catalog);
     if (prepared.status !== "ready_for_confirmation") {
@@ -340,7 +448,9 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
       });
     }
     if (prepared.confirmationToken !== input.confirmationToken) {
-      throw new OperationError("STALE_PROPOSAL", "The onboarding proposal or curriculum catalog changed since confirmation was requested. Generate a fresh proposal and re-confirm.");
+      throw new OperationError("STALE_PROPOSAL", "The onboarding proposal or curriculum catalog changed since confirmation was requested. Generate a fresh proposal and re-confirm.", false, {
+        recovery: "If the learner approved the proposal you showed, confirm with only confirmationToken and confirmed=true. If the plan changed, propose again.",
+      });
     }
     const { activation, profileId, proposal } = prepared;
     const goalId = confirmedGoalId(proposal, prepared.confirmationToken);

@@ -1,3 +1,4 @@
+import { getFirstCheck, type FirstCheck } from "../scheduler/first-check.js";
 import type Database from "better-sqlite3";
 import type {
   Novelty,
@@ -75,6 +76,8 @@ type ObjectiveState = {
   recentFailure: boolean;
   lastEventSeq: number;
   dueAt: string | null;
+  /** Practised only with help so far; dueAt is then the first unaided check. */
+  firstCheck: FirstCheck | null;
 };
 
 type WeaknessRow = {
@@ -161,6 +164,7 @@ function loadObjectiveState(
     throw new Error(`Selection objective not found or missing projection: ${objectiveId}`);
   }
 
+  const firstCheck = getFirstCheck(db, objectiveId);
   return {
     objectiveId: row.objective_id,
     conceptId: row.concept_id,
@@ -172,7 +176,8 @@ function loadObjectiveState(
     blockingMisconceptionCount: row.blocking_misconception_count,
     recentFailure: row.recent_failure === 1,
     lastEventSeq: row.last_event_seq,
-    dueAt: row.due_at,
+    dueAt: row.due_at ?? firstCheck?.checkAt ?? null,
+    firstCheck,
   };
 }
 
@@ -251,28 +256,57 @@ function loadRecentChallengeHistory(
   }));
 }
 
+/**
+ * A prerequisite that was taught and then answered correctly opens the next topic.
+ * Its unaided check still returns on a later day, and a failed check blocks again.
+ */
+export function taughtPrerequisiteCounts(
+  db: Database.Database,
+  objectiveId: string,
+  minimumReadiness: Readiness,
+): boolean {
+  return READINESS_RANK[minimumReadiness] <= READINESS_RANK.guided &&
+    getFirstCheck(db, objectiveId)?.succeeded === true;
+}
+
+function offerableConcepts(db: Database.Database, input: ChallengeSelectionInput): Set<string> {
+  const inGoal = db.prepare(
+    `SELECT objective.concept_id FROM goal_objectives link
+     JOIN learning_objectives objective ON objective.id = link.objective_id
+     WHERE link.goal_id = ? AND link.is_active = 1`,
+  ).all(input.goalId) as Array<{ concept_id: string }>;
+  const conceptOf = db.prepare(`SELECT concept_id FROM learning_objectives WHERE id = ?`);
+  const candidates = input.candidates.map(({ objectiveId }) => conceptOf.get(objectiveId) as { concept_id: string } | undefined);
+  return new Set([...inGoal, ...candidates].flatMap((row) => row ? [row.concept_id] : []));
+}
+
 function prerequisiteBlockers(
   db: Database.Database,
   state: ObjectiveState,
   input: ChallengeSelectionInput,
+  offerable: ReadonlySet<string>,
 ): string[] {
   const blockers: string[] = [];
   for (const prerequisiteId of state.prerequisites) {
+    // Waiting only makes sense for something this plan can teach. Otherwise the topic would
+    // stay closed for good, so its own lesson covers the missing basics instead.
+    if (!offerable.has(prerequisiteId)) continue;
     if (input.prerequisitePolicy.allowAnyQualifyingCapability) {
       const rows = db
         .prepare(
-          `SELECT objective.capability_id, projection.readiness
+          `SELECT objective.id, objective.capability_id, projection.readiness
            FROM learning_objectives objective
            JOIN objective_projections projection ON projection.objective_id = objective.id
            WHERE objective.concept_id = ?`,
         )
-        .all(prerequisiteId) as Array<{ capability_id: string; readiness: Readiness }>;
+        .all(prerequisiteId) as Array<{ id: string; capability_id: string; readiness: Readiness }>;
 
       if (
         rows.some(
           (candidate) =>
             READINESS_RANK[candidate.readiness] >=
-            READINESS_RANK[input.prerequisitePolicy.minimumReadiness],
+              READINESS_RANK[input.prerequisitePolicy.minimumReadiness] ||
+            taughtPrerequisiteCounts(db, candidate.id, input.prerequisitePolicy.minimumReadiness),
         )
       ) {
         continue;
@@ -295,14 +329,14 @@ function prerequisiteBlockers(
 
     const row = db
       .prepare(
-        `SELECT projection.readiness
+        `SELECT objective.id, projection.readiness
          FROM learning_objectives objective
          JOIN objective_projections projection ON projection.objective_id = objective.id
          WHERE objective.concept_id = ?
            AND objective.capability_id = ?`,
       )
       .get(prerequisiteId, input.prerequisitePolicy.capabilityId) as
-      | { readiness: Readiness }
+      | { id: string; readiness: Readiness }
       | undefined;
 
     if (!row) {
@@ -314,7 +348,8 @@ function prerequisiteBlockers(
 
     if (
       READINESS_RANK[row.readiness] <
-      READINESS_RANK[input.prerequisitePolicy.minimumReadiness]
+        READINESS_RANK[input.prerequisitePolicy.minimumReadiness] &&
+      !taughtPrerequisiteCounts(db, row.id, input.prerequisitePolicy.minimumReadiness)
     ) {
       blockers.push(
         `Prerequisite ${prerequisiteId}:${input.prerequisitePolicy.capabilityId} readiness ${row.readiness} is below ${input.prerequisitePolicy.minimumReadiness}.`,
@@ -557,7 +592,9 @@ function reasonFor(
   if (evaluation.isDue) {
     return {
       kind: "due_retrieval",
-      text: `Due retrieval for ${evaluation.state.conceptTitle}:${evaluation.state.capabilityId}.`,
+      text: evaluation.state.firstCheck
+        ? `First unaided check of ${evaluation.state.conceptTitle}:${evaluation.state.capabilityId} after assisted practice.`
+        : `Due retrieval for ${evaluation.state.conceptTitle}:${evaluation.state.capabilityId}.`,
     };
   }
 
@@ -663,8 +700,9 @@ function intentFor(
   } else if (evaluation.transferNeeded) {
     novelty = "transfer";
   } else if (rotatedTaskForm ||
-      (evaluation.history.length > 0 && (evaluation.state.recentFailure || evaluation.activeWeakness !== null))) {
-    // A repair follow-up must test the mechanism beyond the just-rehearsed surface.
+      (evaluation.history.length > 0 && (evaluation.state.recentFailure || evaluation.activeWeakness !== null ||
+        evaluation.state.firstCheck !== null))) {
+    // A repair follow-up or first unaided check must test the mechanism beyond the just-rehearsed surface.
     // This changes authoring requirements, never the FSRS due time or transfer eligibility.
     novelty = "variant";
   }
@@ -712,12 +750,13 @@ export function selectNextChallenge(
 ): ChallengeSelectionResult {
   validateInput(input);
   const now = normalizeNow(input.now);
+  const offerable = offerableConcepts(db, input);
   const eligible: CandidateEvaluation[] = [];
   const blocked: BlockedSelectionCandidate[] = [];
 
   for (const candidate of input.candidates) {
     const evaluation = evaluateCandidate(db, candidate, input, now);
-    const blockers = prerequisiteBlockers(db, evaluation.state, input);
+    const blockers = prerequisiteBlockers(db, evaluation.state, input, offerable);
     if (blockers.length > 0) {
       blocked.push({
         objectiveId: evaluation.state.objectiveId,

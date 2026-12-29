@@ -207,7 +207,8 @@ export function planInformationNeeds(
   }
 
   for (const claim of jdRequirements) {
-    if (claim.importance === "supporting") continue;
+    // A topic the learner asked for works like mustCover: its level is asked once, without blocking the plan.
+    if (claim.importance === "supporting" || claim.source === "user_statement") continue;
     if (!hasLearnerSignal(intake, catalog, claim.area)) {
       addNeed(needs, {
         code: "experience_depth",

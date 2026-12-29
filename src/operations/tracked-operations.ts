@@ -296,8 +296,18 @@ const anchorSchema = z.object({
   maxRevisionSeq: z.number().int().nonnegative().optional(),
 }).passthrough();
 
+/** Next step for codes that are otherwise raised without an explanation. */
+const DEFAULT_RECOVERY: Record<string, string> = {
+  STALE_INTENT: "The plan changed since this recommendation. Call study_resume again and use its new intentBinding.",
+  BINDING_CONFLICT: "This recommendation already opened a different task. Call study_resume to continue the saved one.",
+  INTENT_MISMATCH: "Call study_resume again, then pass its intentBinding, profile and goalId unchanged.",
+  ATTEMPT_MISMATCH: "Call study_resume and use the attemptId, profile and goalId it returns.",
+  INVALID_PHASE: "Call study_resume to see what this exercise is waiting for.",
+};
+
 function fail(code: string, message?: string, details?: Record<string, unknown>): never {
-  throw new OperationError(code, message ?? code, false, details);
+  const recovery = DEFAULT_RECOVERY[code];
+  throw new OperationError(code, message ?? code, false, recovery ? { recovery, ...details } : details);
 }
 
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
@@ -751,7 +761,6 @@ export function createTrackedOperations({
       assertContinuationAllowsOpen(kernel, intent.goalId, effective.resumeParked);
       if ((anchor.rejectedAttemptId !== null && !getChallengeAttemptDisposition(db, anchor.rejectedAttemptId)) ||
           anchor.state !== bindingAnchor(db, kernel, intent.goalId, anchor.rejectedAttemptId).state) fail("STALE_INTENT");
-      if (input.minutes !== undefined && input.minutes !== effective.minutes) fail("INTENT_MISMATCH");
       if (preference === "conversation_only" && (challengeSpec.taskForm === "implementation" || challengeSpec.verification.required)) fail("PRACTICAL_WORK_DEFERRED", "Practical work is deferred for this session.", {
         preference, recovery: "Ask the learner to change the practical-work choice, or author a discussion-only challenge. Zero writes occurred.",
       });

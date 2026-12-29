@@ -15,9 +15,9 @@ import {
   listGoals,
 } from "./db/database.js";
 import { goalProgress } from "./progress.js";
-import { OperationError } from "./errors.js";
+import { formatZodValidationIssues, OperationError } from "./errors.js";
 import { getWeaknessProjections } from "./kernel/evidence.js";
-import { getObjectiveProjection, listResumableSessions } from "./kernel/foundation.js";
+import { getLearningObjective, getObjectiveProjection, listResumableSessions } from "./kernel/foundation.js";
 import {
   buildPublicToolCatalog,
   PUBLIC_TOOL_SCHEMAS,
@@ -25,9 +25,10 @@ import {
   type PublicToolName,
 } from "./mcp/catalog.js";
 import { createIntentStore } from "./operations/intent-store.js";
-import { createOnboardingOperations } from "./operations/onboarding.js";
+import { createOnboardingOperations, expandAreaNames } from "./operations/onboarding.js";
 import {
   createProfileOperations,
+  readProfile,
   ProfileSelectInputSchema,
   resolveManagedGoalOrThrow,
   resolveManagedProfileOrThrow,
@@ -60,9 +61,21 @@ import {
   type ReposConfig,
 } from "./runtime-config.js";
 import { resolveRuntimeIdentity } from "./runtime-identity.js";
+import {
+  describeGoal,
+  describeNextStep,
+  explainWhyNow,
+  findLearningGoal,
+  levelHint,
+  lastLessonOn,
+  topicNotesFor,
+  topicReturnsAt,
+} from "./learner-view.js";
+import { getDueFirstChecks } from "./scheduler/first-check.js";
 import { getDueObjectives } from "./scheduler/index.js";
 import { deriveTeachingDecision } from "./teacher-decision.js";
 import {
+  getTeachingContractSlice,
   getTrackedPhaseGuidance,
   teachingContractSha256,
   teachingContractVersion,
@@ -147,6 +160,19 @@ function withTrackedTeaching<T extends { state?: TrackedSessionState | null }>(
     ...(guidance ? { teachingGuidance: guidance } : {}),
     ...(decision ? { teachingDecision: decision } : {}),
   };
+}
+
+function objectiveOfAttempt(db: Database.Database, attemptId: number | null): string | null {
+  if (attemptId === null) return null;
+  const row = db.prepare(`SELECT target.objective_id FROM attempts attempt
+    JOIN challenge_targets target ON target.challenge_id = attempt.challenge_id AND target.version = attempt.challenge_version
+    WHERE attempt.id = ? ORDER BY target.position LIMIT 1`).get(attemptId) as { objective_id: string } | undefined;
+  return row?.objective_id ?? null;
+}
+
+function conceptOfAttempt(db: Database.Database, attemptId: number | null): string | null {
+  const objectiveId = objectiveOfAttempt(db, attemptId);
+  return objectiveId === null ? null : getLearningObjective(db, objectiveId)?.concept_id ?? null;
 }
 
 function parseNoteScope(scopeKind: string | undefined, scopeId: string | undefined): RevisionNoteScope {
@@ -318,6 +344,51 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     return { ...args, profile: defaultProfile };
   }
 
+  /** Adds what the learner should hear: why this now, and what comes next. */
+  function withLearnerView<T extends { state?: TrackedSessionState | null }>(result: T, options: { resumed?: boolean; now?: string } = {}) {
+    const state = result.state;
+    if (!state) return result;
+    const now = options.now ?? new Date().toISOString();
+    return withProfile(state.profile, (db, profile, kernel) => {
+      const conceptId = state.phase === "recommendation" ? state.intent.conceptId
+        : state.phase === "feedback_repair" ||
+          (state.phase === "awaiting_response" && options.resumed && state.pedagogy?.stage === "worked_example")
+          ? conceptOfAttempt(db, state.attemptId) : null;
+      const topicNotes = conceptId ? topicNotesFor(db, knowledgeRoot, conceptId) : null;
+      const lastLesson = state.phase === "recommendation" ? lastLessonOn(db, state.intent.objectiveId, now) : null;
+      const stage = state.phase === "recommendation" || state.phase === "awaiting_response" ? state.pedagogy?.stage : null;
+      const learnerLevel = stage === "worked_example" ? levelHint(db, state.goalId) : null;
+      const finished = state.phase === "completion" || state.phase === "no_action" ||
+        (state.phase === "pending_attempt" && state.feedback?.nextAction === "complete_feedback");
+      const objectiveId = finished ? objectiveOfAttempt(db, state.attemptId) : null;
+      return {
+        ...result,
+        ...(state.phase === "recommendation" ? { whyNow: explainWhyNow(db, state.intent, now) } : {}),
+        ...(learnerLevel ? { learnerLevel } : {}),
+        ...(lastLesson ? { lastLesson } : {}),
+        ...(topicNotes ? { topicNotes } : {}),
+        ...(finished ? {
+          nextStep: {
+            ...(objectiveId ? { thisTopicReturns: topicReturnsAt(db, objectiveId) } : {}),
+            ...describeNextStep(db, kernel.getStudyContinuation({ goalId: state.goalId, oneEpisode: true, now }),
+              { profile, goalId: state.goalId, now }),
+          },
+        } : {}),
+      };
+    });
+  }
+
+  /** Links an ad-hoc question to the learner's own goal. Teaching works the same without one. */
+  function learningGoalFor(match: { topicId: string; conceptId: string } | null | undefined) {
+    if (!match) return null;
+    try {
+      const profile = resolveManagedProfileOrThrow(defaultProfile, dataDir);
+      return readProfile(dataDir, profile, db => findLearningGoal(db, profile.id, match, new Date().toISOString()));
+    } catch {
+      return null;
+    }
+  }
+
   function handleStudyStatus(rawArgs: ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_status.parse>): Record<string, unknown> {
     const nowMs = rawArgs.now === undefined ? Date.now() : Date.parse(rawArgs.now);
     if (!Number.isFinite(nowMs)) {
@@ -338,8 +409,15 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         if (!goal) throw new OperationError("GOAL_SELECTION_REQUIRED", "Select one goalId for a progress report.");
         const progress = db.transaction(() => goalProgress(db, goal, now))();
         return {
-          profile: profileId, asOf: now, progress,
-          guidance: "Summarize independent work, assistance and due reviews separately. Untested retention is unknown. A due date alone does not show forgetting.",
+          profile: profileId, asOf: now,
+          summary: describeGoal(db, goal.id, now),
+          nextStep: describeNextStep(db, kernel.getStudyContinuation({ goalId: goal.id, oneEpisode: true, now }),
+            { profile: profileId, goalId: goal.id, now }),
+          guidance: [
+            ...getTeachingContractSlice("progress_answer"),
+            "Speak from summary and nextStep. The progress field is reference data for a specific question. Untested retention is unknown. A due date alone does not show forgetting.",
+          ],
+          progress,
         };
       }
 
@@ -355,7 +433,9 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
       const activeObjectives = goal ? kernel.getGoalObjectives(goal.id) : undefined;
       const objectiveIds = activeObjectives?.map(objective => objective.objective_id);
       const membership = objectiveIds && new Set(objectiveIds);
-      const due = getDueObjectives(db, { asOf: now }).filter(item => !membership || membership.has(item.objectiveId));
+      const inScope = (item: { objectiveId: string }) => !membership || membership.has(item.objectiveId);
+      const due = getDueObjectives(db, { asOf: now }).filter(inScope);
+      const firstChecks = getDueFirstChecks(db, now).filter(inScope);
       let goalSummary: Record<string, unknown> | null = null;
       const activeWeaknesses: ReturnType<typeof getWeaknessProjections> = [];
       if (goal && activeObjectives) {
@@ -376,6 +456,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
           name: goal.name,
           purpose: goal.purpose,
           minutesPerDay: goal.minutes_per_day,
+          ...describeGoal(db, goal.id, now),
           totalActiveObjectives: activeObjectives.length,
           byReadiness,
           bookmark: getGoalBookmark(db, goal.id) ?? null,
@@ -396,7 +477,13 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
           activeAttemptId: r.activeAttempt?.id ?? null,
           isParked: parkedSessionFor(r.session.goal_id) === r.session.id,
         })),
-        dueCount: due.length,
+        ...(goal ? {
+          nextStep: describeNextStep(db, kernel.getStudyContinuation({ goalId: goal.id, oneEpisode: true, now }),
+            { profile: profileId, goalId: goal.id, now }),
+        } : {}),
+        guidance: getTeachingContractSlice("progress_answer"),
+        dueCount: due.length + firstChecks.length,
+        firstUnaidedChecks: firstChecks.slice(0, 15).map(({ objectiveId, conceptTitle, checkAt }) => ({ objectiveId, conceptTitle, dueAt: checkAt })),
         dueObjectives: due.slice(0, 15).map(item => ({
           objectiveId: item.objectiveId,
           conceptTitle: item.conceptTitle,
@@ -484,7 +571,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
 
   async function dispatch(name: PublicToolName, rawArgs: unknown): Promise<Record<string, unknown>> {
     const schema = PUBLIC_TOOL_SCHEMAS[name];
-    const parsed = schema.safeParse(rawArgs ?? {});
+    const parsed = schema.safeParse(name === "study_onboard" ? expandAreaNames(rawArgs ?? {}) : rawArgs ?? {});
     if (!parsed.success) {
       if (
         (name === "study_onboard" || name === "study_capture") &&
@@ -502,12 +589,22 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
             : "Confirm the repository capture before writing it to a profile.",
         );
       }
-      throw new OperationError("INVALID_ARGUMENT", `Invalid arguments for ${name}.`);
+      const issues = formatZodValidationIssues(parsed.error, rawArgs);
+      const summary = issues.slice(0, 3).map(issue => `${issue.path}: ${issue.message}`).join(" ");
+      throw new OperationError("INVALID_ARGUMENT", `Invalid arguments for ${name}. ${summary}`.trim(), false, { issues: issues.slice(0, 10) });
     }
 
     switch (name) {
-      case "teach_topic":
-        return universal.teachTopic(parsed.data) as unknown as Record<string, unknown>;
+      case "teach_topic": {
+        const result = universal.teachTopic(parsed.data) as unknown as Record<string, unknown>;
+        const learningGoal = learningGoalFor(result.curriculumMatch as { topicId: string; conceptId: string } | null | undefined);
+        if (!learningGoal) return result;
+        const directive = result.teachingDirective;
+        return {
+          ...result, learningGoal,
+          ...(Array.isArray(directive) ? { teachingDirective: [...directive, ...getTeachingContractSlice("adhoc_learning_goal")] } : {}),
+        };
+      }
 
       case "teach_codebase":
         return (await universal.teachCodebase(parsed.data)) as unknown as Record<string, unknown>;
@@ -556,13 +653,13 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
           ...(deliveryContext !== undefined ? { mainDeliveryContext: deliveryContext } : {}),
           autoOpenCalibrated: args.autoOpenCalibrated ?? true,
         });
-        return withTrackedTeaching(result, { resumed: true });
+        return withLearnerView(withTrackedTeaching(result, { resumed: true }), { resumed: true, now: args.now });
       }
 
       case "study_open": {
         const args = withDefaultProfile(parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_open.parse>);
         const result = tracked.open(args);
-        return withTrackedTeaching(result);
+        return withLearnerView(withTrackedTeaching(result));
       }
 
       case "study_respond": {
@@ -616,7 +713,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         const args = parsed.data as ReturnType<typeof PUBLIC_TOOL_SCHEMAS.study_assess.parse>;
         const result = tracked.assess(args);
         const confidence = result.receipt.confidenceGuidance as ConfidenceFeedbackDirective | undefined;
-        return withTrackedTeaching(result, { confidence });
+        return withLearnerView(withTrackedTeaching(result, { confidence }));
       }
 
       case "study_assist": {
@@ -656,9 +753,9 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         const result = action === "repair" ? tracked.recordRepair(input)
           : action === "reconstruct" ? tracked.recordReconstruction(input)
           : tracked.closeFeedback(input);
-        return withTrackedTeaching(result, {
+        return withLearnerView(withTrackedTeaching(result, {
           reconstructionOutcome: args.action === "reconstruct" ? args.outcome : undefined,
-        });
+        }));
       }
 
       case "study_lifecycle": {
