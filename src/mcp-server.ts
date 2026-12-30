@@ -11,7 +11,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { OperationError, serializeOperationError } from "./errors.js";
 import {
-  createLearningOsRuntime,
+  catalogSetting, createLearningOsRuntime,
   type LearningOsRuntime,
   type LearningOsRuntimeOptions,
 } from "./runtime.js";
@@ -114,7 +114,7 @@ export async function handleJsonRpcMessage(
             name: "learning-os",
             version: runtime.version,
           },
-          instructions: SERVER_INSTRUCTIONS,
+          instructions: runtime.instructions ?? SERVER_INSTRUCTIONS,
         },
       };
     }
@@ -177,13 +177,13 @@ export async function handleJsonRpcMessage(
       return {
         jsonrpc: "2.0",
         id,
-        error: { code: -32601, message: `Method not found: ${method}` },
+        error: { code: -32601, message: runtime.instructions ? "Method not found." : `Method not found: ${method}` },
       };
   }
 }
 
 export function startStdioServer(options: LearningOsRuntimeOptions = {}): { close: () => void } {
-  const runtime = createLearningOsRuntime({ deferTrackedStartup: true, ...options });
+  const runtime = createLearningOsRuntime({ catalog: catalogSetting((options.env ?? process.env).LEARNING_OS_MCP_CATALOG), deferTrackedStartup: true, ...options });
   const rl = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,

@@ -1,0 +1,430 @@
+import { execFileSync } from "node:child_process";
+import { backupLearnerStore, restoreLearnerStore } from "../src/profile/index.js";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { privateStore } from "../src/learner/private-store.js";
+import { afterEach, expect, it } from "vitest";
+import { mkdtempSync, rmSync, existsSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
+import type { Server } from "node:http";
+import { request } from "node:http";
+import Database from "better-sqlite3";
+import { createLearningOsHttpServer, createHostedListeners } from "../src/mcp-http.js";
+
+const bearerToken = "synthetic-key-used-only-in-test";
+const roots: string[] = [];
+const servers = new Set<Server>();
+const old = /study_(onboard|capture|resume|profile|open|respond|assess|assist|repair|settings|notes|status|lifecycle)|teach_(topic|codebase)/;
+async function listen(server: Server) {
+  servers.add(server);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw Error("No test address");
+  return "http://127.0.0.1:" + address.port;
+}
+async function close(server: Server) {
+  server.close();
+  await once(server, "close");
+  servers.delete(server);
+}
+afterEach(async () => {
+  await Promise.all(Array.from(servers, close));
+  for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true });
+});
+function temp() {
+  const dir = mkdtempSync(join(tmpdir(), "learner-test-"));
+  roots.push(dir);
+  return dir;
+}
+const headers = { authorization: "Bearer " + bearerToken, "content-type": "application/json", accept: "application/json" };
+function body(method: string, params: object) {
+  return JSON.stringify({ jsonrpc: "2.0", method, params, id: 1 });
+}
+async function rpc(url: string, method: string, params = {}) {
+  const response = await fetch(url, { method: "POST", headers, body: body(method, params) });
+  expect(response.status).toBe(200);
+  return (await response.json()).result;
+}
+function client(url: string) {
+  return async (name: string, args: object = {}, error = false) => {
+    const result = await rpc(url, "tools/call", { name, arguments: args });
+    const content = result.content[0].text;
+    expect(content).not.toMatch(old);
+    expect(!!result.isError, content.slice(0, 360)).toBe(error);
+    return JSON.parse(content);
+  };
+}
+const task = { task: "How do more nodes help?", criteria: ["private-requirement", "throughput"] };
+const assessment = { result: "correct", metCriteria: [1, 2], reason: "Covers both." };
+const answer = "  More nodes share load.\nThroughput increases.  ";
+async function fixture(repos = {}, dataDir = temp(), knowledgeRoot?: string) {
+  let server: Server;
+  let url: string;
+  async function restart() {
+    if (server) await close(server);
+    server = createLearningOsHttpServer({ bearerToken, runtimeOptions: { catalog: "learner", dataDir, knowledgeRoot, reposConfig: { repos } } });
+    url = await listen(server) + "/mcp";
+  }
+  await restart();
+  const call: ReturnType<typeof client> = (...args) => client(url)(...args);
+  const plan = (learner = "Ada") => call("plan", { learner, topic: "Caching fundamentals", goal: "Scale", minutesPerDay: 20 });
+  async function open(learner = "Ada", lesson?: string) {
+    const { planToken } = await plan(learner);
+    await call("confirm_plan", { planToken, learnerApproved: true });
+    const next = await call("next_lesson", { learner });
+    const start = { lessonToken: next.lessonToken, ...task, lesson };
+    const opened = await call("start_lesson", start);
+    expect(JSON.stringify(opened)).not.toContain("private-requirement");
+    return { opened, start, lessonToken: opened.lessonToken };
+  }
+  function rows(table = "attempt_subquestions", learner = "ada") {
+    const db = new Database(join(dataDir, "profiles", learner, "tutor.db"), { readonly: true });
+    try { return db.prepare("SELECT * FROM " + table).all() as Record<string, unknown>[]; }
+    finally { db.close(); }
+  }
+  return { dataDir, restart, call, plan, open, rows, url: () => url, stop: () => close(server) };
+}
+
+it("persists only private drafts before approval and resumes across every restart", async () => {
+  const { call, dataDir, restart, rows, plan } = await fixture();
+  for (const topic of ["Distributed systems", "SQL"]) {
+    const choice = await call("plan", { topic });
+    expect(choice.choices.length).toBeGreaterThan(1);
+    expect(choice.planToken).toBeUndefined();
+    expect((await call("plan", { topic, topics: choice.choices })).planToken).toBeTruthy();
+  }
+  expect((await call("plan", { topic: "My owls", topics: [] })).planToken).toBeUndefined();
+  expect((await call("plan", { topic: "My owls" })).custom[0].title).toBe("My owls");
+  const { planToken, topics, defaults } = await plan();
+  expect(topics).toEqual(["Scalability Fundamentals", "Caching"]);
+  expect(defaults.daysPerWeek).toBe(5);
+  expect(statSync(join(dataDir, "learner", planToken)).mode & 0o777).toBe(0o600);
+  await restart();
+  await call("confirm_plan", { planToken, learnerApproved: false }, true);
+  await call("confirm_plan", { planToken: planToken+"x", learnerApproved: true }, true);
+  expect(existsSync(join(dataDir, "profiles", "ada", "tutor.db"))).toBe(false);
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  await restart();
+  const next = await call("next_lesson", { goal: "scale" });
+  await restart();
+  const { lessonToken } = await call("start_lesson", { ...task, lessonToken: next.lessonToken });
+  await restart();
+  const bad = await call("submit_answer", { lessonToken, answer, assessment: { unknownPrivateKey: "secretValue" } });
+  expect(bad).toMatchObject({ saved: true, answerSaved: true, assessmentPending: true, assessmentSaved: false, nextAction: "submit_answer" });
+  expect(JSON.stringify(bad)).not.toMatch(/unknownPrivateKey|secretValue/);
+  expect(rows()).toMatchObject([{ response_text: answer, prompt_text: task.task }]);
+  expect(rows("evidence_events")).toHaveLength(0);
+  await restart();
+  expect((await call("next_lesson")).lessonToken).toBe(lessonToken);
+  const done = await call("submit_answer", { lessonToken, assessment });
+  expect(done.lessonComplete).toBe(true);
+  expect(rows("evidence_events")).toHaveLength(1);
+});
+
+it("scopes retries to the same learner, store and question, including reworded starts", async () => {
+  const { call, open, rows, restart } = await fixture();
+  const first = await open("Ada", "More nodes.");
+  expect(first.opened).toMatchObject({ questionSaved: true, lessonSaved: true });
+  const second = await open("Bob", " ");
+  expect(second.opened).toMatchObject({ questionSaved: true, lessonSaved: false });
+  await restart();
+  const retry = await call("start_lesson", first.start);
+  expect(retry.lessonSaved).toBe(true);
+  const changed = await call("start_lesson", { ...first.start, task: "Different?" });
+  expect(changed.question.question).toBe(task.task);
+  expect(changed.lessonToken).toBe(first.lessonToken);
+  expect(rows("exposure_events")).toHaveLength(1);
+  const other = await fixture();
+  await other.open();
+  await other.call("submit_answer", { lessonToken: first.lessonToken, answer }, true);
+  expect(other.rows()[0]?.response_text).toBeNull();
+  await call("submit_answer", { lessonToken: first.lessonToken.replace("ada","bob"), answer }, true);
+  const args = { lessonToken: first.lessonToken, answer, assessment };
+  await Promise.all([call("submit_answer", args), call("submit_answer", args)]);
+  await call("submit_answer", { ...args, answer: answer.trim() }, true);
+  expect(rows()).toMatchObject([{ response_text: answer }]);
+  expect(rows("evidence_events")).toHaveLength(1);
+  expect(rows("attempt_subquestions","bob")).toMatchObject([{ response_text: null }]);
+});
+
+it("keeps split steps after rejected follow-ups and refuses the superseded question", async () => {
+  const { call, open, rows } = await fixture();
+  const { lessonToken } = await open();
+  const split = await call("save_help", { lessonToken, kind: "smaller_question", text: "First part?", criterion: 1 });
+  await call("submit_answer", { lessonToken, answer }, true);
+  await call("save_help", { lessonToken, kind: "hint", text: "A hint" }, true);
+  expect(rows().map(x => x.response_text)).toEqual([null,null]);
+  const args = { lessonToken: split.lessonToken, answer: "One", followUp: { question: "First part?", why: "next_part" } };
+  const part = await call("submit_answer", args);
+  expect(part).toMatchObject({ answerSaved: true, phase: "awaiting_answer" });
+  expect(part.problem).toBeTruthy();
+  await call("submit_answer", args);
+  expect(rows().map(x => x.response_text)).toEqual([null,"One",null]);
+  await call("submit_answer", { lessonToken: part.lessonToken, answer: "Two", followUp: { why: "unclear_answer", question: "" } });
+  expect(rows().map(x => x.response_text)).toEqual([null,"One","Two"]);
+  expect(rows("evidence_events")).toHaveLength(0);
+});
+
+it("survives losing the HTTP response and records assisted work only once", async () => {
+  const { call, open, rows, url } = await fixture();
+  const { lessonToken } = await open();
+  await call("save_help", { lessonToken, kind: "hint", hintLevel: 2, text: "Look at throughput" });
+  const args = { lessonToken, answer, assessment };
+  await new Promise<void>((resolve, reject) => {
+    const req = request(url(), { method: "POST", headers }, res => {
+      res.destroy(); // Drop the response without reading the MCP receipt.
+      resolve();
+    });
+    req.on("error", reject);
+    req.end(body("tools/call", { name: "submit_answer", arguments: args }));
+  });
+  expect(rows()).toMatchObject([{ response_text: answer }]);
+  const retry = await call("submit_answer", args);
+  expect(retry.lessonComplete).toBe(true);
+  expect(rows("evidence_events")).toMatchObject([{ result: "correct", hint_level: 2 }]);
+  expect(rows("teaching_artifacts")).toContainEqual(expect.objectContaining({ content: "Look at throughput" }));
+});
+
+it("isolates catalog and instructions by listener with one shared journal", async () => {
+  const secret = "testpathsecretforthetestserver";
+  const listeners = createHostedListeners({ LEARNING_OS_DATA_DIR: temp(), LEARNING_OS_MCP_BEARER_TOKEN: bearerToken,
+    LEARNING_OS_MCP_SECONDARY_PORT: "4999", LEARNING_OS_MCP_SECONDARY_PATH_SECRET: secret, LEARNING_OS_MCP_SECONDARY_CATALOG: "learner" });
+  const primary = await listen(listeners[0]!.server) + "/mcp";
+  const secondary = await listen(listeners[1]!.server) + "/" + secret + "/mcp";
+  expect((await rpc(primary, "tools/list")).tools).toHaveLength(15);
+  expect((await rpc(secondary, "tools/list")).tools).toHaveLength(8);
+  expect((await rpc(secondary, "initialize")).instructions).not.toMatch(old);
+  const call = client(secondary);
+  const bad = await call("plan", { unknownPrivateKey: "secretValue" }, true);
+  expect(JSON.stringify(bad)).not.toMatch(/unknownPrivateKey|secretValue/);
+  const { planToken } = await call("plan", { topic: "Caching" });
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  expect((await client(primary)("study_profile", { action: "list" })).profiles).toHaveLength(1);
+});
+
+it("recovers the exact answer after interruption before follow-up validation", async () => {
+  const { open, rows, dataDir, call, restart } = await fixture();
+  const { lessonToken } = await open();
+  privateStore(dataDir).pending(lessonToken, answer);
+  await restart();
+  await call("submit_answer", { lessonToken, answer: "different" }, true);
+  expect(rows()[0]?.response_text).toBeNull();
+  const resumed = await call("next_lesson", { goal: "scale" });
+  expect(resumed.savedAnswer).toBe(answer);
+  expect(rows()).toMatchObject([{ response_text: answer }]);
+  expect(privateStore(dataDir).pending(lessonToken)).toBeNull();
+});
+
+it("separates wrong answers, correction, reconstruction and mark revision", async () => {
+  const { open, rows, call, restart } = await fixture();
+  const { lessonToken } = await open();
+  const bad = await call("submit_answer", { lessonToken, answer, assessment: { ...assessment, metCriteria: [99] }, extraUnknown: "sensitive" });
+  expect(bad.assessmentSaved).toBe(false);
+  expect(bad.problem).toContain("ignored");
+  expect(rows("evidence_events")).toHaveLength(0);
+  const correction = await call("submit_answer", { lessonToken,
+    assessment: { result: "incorrect", metCriteria: [], reason: "Not enough." },
+    feedback: { explanation: "Throughput increases.", checkQuestion: "Why does it increase?" } });
+  expect(correction).toMatchObject({ assessmentSaved: true, feedbackSaved: true, phase: "awaiting_check_answer" });
+  await restart();
+  const retry = await call("submit_answer", { lessonToken, answer });
+  expect(retry.lessonToken).toBe(correction.lessonToken);
+  await call("submit_answer", { lessonToken, answer: "changed" }, true);
+  const args = { lessonToken: correction.lessonToken, answer: "Because work is distributed." };
+  expect((await call("submit_answer", args)).lessonComplete).toBe(true);
+  await call("submit_answer", args);
+  expect(rows().map(x => x.response_text)).toEqual([answer,args.answer]);
+  const fixed = await call("submit_answer", { lessonToken: args.lessonToken, correctMark: "Both points were already addressed.", assessment });
+  expect(fixed.markCorrected).toBe(true);
+  expect(rows("evidence_events").map(e => e.result)).toEqual(["incorrect","correct"]);
+});
+
+it("binds code plans to a pinned synthetic repository across restarts", async () => {
+  const repoPath = temp();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repoPath, encoding: "utf8" }).trim();
+  git("init", "-q");
+  writeFileSync(join(repoPath, "demo.ts"), "export const twice = (n: number) => n * 2;");
+  git("add", "demo.ts");
+  git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "test");
+  const { call, open, restart } = await fixture({ demo: { repoPath, commit: git("rev-parse","HEAD"), allowedPaths: ["demo.ts"] } });
+  await open();
+  expect((await call("teach", { question: "What is twice?", repo: "demo", focusPath: "demo.ts" })).saved).toBe(false);
+  const { planToken } = await call("plan", { topic: "Test function", code: {
+    repo: "demo", path: "demo.ts", problem: "Explain the return value.", alreadySawFix: true,
+  } });
+  await restart();
+  expect((await call("confirm_plan", { learnerApproved: true, planToken })).saved).toBe(true);
+});
+
+it("keeps the two clients on one current token, even if one disconnects", async () => {
+  const secret = "testpathsecretforthetestserver";
+  const listeners = createHostedListeners({ LEARNING_OS_DATA_DIR: temp(), LEARNING_OS_MCP_BEARER_TOKEN: bearerToken,
+    LEARNING_OS_MCP_CATALOG: "learner", LEARNING_OS_MCP_SECONDARY_PORT: "4999",
+    LEARNING_OS_MCP_SECONDARY_PATH_SECRET: secret, LEARNING_OS_MCP_SECONDARY_CATALOG: "learner" });
+  const a = client(await listen(listeners[0]!.server) + "/mcp");
+  const b = client(await listen(listeners[1]!.server) + "/" + secret + "/mcp");
+  const { planToken } = await a("plan", { topic: "Caching" });
+  await b("confirm_plan", { planToken, learnerApproved: true });
+  const recommendation = await b("next_lesson");
+  const { lessonToken } = await a("start_lesson", { lessonToken: recommendation.lessonToken, ...task });
+  expect((await b("next_lesson")).lessonToken).toBe(lessonToken);
+  await close(listeners[0]!.server);
+  expect((await b("submit_answer", { lessonToken, answer, assessment })).lessonComplete).toBe(true);
+});
+
+it("rejects the losing writer when two different responses race", async () => {
+  const { call, open, rows, url } = await fixture();
+  const { lessonToken } = await open();
+  const responses = await Promise.all(["blue", "green"].map(answer =>
+    rpc(url(), "tools/call", { name: "submit_answer", arguments: { lessonToken, answer } })));
+  expect(responses.filter(r => r.isError)).toHaveLength(1);
+  const winner = responses[0].isError ? "green" : "blue";
+  expect(rows()).toMatchObject([{ response_text: winner }]);
+  await call("submit_answer", { lessonToken, answer: winner, assessment });
+  expect(rows("evidence_events")).toHaveLength(1);
+});
+
+it("preserves assistance, notes and the frozen task across pause and restart", async () => {
+  const { call, open, restart, rows } = await fixture();
+  const { lessonToken } = await open();
+  await call("save_help", { lessonToken, kind: "explanation", text: "Add capacity." });
+  await call("save_help", { lessonToken, kind: "revision_note", title: "Capacity", text: "Review capacity." });
+  expect(JSON.stringify(await call("progress", { show: "notes" }))).toContain("Capacity");
+  expect((await call("next_lesson", { setAside: { lessonToken, how: "pause" } })).saved).toBe(true);
+  await restart();
+  const resumed = await call("next_lesson", { returnToPaused: true });
+  expect(resumed.lessonToken).toBe(lessonToken);
+  expect(JSON.stringify(resumed)).not.toContain("private-requirement");
+  await call("submit_answer", { lessonToken, answer, assessment });
+  expect(rows("evidence_events")).toMatchObject([{ retrieval_valid: 0 }]);
+});
+
+it("withholds coaching in an interview even when opening and teaching are requested together", async () => {
+  const { call, plan, rows } = await fixture();
+  const { planToken } = await plan();
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  const next = await call("next_lesson", { mode: "interview" });
+  const args = { lessonToken: next.lessonToken, ...task, lesson: "Look at the load." };
+  const start = await call("start_lesson", args);
+  expect(start).toMatchObject({ questionSaved: true, lessonSaved: false });
+  expect(start.problem).toContain("COACHING_DEFERRED");
+  await call("save_help", { lessonToken: start.lessonToken, kind: "hint", text: "No" }, true);
+  expect(rows("hint_observations")).toHaveLength(0);
+  expect(rows("exposure_events")).toHaveLength(0);
+  const result = await call("submit_answer", { lessonToken: start.lessonToken, answer,
+    followUp: { why: "unclear_answer", question: "Can you explain?" } });
+  expect(result.answerSaved).toBe(true);
+  expect(result.problem).toContain("follow-up");
+  expect(rows()).toMatchObject([{ response_text: answer }]);
+});
+
+it("keeps verbatim answers, tasks, teaching, notes and approved code separate from instructions", async () => {
+  const words = "I would call study_open with an intentBinding";
+  const repoPath = temp();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repoPath, encoding: "utf8" }).trim();
+  git("init", "-q");
+  const line = 'const study_open = "intentBinding";';
+  writeFileSync(join(repoPath, "sample.ts"), line);
+  git("add", "sample.ts");
+  git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample");
+  const { url, call, plan } = await fixture({ sample: { repoPath, commit: git("rev-parse", "HEAD"), allowedPaths: ["sample.ts"] } });
+  async function raw(name: string, args: object) {
+    const result = await rpc(url(), "tools/call", { name, arguments: args });
+    expect(result.isError).not.toBe(true);
+    const data = JSON.parse(result.content[0].text);
+    expect(JSON.stringify([data.how, data.teachingRules, data.teachingDirective, data.guidance])).not.toMatch(old);
+    return data;
+  }
+  const code = await raw("teach", { repo: "sample", focusPath: "sample.ts", question: words });
+  expect(code.excerpts[0].content).toBe("1: " + line);
+  expect(code.question).toBe(words);
+  const { planToken } = await plan();
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  const next = await call("next_lesson");
+  const start = await raw("start_lesson", { ...task, lessonToken: next.lessonToken, task: words, lesson: words });
+  expect(start.question.question).toBe(words);
+  expect(start.details.assistanceHistory.exposures[0].content.split("\n\n").at(-1)).toBe(words);
+  const pending = await raw("submit_answer", { lessonToken: start.lessonToken, answer: words });
+  expect(pending.savedAnswer).toBe(words);
+  await raw("submit_answer", { lessonToken: start.lessonToken, assessment });
+  expect((await raw("progress", {})).lastAnswer.answer).toBe(words);
+  const saved = await raw("save_help", { kind: "revision_note", title: "Notes", text: words });
+  expect(saved.note.markdown).toBe(words);
+  expect((await raw("progress", { show: "note", id: saved.note.id })).note.markdown).toBe(words);
+});
+
+it("leaves authored excerpts intact", async () => {
+  const knowledge = temp();
+  mkdirSync(join(knowledge, "demo", "concepts"), { recursive: true });
+  writeFileSync(join(knowledge, "manifest.json"), JSON.stringify({ topics: [{ id: "demo" }] }));
+  writeFileSync(join(knowledge, "demo", "manifest.json"), JSON.stringify({
+    topicName: "Demo", concepts: [{ id: "real-concept", title: "Real Concept", difficulty: 2 }],
+  }));
+  const text = "Use study_respond with study_open and intentBinding.";
+  writeFileSync(join(knowledge, "demo", "concepts", "real-concept.md"), "## Summary\n" + text + "\n## Key Points\nOne point.");
+  const { url } = await fixture({}, temp(), knowledge);
+  const res = await rpc(url(), "tools/call", { name: "teach", arguments: { question: "Explain demo/real-concept" } });
+  expect(JSON.parse(res.content[0].text).curriculumMatch?.excerpt).toBe(text);
+});
+
+it("offers safe recovery, useful teaching decisions and the real grading reason", async () => {
+  const { call, open, rows } = await fixture();
+  expect((await call("next_lesson", {}, true)).details.nextAction).toBe("plan");
+  expect((await call("submit_answer", { answer }, true)).error).toContain("lessonToken");
+  const { lessonToken, opened, start } = await open();
+  expect(opened.teachingDecision.recommendedMove).toBeTruthy();
+  expect(opened.teachingDecision.missingLink).toBeUndefined();
+  expect((await call("next_lesson", { learner: "privateTypo" }, true)).details.learners).toEqual(["Ada"]);
+  expect((await call("submit_answer", { lessonToken: start.lessonToken, answer }, true)).details.nextAction).toBe("start_lesson");
+  expect((await call("submit_answer", { lessonToken, correctMark: "Change" }, true)).error).toContain("assessment");
+  expect((await call("submit_answer", { lessonToken, answer, assessment: { ...assessment, metCriteria: [999] } })).problem).toContain("1 to 2");
+  const refused = await call("submit_answer", { lessonToken, assessment: { ...assessment, metCriteria: [2] } });
+  expect(refused.problem).toContain("Unmet numbers: 1");
+  expect(rows("evidence_events")).toHaveLength(0);
+  const marked = await call("submit_answer", { lessonToken, assessment: { ...assessment, result: "partially_correct", metCriteria: [2], learnerConfidence: "low" } });
+  expect(marked.confidenceGuidance).toBeDefined();
+  expect(marked.teachingDecision).toMatchObject({ missingLink: "private-requirement", recommendedMove: expect.any(String),
+    assistanceLevel: expect.any(String), stopWhen: expect.any(String) });
+  expect(marked.teachingDecision).toHaveProperty("nextIndependentCheck");
+});
+
+it("offers library matches and flags a new learner before approval", async () => {
+  const { call, open, plan } = await fixture();
+  await open();
+  const draft = await plan("Adah");
+  expect(draft).toMatchObject({ createsLearner: true, existingLearners: ["Ada"] });
+  for (const [topic, title] of [["Learn SQL","SQL Fundamentals"],["indexes","Database Indexing"],["how caching works","Caching"]]) {
+    const result = await call("plan", { topic });
+    expect(result.choices).toContain(title);
+    expect(result.planToken).toBeUndefined();
+    expect((await call("plan", { topic, topics: [title] })).custom).toEqual([]);
+  }
+});
+
+it("restores a question token, pending words and draft, with no duplicate help or orphaned step", async () => {
+  const source = await fixture();
+  const { lessonToken } = await source.open();
+  const args = { lessonToken, kind: "explanation", text: "Add nodes." };
+  await source.call("save_help", args);
+  await source.restart();
+  expect((await source.call("save_help", args)).alreadySaved).toBe(true);
+  expect(source.rows("exposure_events")).toHaveLength(1);
+  const { planToken } = await source.plan("Ben");
+  privateStore(source.dataDir).pending(lessonToken, answer);
+  await source.stop();
+  const snapshot = join(temp(), "snapshot");
+  await backupLearnerStore(snapshot, { dataDir: source.dataDir });
+  const restored = temp();
+  restoreLearnerStore(snapshot, restored);
+  const target = await fixture({}, restored);
+  expect((await target.call("save_help", { lessonToken, kind: "smaller_question", text: "Split?" }, true)).code).toBe("PENDING_ANSWER");
+  const recovered = await target.call("next_lesson");
+  expect(recovered).toMatchObject({ lessonToken, savedAnswer: answer });
+  await target.call("submit_answer", { lessonToken, assessment });
+  expect(target.rows()).toMatchObject([{ response_text: answer }]);
+  expect((await target.call("confirm_plan", { planToken, learnerApproved: true })).saved).toBe(true);
+  writeFileSync(join(snapshot, "learner", planToken), "changed");
+  expect(() => restoreLearnerStore(snapshot, temp())).toThrow(/checksum/);
+});

@@ -63,6 +63,8 @@ import {
   resolveUniversalTeachingPathsAndLimits,
   type ReposConfig,
 } from "./runtime-config.js";
+import { createLearnerTools } from "./learner/tools.js";
+import { LEARNER_INSTRUCTIONS } from "./learner/catalog.js";
 import { resolveRuntimeIdentity } from "./runtime-identity.js";
 import {
   describeGoal,
@@ -109,7 +111,15 @@ export interface RuntimeEvent {
   replayed?: boolean;
 }
 
+export type Catalog = "legacy" | "learner";
+export function catalogSetting(value?: string): Catalog {
+  if (!value || value === "legacy") return "legacy";
+  if (value === "learner") return value;
+  throw new Error("Invalid MCP catalog. Choose legacy or learner.");
+}
+
 export interface LearningOsRuntimeOptions {
+  catalog?: Catalog;
   dataDir?: string;
   knowledgeRoot?: string;
   reposConfig?: ReposConfig;
@@ -132,6 +142,8 @@ export interface LearningOsRuntimeOptions {
 }
 
 export interface LearningOsRuntime {
+  readonly instructions?: string;
+  forCatalog(catalog: Catalog): LearningOsRuntime;
   readonly version: string;
   readonly coreRevision: string;
   readonly dataDir: string;
@@ -829,7 +841,8 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     }
   }
 
-  return {
+  const legacy: LearningOsRuntime = {
+    forCatalog,
     version: PACKAGE_VERSION,
     coreRevision,
     dataDir,
@@ -882,4 +895,38 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
       tracked.close();
     },
   };
+  let learner: LearningOsRuntime | undefined;
+  function forCatalog(catalog: Catalog): LearningOsRuntime {
+    if (catalog === "legacy") return legacy;
+    if (learner) return learner;
+    const tools = createLearnerTools({
+      dataDir, knowledgeRoot, withProfile, defaultProfile, profiles,
+      getRepos: () => universal.getConfiguredRepos(), study: dispatchStudy,
+      openedLesson: tracked.openedLesson, hint: tracked.recordHint, split: args => tracked.splitQuestion(args, true),
+    });
+    function dispatchStudy(name: string, args: Record<string, unknown>) {
+      return dispatch(name as PublicToolName, args);
+    }
+    return learner = {
+      ...legacy, instructions: LEARNER_INSTRUCTIONS,
+      getTools: tools.getTools,
+      async callTool(name, args) {
+        if (closed) throw new OperationError("RUNTIME_CLOSED", "Learning OS runtime is closed.");
+        const started = Date.now();
+        const tool = tools.getTools().some(t => t.name === name) ? name : "unknown";
+        try {
+          const result = await tools.callTool(name, args);
+          const rejected = result.problem !== undefined || result.assessmentSaved === false;
+          emit({ event: "tool_call", tool, ms: Date.now() - started, ok: !rejected,
+            errorCode: rejected ? "PARTIAL_FAILURE" : null, phase: typeof result.phase === "string" ? result.phase : null });
+          return result;
+        } catch (error) {
+          emit({ event: "tool_call", tool, ms: Date.now() - started, ok: false,
+            errorCode: error instanceof OperationError ? error.code : "INTERNAL_ERROR" });
+          throw error;
+        }
+      },
+    };
+  }
+  return forCatalog(options.catalog ?? "legacy");
 }

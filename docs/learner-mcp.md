@@ -1,0 +1,70 @@
+# Learner MCP pilot
+
+Both listeners and stdio default to `legacy`. Set `LEARNING_OS_MCP_CATALOG=learner` for the primary HTTP listener or stdio. Set `LEARNING_OS_MCP_SECONDARY_CATALOG=learner` independently for the secondary HTTP listener. An unset secondary stays on legacy even if the primary changes. Restart the process and refresh the affected client's tool list and chat. To roll back, unset the affected variable and repeat. A listener exposes only its selected catalog. Both share one runtime and journal. A lesson token identifies a question within a store. It does not grant access to the server or isolate learners sharing an authorized client.
+
+## Capability map
+
+| Existing operation | Learner action |
+| --- | --- |
+| teach_topic | `teach` with a question and optional teaching preferences |
+| teach_codebase | `teach` with an approved repo, optional file and line |
+| study_profile | `progress` with learners or goals, `next_lesson` with learner to select |
+| study_status | `progress` overview or details, including the last answer, upcoming work and review status |
+| study_notes | `progress` notes, note, note_material or evidence, `save_help` revision_note |
+| study_onboard | `plan` for a new or existing learner, optional addToGoal, then `confirm_plan` with explicit approval |
+| study_capture | `progress` repositories, `plan` with code and alreadySawFix, then `confirm_plan` |
+| study_resume | `next_lesson` resumes first, otherwise recommends one episode or a time budget, with optional mode |
+| study_open | `start_lesson` freezes the task, criteria, context and transfer identity |
+| study_respond | `submit_answer` commits or advances with followUp, `save_help` smaller_question splits |
+| study_assess | `submit_answer` with assessment, criterion numbers, confidence, skill results and claim observations |
+| study_assist | `start_lesson` lesson, or `save_help` hint, explanation, worked_example, answer or prepared_example |
+| study_repair | `submit_answer` feedback with an optional checkQuestion, then answer or explicit declined. The engine closes eligible feedback. |
+| study_lifecycle | `next_lesson` setAside for pause, drop or faulty question, returnToPaused to resume. `submit_answer` correctMark for a mistaken grade. |
+| study_settings | `next_lesson` preferences for question size, discussion, dictation and focus |
+
+The pilot deliberately keeps advanced controls in legacy. The agent cannot supply clock overrides, storage IDs for individual writes, manual elapsed time, raw curriculum records, source claims, custom dependency graphs or activation metadata. The server owns those decisions or uses the engine defaults. Notes are goal-scoped. Prepared examples use the existing pack and stage. Session-only settings, custom capture labels and capability overrides, bookmark next-move labels, alternate defect scopes, manual feedback close, arbitrary evidence invalidation or restoration and multi-skill grade revisions stay in legacy. These require additional targeting or audit fields. Use legacy for those workflows. No existing records are migrated.
+
+## Recovery and privacy
+
+- Present drafts and defaults first. Approval applies to the returned plan token only. The server stores private proposal inputs and a signing key under the data directory's `learner/` folder. Whole-store backup and restore include this folder, including pending answers. Snapshots made before the pilot still restore. The engine checks the original proposal or pinned code again at confirmation. Drafts remain available for retries. There is no automatic expiry or cleanup yet.
+- Use the latest lesson token from the server. The original recommendation can be retried after a lost start response. Check questionSaved and lessonSaved separately. Do not display refused teaching. Use the returned question when a retry differs.
+- Record assistance before displaying it. Extra help, including a smaller question, counts as assisted. Interview and mock limits still apply.
+- Send the exact answer. A pending follow-up temporarily stores the words privately until the engine accepts the step or the fallback answer. Resume after interruption. If assessmentPending is true, send only the assessment with the current token. A rejected mark or correction does not erase the answer. Use returned phase and nextAction to distinguish an answer, an assessment and a finished lesson.
+- Treat any tool error, ignored input, rejected mark or partial refusal as a failure in comparisons. Count each affected call once. Check answers against the synthetic learner transcript and completed sessions in disposable stores. Count planning and ad hoc code questions separately from tracked lesson calls.
+
+## Pre-review comparison against 09e0730
+
+These measurements predate the fixes for verbatim content, teaching decisions, errors, planning, recovery and backups. They do not measure the revised teaching behavior.
+
+The test driver sent each model-selected JSON call through MCP over loopback HTTP. It supplied the advertised tools, initialization instructions and conversation to a fresh agy Gemini Helium Medium invocation for each teacher decision. A separate invocation generated synthetic learner turns from the visible chat. No model had access to a real store. Each scenario used a new throwaway store. Four scenarios ran at most concurrently.
+
+| Scenario | Legacy calls | Learner calls | Observed outcome |
+| --- | ---: | ---: | --- |
+| Caching fundamentals, 25 minutes per day, five days a week, long-term mastery | 2 | 1 | Legacy requested more information. Learner produced a draft. |
+| Distributed systems, 25 minutes per day, ask for choices | 2 | 1 | Legacy requested more information. Learner offered topics. |
+| New learner Sam, Caching, show first, approve then stop | 3 | 2 | Both provisioned after approval. |
+| Wrong answer, then correction | 8 | 4 | Both completed. |
+| Ask for a hint, then answer | 7 | 4 | Legacy completed. Learner saved the answer and correction. The synthetic learner ended before answering the follow-up. |
+| Vague answer, then clarification | 8 | 5 | Both completed. |
+| Interrupt after a question is saved, clear teacher history, resume and answer | 10 | 7 | Both completed. |
+| Explain total in a pinned synthetic math.js sum function | 1 | 1 | Both read approved material. |
+
+The four lesson prompts requested a short question on scaling for Sam, whose disposable profile had a Scalability Fundamentals goal. Calls per lesson include all four starts, including the unfinished one. Verbatim checks compared each saved subquestion response to the synthetic learner's words. Counts include check answers. The models asked different numbers of questions.
+
+| Measure | Legacy | Learner |
+| --- | ---: | ---: |
+| Saved verbatim | 7/7 | 8/8 |
+| Finished lessons | 4/4 | 3/4 |
+| Calls per tracked scenario | 8.25 | 5 |
+| Total calls | 41 | 25 |
+| Failed calls including ignored fields and rejected marks | 0 | 0 |
+| Ignored fields observed | 0 | 0 |
+| Rejected marks observed | 0 | 0 |
+| Tools and compact JSON bytes at review | 15 / 24,632 | 8 / 11,465 |
+| Blind scores out of 40, first and reversed orders | 35, 35 | 34, 32 |
+
+The judge saw only anonymized pairs of visible chats in alternating order and again in reverse. Helium scored each on a five-point scale for accuracy, clarity, relevance, scaffolding, agency and feedback. The learner catalog did well at simple planning and code explanation. Familiarity checks, hints and follow-up teaching were less consistent. This small comparison does not establish teaching parity or a reduction in failures. Keep the legacy default.
+
+The first learner run took 25 calls and finished two lessons. Four requests using the goal's original wording failed. One hint omitted the learner's request from the artifact. Counting that ignored field gives five failures. The first legacy run took 39 calls with zero failures and four completions. The initial driver reset history on the first reply even when no task had opened, and capped learner replies at three. The corrected driver waits for an open question and allows six replies. The comparison above reuses unaffected trials, repeats all four learner lessons after the goal and hint fixes, and repeats the interrupted legacy lesson. The earlier learner tool list was 11,430 bytes before the goal description changed. Subsequent rejection checks for incompatible argument combinations were covered by local tests rather than another full model run.
+
+Short checks used the same simple planning prompt. Claude reached a draft in three legacy calls and one learner call. Codex requested clarification after two legacy calls and reached a draft in one learner call. These checks used the HTTP driver. They do not verify hosted connectors.

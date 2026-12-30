@@ -91,7 +91,7 @@ describe("operator doctor", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout).healthy).toBe(true);
     expect(readdirSync(directory)).toEqual(before);
-    expect(readFileSync(path)).toEqual(bytes);
+    expect(readFileSync(path).equals(bytes)).toBe(true);
     expect(statSync(path, { bigint: true }).mtimeNs).toBe(timestamp);
   });
 

@@ -752,6 +752,7 @@ export interface LearnerStoreManifest {
   registry: { sha256: string };
   profiles: Array<{ id: string; sha256: string }>;
   operationJournal: { present: boolean; sha256: string | null };
+  learnerSha256?: string;
 }
 
 function pathEntryExists(path: string): boolean {
@@ -853,6 +854,28 @@ function rejectUnregisteredDirectories(paths: ProfilePaths, registry: ProfileReg
   }
 }
 
+// Only regular, named sidecars may enter a snapshot. Never follow links or
+// accept file paths from the manifest. Hash the names and bytes together.
+function learnerFiles(root: string, destination?: string): string | undefined {
+  const source = join(root, "learner");
+  if (!pathEntryExists(source)) return undefined;
+  requireDirectory(source);
+  const target = destination && join(destination, "learner");
+  if (target) mkdirSync(target, { mode: 0o700 });
+  const names = readdirSync(source).sort();
+  if (!names.includes("key")) throw new Error("Missing learner store key.");
+  const checksums = names.map(name => {
+    if (!/^(?:key|(?:pending-)?[0-9a-f]{64})$/u.test(name)) throw new Error("Unexpected file in learner directory.");
+    const path = join(source, name);
+    requireRegularFile(path);
+    const bytes = readFileSync(path);
+    if (target) writePrivateFile(join(target, name), bytes);
+    return [name, hashBytes(bytes)];
+  });
+  if (target) syncFile(target);
+  return hashBytes(Buffer.from(JSON.stringify(checksums)));
+}
+
 /**
  * Capture a whole managed learner store. The operator MUST stop all store
  * writers first: registry locking alone does not coordinate SQLite and Lab's
@@ -862,7 +885,8 @@ function rejectUnregisteredDirectories(paths: ProfilePaths, registry: ProfileReg
 export async function backupLearnerStore(snapshotDir: string, options: ProfileStoreOptions = {}) {
   const dataDir = realpathSync(resolveRuntimeDataDir(options));
   const paths = profilePaths({ dataDir });
-  checkedRegistry(paths);
+  const draftOnly = !pathEntryExists(paths.registryPath) && pathEntryExists(join(dataDir, "learner", "key"));
+  if (!draftOnly) checkedRegistry(paths);
   const requestedDestination = resolve(snapshotDir);
   if (pathEntryExists(requestedDestination)) throw new Error("Store backup destination already exists.");
   const destination = resolveProspectivePath(requestedDestination);
@@ -879,9 +903,9 @@ export async function backupLearnerStore(snapshotDir: string, options: ProfileSt
     chmodSync(lockPath, 0o600);
     lock.pragma(`busy_timeout = ${REGISTRY_LOCK_TIMEOUT_MS}`);
     lock.exec("BEGIN IMMEDIATE");
-    const registry = checkedRegistry(paths);
+    const registry = draftOnly ? emptyRegistry() : checkedRegistry(paths);
     rejectUnregisteredDirectories(paths, registry);
-    const registryBytes = readFileSync(paths.registryPath);
+    const registryBytes = draftOnly ? Buffer.from(JSON.stringify(registry)) : readFileSync(paths.registryPath);
     const journal = readJournal(dataDir, registry);
     if (journal.locked) throw new Error("Operation journal is locked; stop the backend before backup.");
     // Open all read connections before copying any DB, so data_version detects
@@ -909,6 +933,7 @@ export async function backupLearnerStore(snapshotDir: string, options: ProfileSt
     const targetPaths = profilePaths({ dataDir: temporary });
     mkdirSync(targetPaths.profilesDir, { mode: 0o700 });
     writePrivateFile(targetPaths.registryPath, registryBytes);
+    const learnerSha256 = learnerFiles(dataDir, temporary);
     const profiles: LearnerStoreManifest["profiles"] = [];
     for (const source of sources) {
       const dir = managedProfileDirectory(targetPaths, source.id);
@@ -924,7 +949,8 @@ export async function backupLearnerStore(snapshotDir: string, options: ProfileSt
     if (journal.bytes !== null) writePrivateFile(join(temporary, "intent-bindings.json"), journal.bytes);
     const after = readJournal(dataDir, registry);
     if (after.locked ||
-        !readFileSync(paths.registryPath).equals(registryBytes) ||
+        learnerFiles(dataDir) !== learnerSha256 ||
+        (draftOnly ? pathEntryExists(paths.registryPath) : !readFileSync(paths.registryPath).equals(registryBytes)) ||
         (journal.bytes === null ? after.bytes !== null : after.bytes === null || !journal.bytes.equals(after.bytes)) ||
         sources.some(source => source.db.pragma("data_version", { simple: true }) !== source.dataVersion)) {
       throw new Error("Learner store changed during backup; quiesce all writers and retry.");
@@ -932,6 +958,7 @@ export async function backupLearnerStore(snapshotDir: string, options: ProfileSt
     const manifest: LearnerStoreManifest = {
       version: 1, schemaVersion: CURRENT_SCHEMA_VERSION, createdAt: new Date().toISOString(),
       registry: { sha256: hashBytes(registryBytes) },
+      ...(learnerSha256 ? { learnerSha256 } : {}),
       profiles,
       operationJournal: { present: journal.present, sha256: journal.bytes === null ? null : hashBytes(journal.bytes) },
     };
@@ -975,6 +1002,7 @@ function readStoreManifest(snapshotDir: string): LearnerStoreManifest {
   return {
     version: 1, schemaVersion: CURRENT_SCHEMA_VERSION, createdAt: requireTimestamp(raw.createdAt, "Store backup createdAt"),
     registry: { sha256: checkedChecksum(raw.registry.sha256) },
+    ...(raw.learnerSha256 === undefined ? {} : { learnerSha256: checkedChecksum(raw.learnerSha256) }),
     profiles,
     operationJournal: { present, sha256: present ? checkedChecksum(raw.operationJournal.sha256) : null },
   };
@@ -1016,6 +1044,9 @@ export function restoreLearnerStore(snapshotDir: string, targetDataDir: string) 
     const targetPaths = profilePaths({ dataDir: temporary });
     mkdirSync(targetPaths.profilesDir, { mode: 0o700 });
     writePrivateFile(targetPaths.registryPath, registryBytes);
+    if (learnerFiles(snapshot, temporary) !== manifest.learnerSha256) {
+      throw new Error("Store snapshot learner checksum or presence mismatch.");
+    }
     for (const profile of manifest.profiles) {
       requireDirectory(managedProfileDirectory(sourcePaths, profile.id));
       const source = managedDatabasePath(sourcePaths, profile.id);

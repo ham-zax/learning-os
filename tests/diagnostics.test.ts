@@ -15,7 +15,7 @@ describe("operator diagnostics", () => {
       const health = inspectProfileHealth("test", { dataDir });
       expect(health).toMatchObject({ healthy: true, profileId: "test", integrity: ["ok"], foreignKeyViolationCount: 0 });
       expect(JSON.stringify(health)).not.toContain("Private Learner");
-      expect(readFileSync(databasePath)).toEqual(before);
+      expect(readFileSync(databasePath).equals(before)).toBe(true);
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
 });

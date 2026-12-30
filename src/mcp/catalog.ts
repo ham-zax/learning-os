@@ -356,7 +356,7 @@ export type PublicToolName = keyof typeof PUBLIC_TOOL_SCHEMAS;
 const READ_ONLY = { readOnlyHint: true } as const;
 
 export interface McpToolDefinition {
-  name: PublicToolName;
+  name: PublicToolName | import("../learner/catalog.js").LearnerToolName;
   description: string;
   annotations?: { readOnlyHint: true };
   inputSchema: Record<string, unknown>;

@@ -18,7 +18,7 @@ import {
   SUPPORTED_PROTOCOL_VERSIONS,
 } from "./mcp-server.js";
 import {
-  createLearningOsRuntime,
+  catalogSetting, createLearningOsRuntime,
   type LearningOsRuntime,
   type LearningOsRuntimeOptions,
 } from "./runtime.js";
@@ -116,7 +116,7 @@ export function parseHostedHttpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     bearerToken,
     pathSecret,
     allowedOrigins,
-    runtimeOptions: { env },
+    runtimeOptions: { env, catalog: catalogSetting(env.LEARNING_OS_MCP_CATALOG) },
   };
 }
 
@@ -390,6 +390,7 @@ export function createHostedListeners(env: NodeJS.ProcessEnv) {
     }
     const secondary = parseHostedHttpConfigFromEnv({
       LEARNING_OS_MCP_HOST: primary.host,
+      LEARNING_OS_MCP_CATALOG: env.LEARNING_OS_MCP_SECONDARY_CATALOG,
       LEARNING_OS_MCP_PORT: port,
       LEARNING_OS_MCP_PATH_SECRET: secret,
       LEARNING_OS_MCP_ALLOWED_ORIGINS: env.LEARNING_OS_MCP_ALLOWED_ORIGINS,
@@ -401,7 +402,7 @@ export function createHostedListeners(env: NodeJS.ProcessEnv) {
   const runtime = createLearningOsRuntime(primary.runtimeOptions);
   let remaining = configs.length;
   return configs.map(config => {
-    const server = createLearningOsHttpServer({ ...config, runtime });
+    const server = createLearningOsHttpServer({ ...config, runtime: runtime.forCatalog(config.runtimeOptions.catalog ?? "legacy") });
     server.once("close", () => {
       if (--remaining === 0) runtime.close();
     });

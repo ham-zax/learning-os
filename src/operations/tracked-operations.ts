@@ -1315,7 +1315,7 @@ export function createTrackedOperations({
     });
   }
 
-  function splitQuestion(raw: unknown) {
+  function splitQuestion(raw: unknown, assisted = false) {
     const input = parse(splitQuestionSchema, raw);
     const criterionIndex = input.criterionIndex ?? 0;
     return profileOperation(input.profile, true, (db, profile, kernel) => {
@@ -1345,6 +1345,7 @@ export function createTrackedOperations({
         scopeCriterionId: chosen.id,
         scopeNote: input.scopeNote,
       });
+      if (assisted) kernel.recordHintUse(input.attemptId, { level: 1, scope: { allTargets: true } });
       const state = projectSessionState(db, kernel, {
         profile,
         sessionId: ctx.session.id,
@@ -1500,7 +1501,7 @@ export function createTrackedOperations({
     });
   }
 
-  function recordHint(raw: unknown) {
+  function recordHint(raw: unknown, content?: string) {
     const input = parse(recordHintSchema, raw);
     return profileOperation(input.profile, true, (db, profile, kernel) => {
       const ctx = resolveActiveAttemptContext(db, kernel, input.attemptId, input.goalId);
@@ -1512,6 +1513,10 @@ export function createTrackedOperations({
         level: input.level,
         scope: { allTargets: true },
       });
+      if (content !== undefined) {
+        db.prepare("INSERT INTO teaching_artifacts (id, content, content_format, created_at) VALUES (?, ?, 'markdown', ?)")
+          .run(`hint:${observation.seq}`, content, observation.recorded_at);
+      }
       const state = projectSessionState(db, kernel, {
         profile,
         sessionId: ctx.session.id,
@@ -2005,6 +2010,15 @@ export function createTrackedOperations({
   return {
     resume,
     open,
+    // Resolve only the original binding. A different active profile or session is irrelevant.
+    openedLesson(intentBinding: string) {
+      const store = journal();
+      const binding = store.peek(intentBinding);
+      if (!binding || !contractMatches(binding)) fail("STALE_INTENT");
+      const { existing } = store.openOperationFor(binding);
+      if (existing?.kind !== "open" || !reconcile(existing)) fail("BINDING_CONFLICT");
+      return openResult(existing, bindingState(binding).intent, true);
+    },
     reject,
     clearReplacement,
     commitAnswer,
