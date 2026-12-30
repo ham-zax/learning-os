@@ -103,9 +103,9 @@ const PHASES: Record<TrackedSessionState["phase"], { phase: string; nextAction: 
   needs_evidence_revision: { phase: "mark_needs_correction", nextAction: "submit_answer",
     how: "Call submit_answer with lessonToken, a new assessment and correctMark saying why." },
   feedback_repair: { phase: "needs_correction", nextAction: "submit_answer",
-    how: "The answer and mark are saved. Before you explain the gap, call submit_answer with lessonToken and feedback. Add checkQuestion if an idea is missing, not for a slip." },
+    how: "The answer and mark are saved. Before you explain the gap, call submit_answer with lessonToken and feedback. Correct the wrong belief without solving the question, and use checkQuestion to let them try again. For a slip, just correct it." },
   reconstruction: { phase: "awaiting_check_answer", nextAction: "submit_answer",
-    how: "Show the saved correction, then ask the question word for word. When they answer in their own words, call submit_answer with the answer. Use declined only if they refuse." },
+    how: "Show the saved correction, then ask the question word for word. When they answer in their own words, call submit_answer with the answer only. The first mark stands, so send no assessment. Use declined only if they refuse." },
   completion: { phase: "lesson_complete", nextAction: "next_lesson",
     how: "Close in one or two plain sentences from nextStep. Offer to go on or stop. Call next_lesson only if they want more." },
   pending_attempt: { phase: "lesson_complete", nextAction: "next_lesson",
@@ -418,6 +418,9 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
         ...(input.taskFamily ? { taskIdentity: { familyId: input.taskFamily, ...(input.whatChanged ? { transferBasis: input.whatChanged } : {}) } } : {}),
       });
     } catch (error) {
+      if (error instanceof Error && /^(?:Criterion \S+ references unknown claim|Claim \S+ does not belong)/u.test(error.message)) {
+        throw new InputError("INVALID_ARGUMENT", "checksClaims has an ID that does not fit this lesson. Use only a claimId from activeClaims in next_lesson, or leave checksClaims out. Nothing was saved.");
+      }
       if (!(error instanceof OperationError) || error.code !== "BINDING_CONFLICT") throw error;
       // A repeat with a reworded task. The first one is saved and stands.
       ownTask = false;

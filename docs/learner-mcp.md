@@ -50,7 +50,26 @@ Each pair used the same scenario on both catalogs, with throwaway stores and a s
 
 All 36 learner lessons after the change finished, with every saved answer verbatim, at about 4.7 calls against 9.1 on legacy.
 
-Limits: lessons after a wrong answer still scored below legacy for Helium and for tokenization, by 1.0 to 2.0 points. Clarity was lower in every run because opening explanations were dense. Tokenization was not measured before the change. The new wording and the required field were not tested separately. Saving the question before asking the learner's level was also tried. It scored worse because an interruption could leave a question that was never taught. Hosted connectors and real learners were not tested. Keep the legacy default.
+Limits: in this run, lessons after a wrong answer still scored below legacy for Helium and for tokenization, by 1.0 to 2.0 points. The next section addresses that. Clarity was lower in every run because opening explanations were dense. Tokenization was not measured before the change. The new wording and the required field were not tested separately. Saving the question before asking the learner's level was also tried. It scored worse because an interruption could leave a question that was never taught. Hosted connectors and real learners were not tested. Keep the legacy default.
+
+### Second try after a wrong answer, 2026-12-30
+
+The first wrong answer is saved and marked as before. The correction now names the wrong belief but leaves the missed question unsolved, and `checkQuestion` lets the learner try again. The second answer is saved without a new mark, so it cannot improve the record. Same judges and method as above, wrong-answer scenario only.
+
+| Teacher and topic | Pairs | Astra learner / legacy | Astra gap | Sonnet learner / legacy | Sonnet gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sol, scaling | 5 | 9 / 1 | +2.0 | 9 / 1 | +2.4 |
+| Helium, scaling | 5 | 5 / 5 | +0.8 | 5 / 5 | +0.4 |
+| Sol, tokenization | 5 | 9 / 1 | +2.5 | 7 / 3 | +1.5 |
+
+A final check of the committed teaching code covered all four scenarios, two repeats each.
+
+| Teacher and topic | Pairs | Astra learner / legacy | Astra gap | Sonnet learner / legacy | Sonnet gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Helium, scaling | 8 | 14 / 2 | +1.4 | 13 / 3 | +1.5 |
+| Sol, scaling | 8 | 9 / 7 | +0.1 | 5 / 11 | -0.4 |
+
+All 31 learner lessons finished with every saved answer verbatim. The Sol result is mixed. Its hint, unclear and interruption lessons scored 0.5 to 0.8 below legacy over six pairs, which may be chance. Judges often said the question was a choice between two options that its own facts settled. The simulated learner always got the second try right, so a second wrong answer was not exercised.
 
 ## Pre-review comparison against 09e0730
 

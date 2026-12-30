@@ -335,6 +335,30 @@ it("refuses teaching that does not say what is left for the learner, and saves n
   expect(JSON.stringify([started, await call("next_lesson"), await call("progress")])).not.toContain(learnerWorksOut);
 });
 
+it("explains an invented claim ID and lets the same token start the lesson", async () => {
+  const { call, plan, rows } = await fixture();
+  const { planToken } = await plan();
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  const { lessonToken } = await call("next_lesson");
+  const refused = await call("start_lesson", { ...task, lessonToken, criteria: [{ text: "throughput", checksClaims: ["made-up"] }] }, true);
+  expect(refused).toMatchObject({ code: "INVALID_ARGUMENT", error: expect.stringMatching(/checksClaims.*Nothing was saved/u) });
+  expect(rows("attempts")).toHaveLength(0);
+  expect((await call("start_lesson", { ...task, lessonToken })).questionSaved).toBe(true);
+});
+
+it("keeps the first wrong mark after a second try at the same question", async () => {
+  const { call, open, rows } = await fixture();
+  const { lessonToken } = await open();
+  const wrong = await call("submit_answer", { lessonToken, answer: "Each request is split.",
+    assessment: { result: "incorrect", metCriteria: [], reason: "Splits one request." },
+    feedback: { explanation: "A request is not split. Each goes to one node.", checkQuestion: task.task } });
+  expect(wrong.phase).toBe("awaiting_check_answer");
+  expect(wrong.how).toContain("send no assessment");
+  const again = await call("submit_answer", { lessonToken: wrong.lessonToken, answer });
+  expect(again).toMatchObject({ answerSaved: true, lessonComplete: true });
+  expect(rows("evidence_events").map(({ result }) => result)).toEqual(["incorrect"]);
+});
+
 it("starts a lesson without teaching when the learner answers unaided", async () => {
   const { call, plan } = await fixture();
   const { planToken } = await plan();
