@@ -69,7 +69,7 @@ export const OnboardingIntakeSchema = z.strictObject({
     minutesPerDay: z.number().min(0.5).optional(),
     daysPerWeek: z.number().min(0.5).lt(7.5).optional(),
     minutesPerWeek: z.number().min(0.5).optional(),
-  }).optional(),
+  }).nullable().optional(),
   stack: z.array(area).optional(),
   mustCover: z.array(area).optional(),
   weakAreas: z.array(area).optional(),
@@ -413,7 +413,7 @@ function matchesPreparation(
     context.deadlineAt !== proposal.timeBudget.deadlineAt ||
     context.availability.minutesPerDay !== (intake.availability?.minutesPerDay ?? null) ||
     context.availability.daysPerWeek !== (intake.availability?.daysPerWeek ?? null) ||
-    context.availability.minutesPerWeek !== proposal.timeBudget.minutesPerWeek
+    context.availability.minutesPerWeek !== (proposal.timeBudget.minutesPerWeek || null)
   ) return false;
 
   const active = context.objectives.filter((objective) => objective.isActive).map((objective) => ({
@@ -469,7 +469,7 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
     }
     const { minutes_per_day: minutesPerDay, days_per_week: daysPerWeek, minutes_per_week: minutesPerWeek } = goal;
     const availability = minutesPerDay !== null && daysPerWeek !== null ? { minutesPerDay, daysPerWeek }
-      : minutesPerWeek !== null ? { minutesPerWeek } : input.intake.availability;
+      : minutesPerWeek !== null ? { minutesPerWeek } : input.intake.availability ?? null;
     return {
       ...input,
       target: { mode: "existing_profile" as const, profileId },

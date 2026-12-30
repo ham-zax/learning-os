@@ -58,7 +58,8 @@ export interface OnboardingIntake {
   purpose?: PreparationPurpose;
   /** undefined = not answered; null = explicitly no fixed deadline. */
   deadlineAt?: string | null;
-  availability?: StudyAvailability;
+  /** undefined = not answered; null = explicitly no fixed study time. */
+  availability?: StudyAvailability | null;
   stack?: IntakeArea[];
   mustCover?: IntakeArea[];
   weakAreas?: IntakeArea[];
@@ -75,7 +76,7 @@ export interface NormalizedOnboardingIntake {
   targetOutcome: string | null;
   purpose: PreparationPurpose | null;
   deadlineAt: string | null | undefined;
-  availability: StudyAvailability | null;
+  availability: StudyAvailability | null | undefined;
   stack: IntakeArea[];
   mustCover: IntakeArea[];
   weakAreas: IntakeArea[];
@@ -354,8 +355,8 @@ function normalizeExperience(areas: readonly ExperienceArea[] | undefined): Expe
   return [...byKey.values()].sort((left, right) => areaSortKey(left).localeCompare(areaSortKey(right)));
 }
 
-function normalizeAvailability(value: StudyAvailability | undefined): StudyAvailability | null {
-  if (!value) return null;
+function normalizeAvailability(value: StudyAvailability | null | undefined): StudyAvailability | null | undefined {
+  if (!value) return value;
   const result: StudyAvailability = {};
   for (const key of ["minutesPerDay", "daysPerWeek", "minutesPerWeek"] as const) {
     const candidate = value[key];
@@ -368,7 +369,7 @@ function normalizeAvailability(value: StudyAvailability | undefined): StudyAvail
   if (result.daysPerWeek !== undefined && result.daysPerWeek > 7) {
     throw new Error("daysPerWeek cannot exceed 7");
   }
-  return Object.keys(result).length > 0 ? result : null;
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function normalizeClaims(claims: readonly SourceClaim[] | undefined): SourceClaim[] {

@@ -49,17 +49,20 @@ export function proposeChange(db: Database.Database, profile: string, goalId: st
     throw new InputError("TOPIC_NOT_IN_PLAN", active ? "No topic in this plan has that name." : "No removed topic has that name. Use addToGoal for a new topic.", false,
       { asked: name, topics: shownTopics(pool) });
   });
+  if (change.noFixedTime && (change.minutesPerDay || change.daysPerWeek)) throw new InputError("INVALID_ARGUMENT", "Choose a time or noFixedTime, not both.");
+  if (change.daysPerWeek && !change.minutesPerDay && before.minutesPerDay === null) throw new InputError("INVALID_ARGUMENT", "daysPerWeek needs minutesPerDay, because this plan has no fixed time.");
   const off = find(change.remove ?? [], true);
   const on = find(change.putBack ?? [], false);
   const after: PlanState = {
-    minutesPerDay: change.minutesPerDay ?? before.minutesPerDay, daysPerWeek: change.daysPerWeek ?? before.daysPerWeek,
+    minutesPerDay: change.noFixedTime ? null : change.minutesPerDay ?? before.minutesPerDay,
+    daysPerWeek: change.noFixedTime ? null : change.daysPerWeek ?? before.daysPerWeek ?? (change.minutesPerDay ? 5 : null),
     deadline: change.deadline === undefined ? before.deadline : deadlineFrom(change.deadline, now),
     removed: [...new Set([...before.removed.filter(id => !on.includes(id)), ...off])].sort(),
   };
   const kept = links.filter(link => !after.removed.includes(link.objective_id)).map(link => link.objective_id);
   if (!kept.length) throw new InputError("EMPTY_PLAN", "A plan needs at least one topic. Add the new topics first, or make a new plan. An unused plan can simply be left.");
   if (same(before, after)) return { unchanged: true as const, topics: shownTopics(kept) };
-  const shown = ({ minutesPerDay, daysPerWeek, deadline }: PlanState) => ({ minutesPerDay, daysPerWeek, deadline: deadline?.slice(0, 10) ?? "none" });
+  const shown = ({ minutesPerDay, daysPerWeek, deadline }: PlanState) => ({ minutesPerDay: minutesPerDay ?? "none", daysPerWeek: daysPerWeek ?? "none", deadline: deadline?.slice(0, 10) ?? "none" });
   const [was, will] = [shown(before), shown(after)];
   return {
     draft: { profile, goalId, before, after } satisfies PlanChange,
@@ -104,7 +107,7 @@ export function applyChange(db: Database.Database, { goalId, before, after }: Pl
     setGoalPreparation(db, {
       goalId, purpose, targetRole: target_role, targetOutcome: target_outcome, deadline: after.deadline,
       minutesPerDay: after.minutesPerDay, daysPerWeek: after.daysPerWeek, confirmedAt: at,
-      minutesPerWeek: after.minutesPerDay && after.daysPerWeek ? after.minutesPerDay * after.daysPerWeek : minutes_per_week,
+      minutesPerWeek: after.minutesPerDay && after.daysPerWeek ? after.minutesPerDay * after.daysPerWeek : after.minutesPerDay === null && after.daysPerWeek === null && before.minutesPerDay !== null ? null : minutes_per_week,
     });
   }).immediate();
 }

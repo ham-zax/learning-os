@@ -686,6 +686,30 @@ it("counts a topic as done only when every part is, and treats its name as all i
   expect((await call("progress")).topicProgress).toBeUndefined();
 });
 
+it("needs no study time, invents none, and lets a plan gain or drop one", async () => {
+  const { call } = await fixture();
+  const draft = await call("plan", { learner: "Ada", topic: "Owls", topics: ["Owl hearing"], goal: "Owls" });
+  expect(draft.schedule).toContain("none");
+  expect(draft.budget).toBeUndefined();
+  expect(Object.keys(draft.defaults)).not.toEqual(expect.arrayContaining(["minutesPerDay"]));
+  expect(JSON.stringify(draft)).not.toMatch(/minutesPer/);
+  await call("confirm_plan", { planToken: draft.planToken, learnerApproved: true });
+  const minutes = async () => (await call("progress")).goal.minutesPerDay;
+  expect(await minutes()).toBeUndefined();
+  expect((await call("next_lesson")).phase).toBe("ready_to_start");
+  const change = async (args: object) => {
+    const { planToken } = await call("plan", { change: args });
+    await call("confirm_plan", { planToken, learnerApproved: true });
+  };
+  const more = await call("plan", { topic: "Owls", topics: ["Owl flight"], addToGoal: "Preparation: Owls" });
+  await call("confirm_plan", { planToken: more.planToken, learnerApproved: true });
+  await change({ minutesPerDay: 10 });
+  expect(await minutes()).toBe(10);
+  await change({ noFixedTime: true });
+  expect(await minutes()).toBeUndefined();
+  await call("plan", { topic: "Bats", topics: ["Bat sonar"], daysPerWeek: 3 }, true);
+});
+
 it("hands the saved lesson back on return instead of asking whether it was read", async () => {
   const { call } = await fixture();
   await planOf(call, ["Owl hearing"]);

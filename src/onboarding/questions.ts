@@ -139,9 +139,9 @@ export function planInformationNeeds(
     availability.minutesPerWeek !== undefined &&
     availability.minutesPerDay * availability.daysPerWeek !== availability.minutesPerWeek;
   if (
-    !availability ||
-    (availability.minutesPerDay === undefined && availability.minutesPerWeek === undefined) ||
-    (availability.minutesPerDay !== undefined &&
+    availability === undefined ||
+    (availability?.minutesPerDay === undefined && availability !== null && availability.minutesPerWeek === undefined) ||
+    (availability?.minutesPerDay !== undefined &&
       availability.minutesPerWeek === undefined &&
       availability.daysPerWeek === undefined) ||
     inconsistentWeeklyBudget

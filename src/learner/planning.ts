@@ -132,6 +132,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       ...selection, saved: false, status: "list_topics", nextAction: "plan",
       how: "The library has no course on this. Do not show this step. Repeat plan with the original details and topics: what they need first, then the rest, with parts for every topic that one right answer could not cover. If the learner asked for one small idea, list just that.",
     };
+    if (input.daysPerWeek !== undefined && input.minutesPerDay === undefined) throw new InputError("INVALID_ARGUMENT", "daysPerWeek needs minutesPerDay. Leave both out if they gave no time for each day.");
     const listed = input.topics ?? [topic];
     const areas = listed.flatMap(item => typeof item === "string" ? [item] : item.parts).map(match);
     const repeated = areas.find((area, index) => areas.findIndex(other => key(other.label) === key(area.label)) !== index);
@@ -152,7 +153,9 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
         targetOutcome: value("goal", input.goal, topic),
         purpose: value("purpose", input.purpose, "long_term_mastery"),
         deadlineAt: value("deadline", input.deadline, null),
-        availability: { minutesPerDay: value("minutesPerDay", input.minutesPerDay, 30), daysPerWeek: value("daysPerWeek", input.daysPerWeek, 5) },
+        // No fixed time is a normal answer. Lessons come one at a time either way.
+        availability: input.minutesPerDay === undefined ? null
+          : { minutesPerDay: input.minutesPerDay, daysPerWeek: value("daysPerWeek", input.daysPerWeek, 5) },
       }),
       mustCover: areas, strengths: input.strongIn?.map(match), weakAreas: input.weakIn?.map(match), exclusions: input.skip?.map(match),
       existingExperience: input.level && areas.map(a => ({ ...a, depth: ({ new: "none", rusty: "none", some: "working", strong: "deep" } as const)[input.level!] })),
@@ -168,7 +171,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
     const planToken = store.draft({ tool: "study_onboard", ...(split.length ? { split } : {}), args: { ...args, missingConcepts: result.missingConcepts,
       planningNow: result.planningNow, confirmationToken: result.confirmationToken } });
     return { ...instructions, ...selection, planToken, status: result.status, learner: profile ?? target.displayName, topics: gather(topics, owner), defaults,
-      goal: proposal.interpretedTarget, purpose: proposal.purpose, budget: proposal.timeBudget, assumptions: proposal.assumptions,
+      goal: proposal.interpretedTarget, purpose: proposal.purpose, ...(intake.availability || extendGoalId ? { budget: proposal.timeBudget } : { schedule: "none. Lessons wait until they come back." }), assumptions: proposal.assumptions,
       custom: result.missingConcepts, deferred: proposal.coverage.filter(c => c.disposition !== "include").map(c => c.label) };
   }
 

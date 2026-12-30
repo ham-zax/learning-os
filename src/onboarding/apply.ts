@@ -851,7 +851,7 @@ export function applyConfirmedOnboarding(
           targetOutcome: proposal.interpretedTarget.outcome,
           minutesPerDay: normalizedIntake.availability?.minutesPerDay ?? null,
           daysPerWeek: normalizedIntake.availability?.daysPerWeek ?? null,
-          minutesPerWeek: proposal.timeBudget.minutesPerWeek,
+          minutesPerWeek: proposal.timeBudget.minutesPerWeek || null,
           confirmedAt: input.confirmedAt,
         });
 
