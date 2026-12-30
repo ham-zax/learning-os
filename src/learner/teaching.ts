@@ -19,6 +19,14 @@ function latestGap(db: Database.Database, objectiveId: string) {
   return { topic: topicOf(db, objectiveId), answer: getAttempt(db, last.attempt_id)?.reconstruction_response_text };
 }
 
+/** Questions they already answered on a skill, so the next one can test another side of it. */
+export function questionsOn(db: Database.Database, objectiveId: string): string[] {
+  return db.prepare(`SELECT challenge.public_prompt FROM attempts attempt
+    JOIN challenge_versions challenge ON challenge.challenge_id = attempt.challenge_id AND challenge.version = attempt.challenge_version
+    WHERE attempt.id IN (SELECT attempt_id FROM evidence_events WHERE objective_id = ? AND attempt_id IS NOT NULL)
+    ORDER BY attempt.id DESC LIMIT 5`).pluck().all(objectiveId).map(text => String(text).slice(0, 300));
+}
+
 // describeGoal retains historical independent successes. On the learner surface
 // a later unresolved check takes precedence until the next effective attempt.
 export function withOpenGaps(db: Database.Database, goalId: string, summary: Record<string, unknown>) {
@@ -52,10 +60,10 @@ function askFirst(db: Database.Database, goalId: string, now: number) {
 }
 
 const styles = [
-  "Give a small real task and ask what they would do and why.",
-  "Show something with a mistake in it, and ask what goes wrong and why. Do not say that this is the mistake you mean.",
-  "Offer two reasonable choices for a new situation, and ask which fits and what it costs.",
-  "Change one condition, and ask what happens now and why.",
+  "Have them use it: a small real task, a real event, or something they write or say themselves.",
+  "Show something with a mistake or a weak claim in it, and ask what is wrong and why. Do not say that this is the mistake you mean.",
+  "Compare two choices, causes or points of view, and ask which is stronger here and what speaks against it.",
+  "Change one condition and ask what follows, or ask how we know this is true.",
 ];
 // "Explain" is the only skill recorded for a topic outside the library. Without
 // this, the learner is asked to explain the same idea at every return.
@@ -64,7 +72,7 @@ function nextStyle(db: Database.Database, intent: { objectiveId: string; capabil
   const graded = getEffectiveEvidenceEventsByObjective(db, intent.objectiveId).filter(event => event.attempt_id !== null && event.result !== "ungradable");
   if (graded.at(-1)?.result !== "correct") return;
   const right = graded.filter(event => event.result === "correct").length;
-  return `They got this right before, so ask a different kind of question about it. ${styles[(right - 1) % styles.length]}`;
+  return `They got this right before, so ask a different kind of question about the same subject matter. ${styles[(right - 1) % styles.length]} If that does not fit the subject, choose another kind.`;
 }
 
 export function opening(db: Database.Database, state: TrackedSessionState, now = Date.now()) {

@@ -7,6 +7,7 @@ import type { privateStore } from "./private-store.js";
 import type { createTrail } from "./trail.js";
 import { InputError } from "./input-error.js";
 import type Database from "better-sqlite3";
+import { gather, saveParts, type Topic } from "./parts.js";
 import { applyChange, loose, proposeChange, type PlanChange } from "./change-plan.js";
 
 type Result = Record<string, unknown>;
@@ -126,7 +127,17 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
         how: "These come from the learner's own questions. Draft a short list of small topics, first to last: what the subject needs first, then what they asked about. Include a nearby topic only where the subject needs it, and add important parts they have not met. Asking is not knowing, so skip nothing. Then repeat plan with topics and the original details.",
       };
     }
-    const areas = (input.topics ?? [topic]).map(match);
+    // One topic for a whole subject would count as known after one good answer.
+    if (!input.topics && "custom" in match(topic)) return {
+      ...selection, saved: false, status: "list_topics", nextAction: "plan",
+      how: "The library has no course on this. Do not show this step. Repeat plan with the original details and topics: what they need first, then the rest, with parts for every topic that one right answer could not cover. If the learner asked for one small idea, list just that.",
+    };
+    const listed = input.topics ?? [topic];
+    const areas = listed.flatMap(item => typeof item === "string" ? [item] : item.parts).map(match);
+    const repeated = areas.find((area, index) => areas.findIndex(other => key(other.label) === key(area.label)) !== index);
+    if (repeated) throw new InputError("INVALID_ARGUMENT", `Two topics or parts are called ${repeated.label}. Give each its own name.`);
+    const split: Topic[] = listed.flatMap(item => typeof item === "string" ? [] : [{ topic: item.topic, parts: item.parts.map(part => match(part).label) }]);
+    const owner = new Map(split.flatMap(item => item.parts.map(part => [part, item.topic] as const)));
     const defaults: Result = {};
     const value = <T>(field: string, actual: T | undefined, fallback: T) => actual ?? (defaults[field] = fallback);
     const target = profile ? { mode: "existing_profile", profileId: profile }
@@ -154,17 +165,19 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       saved: false, status: "needs_topics", nextAction: "plan", how: "Choose at least one included topic and resolve any open questions.",
       questions: proposal.unresolvedQuestions,
     };
-    const planToken = store.draft({ tool: "study_onboard", args: { ...args, missingConcepts: result.missingConcepts,
+    const planToken = store.draft({ tool: "study_onboard", ...(split.length ? { split } : {}), args: { ...args, missingConcepts: result.missingConcepts,
       planningNow: result.planningNow, confirmationToken: result.confirmationToken } });
-    return { ...instructions, ...selection, planToken, status: result.status, learner: profile ?? target.displayName, topics, defaults,
+    return { ...instructions, ...selection, planToken, status: result.status, learner: profile ?? target.displayName, topics: gather(topics, owner), defaults,
       goal: proposal.interpretedTarget, purpose: proposal.purpose, budget: proposal.timeBudget, assumptions: proposal.assumptions,
       custom: result.missingConcepts, deferred: proposal.coverage.filter(c => c.disposition !== "include").map(c => c.label) };
   }
 
   async function confirm({ planToken }: z.infer<typeof ConfirmPlanSchema>) {
-    const { tool, args } = store.approved(planToken);
+    const { tool, args, split } = store.approved(planToken);
     if (tool === "change") return saveChange(args as unknown as PlanChange);
     const result = await study(tool, { ...args, action: "confirm", confirmed: true });
+    const saved = (result.profile as { id?: string } | undefined)?.id;
+    if (split && saved) withProfile(saved, db => saveParts(db, result.goalId as string, split));
     trail.adopt((result.profile as {id?: string})?.id ?? null);
     return { saved: true, status: result.status, learner: (result.profile as {id?: string})?.id ?? result.profile,
       goal: result.goalId, nextAction: "next_lesson", how: "Use next_lesson with this learner and goal when ready." };

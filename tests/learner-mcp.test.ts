@@ -98,7 +98,10 @@ it("persists only private drafts before approval and resumes across every restar
     expect((await call("plan", { topic, topics: choice.choices })).planToken).toBeTruthy();
   }
   expect((await call("plan", { topic: "My owls", topics: [] })).planToken).toBeUndefined();
-  expect((await call("plan", { topic: "My owls" })).custom[0].title).toBe("My owls");
+  const vague = await call("plan", { topic: "My owls" });
+  expect(vague).toMatchObject({ saved: false, status: "list_topics" });
+  expect(vague.planToken).toBeUndefined();
+  expect((await call("plan", { topic: "My owls", topics: ["My owls"] })).custom[0].title).toBe("My owls");
   const { planToken, topics, defaults } = await plan();
   expect(topics).toEqual(["Scalability Fundamentals", "Caching"]);
   expect(defaults.daysPerWeek).toBe(5);
@@ -541,7 +544,7 @@ it("counts a repeated call once and does not mix unrelated subjects", async () =
   const other = await call("teach", { question: "how do mortgages work", topic: "Mortgages" });
   expect(other.askedBefore).toBeUndefined();
   expect((await call("progress")).explored).toMatchObject([{ topic: "Mortgages", times: 1 }, { topic: "LangGraph", times: 1 }]);
-  expect((await call("plan", { topic: "Mortgages" })).planToken).toBeTruthy();
+  expect((await call("plan", { topic: "Mortgages", topics: ["Mortgages"] })).planToken).toBeTruthy();
 });
 
 it("lets the learner turn remembering off, forget questions, and keeps the trail in backups", async () => {
@@ -639,7 +642,7 @@ it("keeps the pages a lesson was taught from, and varies the question after a ri
   await planOf(call, ["Owl hearing"]);
   const url = "https://docs.example.com/owls";
   const first = await call("next_lesson");
-  expect(first.sourceNote).toContain("official documentation");
+  expect(first.sourceNote).toMatch(/official documentation for software.*museum/);
   expect(first.savedSources).toBeUndefined();
   expect(first.questionStyle).toBeUndefined();
   await call("start_lesson", { lessonToken: first.lessonToken, task: "Why?", criteria: ["x"], sources: ["not a link"] }, true);
@@ -652,6 +655,45 @@ it("keeps the pages a lesson was taught from, and varies the question after a ri
   expect(later.savedSources).toMatchObject([{ url }]);
   expect(later.questionStyle).toContain("different kind of question");
   expect((await call("next_lesson", { mode: "mock" })).questionStyle).toBeUndefined();
+});
+
+it("counts a topic as done only when every part is, and treats its name as all its parts", async () => {
+  const { call } = await fixture();
+  const terror = { topic: "The Terror", parts: ["Law of Suspects", "Fall of Robespierre"] };
+  const plan = (topics: unknown[], more = {}, error = false) => call("plan", { learner: "Ada", topic: "French Revolution", topics, ...more }, error);
+  await plan([terror, "Law of Suspects"], {}, true);
+  const draft = await plan([terror, "Tennis Court Oath"], { goal: "History" });
+  expect(draft.topics).toEqual([terror, "Tennis Court Oath"]);
+  const approve = { planToken: draft.planToken, learnerApproved: true };
+  await call("confirm_plan", approve);
+  await call("confirm_plan", approve);
+  const lesson = async () => {
+    const next = await call("next_lesson");
+    const { lessonToken } = await call("start_lesson", { lessonToken: next.lessonToken, task: `Why ${next.partOfTopic?.thisPart}?`, criteria: ["x"] });
+    await call("submit_answer", { lessonToken, answer: "Because.", assessment: right });
+    return next;
+  };
+  expect((await lesson()).partOfTopic).toMatchObject({ topic: "The Terror", thisPart: "Law of Suspects", otherParts: ["Fall of Robespierre"] });
+  expect((await call("progress")).topicProgress).toEqual([{ topic: "The Terror", partsDoneWithoutHelp: 1, parts: 2, left: ["Fall of Robespierre"] }]);
+  expect((await call("teach", { question: "What was the Terror?", topic: "The Terror" })).learningGoal).toBeTruthy();
+  expect((await lesson()).partOfTopic.thisPart).toBe("Fall of Robespierre");
+  expect((await call("progress")).topicProgress).toEqual([{ topic: "The Terror", partsDoneWithoutHelp: 2, parts: 2, complete: true }]);
+  expect((await lesson()).partOfTopic).toBeUndefined();
+  expect((await call("next_lesson", { mode: "practice" })).questionsSoFar).toHaveLength(1);
+  const change = await call("plan", { change: { remove: ["The Terror"] } });
+  expect(change).toMatchObject({ removes: [terror], topics: ["Tennis Court Oath"] });
+  await call("confirm_plan", { planToken: change.planToken, learnerApproved: true });
+  expect((await call("progress")).topicProgress).toBeUndefined();
+});
+
+it("hands the saved lesson back on return instead of asking whether it was read", async () => {
+  const { call } = await fixture();
+  await planOf(call, ["Owl hearing"]);
+  const { lessonToken } = await call("next_lesson");
+  await call("start_lesson", { lessonToken, task: "Where is the mouse?", criteria: ["x"], lesson: "One ear sits higher.", learnerWorksOut: "height" });
+  const back = await call("next_lesson");
+  expect(back).toMatchObject({ phase: "awaiting_answer", savedLesson: "One ear sits higher.", how: expect.stringContaining("recap savedLesson") });
+  expect(JSON.stringify(back)).not.toContain("Did you get to read");
 });
 
 it("backs up a store that holds an unfinished file from a crash, but no other stranger", async () => {

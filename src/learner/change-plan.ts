@@ -7,6 +7,7 @@ import { InputError } from "./input-error.js";
 import { listResumableSessions } from "../kernel/foundation.js";
 import { topicOf } from "../learner-view.js";
 import type { PlanSchema } from "./catalog.js";
+import { gather, partsNamed, topicsByPart } from "./parts.js";
 import { compareTopic } from "./trail.js";
 
 type Change = NonNullable<z.infer<typeof PlanSchema>["change"]>;
@@ -37,12 +38,16 @@ function deadlineFrom(value: string, now: number): string | null {
 export function proposeChange(db: Database.Database, profile: string, goalId: string, change: Change, now = Date.now()) {
   const before = stateOf(db, goalId);
   const links = getGoalObjectives(db, goalId, { includeInactive: true });
+  const owner = topicsByPart(db, goalId);
+  const shownTopics = (ids: readonly string[]) => gather(names(db, ids), owner);
   const find = (wanted: readonly string[], active: boolean) => wanted.flatMap(name => {
     const pool = links.filter(link => !!link.is_active === active).map(link => link.objective_id);
-    const found = pool.filter(id => compareTopic(topicOf(db, id), name) === "same");
+    // Naming a topic means all its parts.
+    const parts = partsNamed(owner, name);
+    const found = pool.filter(id => compareTopic(topicOf(db, id), name) === "same" || parts.includes(topicOf(db, id)));
     if (found.length) return found;
     throw new InputError("TOPIC_NOT_IN_PLAN", active ? "No topic in this plan has that name." : "No removed topic has that name. Use addToGoal for a new topic.", false,
-      { asked: name, topics: names(db, pool) });
+      { asked: name, topics: shownTopics(pool) });
   });
   const off = find(change.remove ?? [], true);
   const on = find(change.putBack ?? [], false);
@@ -53,15 +58,15 @@ export function proposeChange(db: Database.Database, profile: string, goalId: st
   };
   const kept = links.filter(link => !after.removed.includes(link.objective_id)).map(link => link.objective_id);
   if (!kept.length) throw new InputError("EMPTY_PLAN", "A plan needs at least one topic. Add the new topics first, or make a new plan. An unused plan can simply be left.");
-  if (same(before, after)) return { unchanged: true as const, topics: names(db, kept) };
+  if (same(before, after)) return { unchanged: true as const, topics: shownTopics(kept) };
   const shown = ({ minutesPerDay, daysPerWeek, deadline }: PlanState) => ({ minutesPerDay, daysPerWeek, deadline: deadline?.slice(0, 10) ?? "none" });
   const [was, will] = [shown(before), shown(after)];
   return {
     draft: { profile, goalId, before, after } satisfies PlanChange,
     preview: {
-      goal: getGoal(db, goalId)?.name, topics: names(db, kept),
-      ...(off.length ? { removes: names(db, off), removesNote: "Past answers stay saved. An unanswered question on it is closed without a mark. putBack brings the topic back later." } : {}),
-      ...(on.length ? { putsBack: names(db, on) } : {}),
+      goal: getGoal(db, goalId)?.name, topics: shownTopics(kept),
+      ...(off.length ? { removes: shownTopics(off), removesNote: "Past answers stay saved. An unanswered question on it is closed without a mark. putBack brings the topic back later." } : {}),
+      ...(on.length ? { putsBack: shownTopics(on) } : {}),
       ...Object.fromEntries((["minutesPerDay", "daysPerWeek", "deadline"] as const).filter(field => was[field] !== will[field])
         .map(field => [field, { from: was[field], to: will[field] }])),
     },

@@ -38,7 +38,10 @@ export const ProgressSchema = z.strictObject({
 
 export const PlanSchema = z.strictObject({
   topic: text.max(200).optional().describe("What to learn, as the learner said it. Omit only with change."),
-  topics: z.array(text.max(200)).max(20).optional().describe("The topics to teach, first to last. Omit at first; the reply offers choices from the library or their own questions. For any other broad subject, list a few small topics yourself."),
+  topics: z.array(z.union([text.max(200), z.strictObject({
+    topic: text.max(200),
+    parts: z.array(text.max(200)).min(2).max(6).describe("One idea each, first to last, named so it is clear on its own. Each part gets its own lesson, mark and reviews."),
+  })])).max(20).optional().describe("The topics to teach, first to last. Omit at first; the reply offers choices from the library or their own questions. For any other subject, list them yourself. Ask of each topic: could one right answer show they know all of it? If not, give its parts. The Terror needs parts; how rain shadows form does not."),
   goal: text.max(500).optional().describe("Why, in the learner's words."),
   minutesPerDay: z.number().min(1).max(1440).optional(),
   daysPerWeek: z.number().min(1).max(7).optional(),
@@ -93,11 +96,11 @@ export const NextLessonSchema = z.strictObject({
 
 export const StartLessonSchema = z.strictObject({
   lessonToken,
-  task: text.max(2048).describe("The one question the learner will answer, about one idea. Not two problems at once. Ask for a prediction, diagnosis or choice with a reason, not for definitions or labels. Do not state the conclusion in it."),
+  task: text.max(2048).describe("The one question the learner will answer, about one idea. Not two problems at once. Fit it to the subject. How something works: a prediction, diagnosis or choice with a reason. History: a cause, what a source shows, or another side's view, about the real events. A language: they write or say it themselves, with no options to pick from. Words, dates or names: recall from memory, then use. A debated question: an argument. Do not ask for definitions elsewhere, and do not state the conclusion in it."),
   criteria: z.array(z.union([text.max(512), z.strictObject({ text: text.max(512), checksClaims: z.array(text).optional().describe("Only a claimId from activeClaims. Usually omit.") })])).min(1).max(5)
-    .describe("What a correct answer must show. Fixed now, and never shown to the learner before they answer."),
+    .describe("What a correct answer must show. Fixed now, and never shown to the learner before they answer. Where experts disagree, check the reasoning, not which side they take."),
   learnerWorksOut: text.max(512).optional().describe("Needed with lesson; write it first. The conclusion the learner must reach alone, which neither lesson nor task states. Private."),
-  lesson: z.string().optional().describe("The exact teaching you will show before the task. Teach what this question needs, at their level: explain each new term when it first appears, and leave out every related term the question can be answered without. Give one simpler example from a different situation, and say when the idea does not help. Skip basics they know. If they ask for more, go as deep as they want. It must not state learnerWorksOut. Omit if the learner answers unaided."),
+  lesson: z.string().optional().describe("The exact teaching you will show before the task. Teach what this question needs, at their level: explain each new term when it first appears, and leave out every related term the question can be answered without. Give one simpler example from a different situation, and say when the idea does not help. Skip basics they know. For words, dates or names, teach a useful set that belongs together, and have the question use most of it. If they ask for more, go as deep as they want. It must not state learnerWorksOut. Omit if the learner answers unaided."),
   context: text.max(4096).optional().describe("Code or facts shown with the task."),
   sources: z.array(z.url({ protocol: /^https$/u }).max(500)).max(5).optional().describe("Web pages you opened in this chat and taught from. Never a link from memory. Saved for later lessons on this topic."),
   taskFamily: text.max(128).optional().describe("Short stable name for this kind of task. Reuse it for rewordings."),
@@ -173,7 +176,7 @@ export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It rem
 
 Every reply says what was saved and has nextAction. Follow it. Use the newest lessonToken. These replies are private notes to you. Do not talk to the learner about saving, recording or marking, unless something could not be saved or they ask. Never say something was saved when saved is false or a call failed. After a timeout resume with next_lesson to check progress. You can safely repeat the same start_lesson or submit_answer with its original token.
 
-In lessons, ask for a prediction, diagnosis or choice and why, in a case your teaching did not solve. If your lesson or the question itself already states the answer, change it. Teach the words they need and where the idea fails. Correct a misconception and let them retry. Judge only the missing link on that check. Follow the returned move.
+Any subject works, not only technical ones. In lessons, ask for what the subject needs, in a case your teaching did not solve: a reasoned prediction, a cause, a sentence in the new language, words from memory, an argument. Where experts disagree, say so and never mark one side as the only right one. If your lesson or the question itself already states the answer, change it. Teach the words they need and where the idea fails. Correct a misconception and let them retry. Judge only the missing link on that check. Follow the returned move.
 
 Send the learner's words exactly. Never invent an answer or an approval. If their message is not an answer to the open question, reply without submitting it. An answer given after help is progress, but not proof they can do it alone.
 

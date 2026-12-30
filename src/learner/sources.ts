@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { getLearningObjective } from "../kernel/foundation.js";
 import { objectiveOfAttempt } from "../learner-view.js";
 
-export const noCourseNotes = "There are no course notes on this topic. If you can browse, open the official documentation before teaching, teach from it, pass the pages as sources and give the learner the link. If you cannot, teach from memory and never invent a link. For anything that changes between versions, such as names, settings or prices, say once that they should check the official documentation.";
+export const noCourseNotes = "There are no course notes on this topic. If you can browse, open a page you can trust before teaching: the official documentation for software, or a museum, university, public body or good reference work for other subjects. Teach from it, pass the pages as sources and give the learner the link. If you cannot browse, teach from memory and never invent a link, quotation or date. When a detail may be outdated or you are unsure of it, say so once.";
 
 const prefix = (conceptId: string) => `source:${conceptId}:`;
 

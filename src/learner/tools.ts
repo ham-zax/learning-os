@@ -6,7 +6,7 @@
  * question a call belongs to, what is already saved, and what comes next.
  */
 import { deriveTeachingDecision, type TeachingDecision } from "../teacher-decision.js";
-import { checkGuidance, explain, hasGap, lessonGuidance, oneOffRule, opening, verdictOnly, withOpenGaps } from "./teaching.js";
+import { checkGuidance, explain, hasGap, questionsOn, lessonGuidance, oneOffRule, opening, verdictOnly, withOpenGaps } from "./teaching.js";
 import { InputError } from "./input-error.js";
 import { privateStore } from "./private-store.js";
 import type Database from "better-sqlite3";
@@ -27,6 +27,7 @@ import {
 import { getTeachingContractSlice } from "../teacher-guidance.js";
 import { createPlanning } from "./planning.js";
 import { compareTopic, createTrail } from "./trail.js";
+import { topicProgress, topicsByPart } from "./parts.js";
 import { noCourseNotes, saveSources, sourcesOf } from "./sources.js";
 
 type Result = Record<string, unknown>;
@@ -260,6 +261,8 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     const { how, rules, move: decision, level } = lessonGuidance(state, info,
       (result.teachingDecision as TeachingDecision | undefined) ?? deriveTeachingDecision(state),
       (result.teachingGuidance as { situations: string[] } | undefined)?.situations ?? [], !!held);
+    // With the lesson at hand there is no need to ask whether it arrived.
+    const shownRules = extra.savedLesson ? rules.filter(rule => !rule.startsWith("If an interruption left delivery uncertain")) : rules;
     const details = forTeacher(info.strong && "pedagogy" in state
       ? { ...state, pedagogy: { ...state.pedagogy, stage: "independent", scaffold: "independent" } } : state);
     const teachingDecision = decision && {
@@ -300,7 +303,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       ...(info.questionStyle ? { questionStyle: info.questionStyle } : {}),
       ...(own.sources.length ? { savedSources: own.sources } : {}),
       ...(own.note ? { sourceNote: own.note } : {}),
-      ...(rules.length ? { teachingRules: guidance(rules) } : {}),
+      ...(shownRules.length ? { teachingRules: guidance(shownRules) } : {}),
       ...(teachingDecision ? { teachingDecision } : {}),
       ...(details ? { details } : {}),
     };
@@ -318,9 +321,11 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     return withProfile(profile, (db) => {
       const near: Array<{ goal: string; topic: string }> = [];
       for (const goal of listGoals(db)) {
+        const owner = topicsByPart(db, goal.id);
         for (const id of new Set(getGoalObjectives(db, goal.id).map((link) => getLearningObjective(db, link.objective_id)?.concept_id))) {
           const concept = id ? getConcept(db, id) : undefined;
-          const match = concept && compareTopic(concept.title, topic, partOf);
+          const whole = concept && owner.get(concept.title);
+          const match = concept && (whole && compareTopic(whole, topic, partOf) === "same" ? "same" : compareTopic(concept.title, topic, partOf));
           if (match === "same") {
             const link = findLearningGoal(db, profile, { topicId: concept!.topic_id, conceptId: concept!.id }, new Date().toISOString());
             if (link) return { link, near: [], sources: sourcesOf(db, concept!.id) };
@@ -430,14 +435,17 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     if (show === "details") {
       const { profile: _profile, ...report } = await study("study_status", { view: "progress", profile, goalId });
       const summary = withProfile(profile, db => withOpenGaps(db, goalId, report.summary as Result));
-      return { learner, ...report, summary, nextStep: publicStep(report.nextStep), guidance: guidance(report.guidance), ...others };
+      const topics = withProfile(profile, db => topicProgress(db, goalId, (summary.doneWithoutHelp as string[] | undefined) ?? []));
+      return { learner, ...report, summary, ...(topics.length ? { topicProgress: topics } : {}), nextStep: publicStep(report.nextStep), guidance: guidance(report.guidance), ...others };
     }
     const status = await study("study_status", { profile, goalId });
     const goal = withProfile(profile, db => withOpenGaps(db, goalId, status.goal as Result));
+    const topics = withProfile(profile, db => topicProgress(db, goalId, (goal.doneWithoutHelp as string[] | undefined) ?? []));
     const nextStep = publicStep(status.nextStep) as { kind?: string };
     const explored = trail.summary(profile, 8);
     return {
       learner, goal: forTeacher({ ...goal, id: undefined, byReadiness: undefined }), lastAnswer: status.lastAnswer, nextStep,
+      ...(topics.length ? { topicProgress: topics, topicNote: "The names in goal are parts of these topics. A topic is done only when every part is." } : {}),
       ...(forTeacher(status.activeWeaknesses) ? { knownMistakes: forTeacher(status.activeWeaknesses) } : {}),
       guidance: guidance(status.guidance), ...others,
       ...(explored.length ? { explored, exploredNote } : {}),
@@ -510,9 +518,28 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       if (pending) return submitAnswer({ lessonToken: token, answer: pending.words });
     }
     if (result.state?.phase === "recommendation") {
+      const { intent } = result.state;
+      const { part, topic, parts, asked } = withProfile(scope.profile, db => {
+        const owner = topicsByPart(db, scope.goalId);
+        const part = getConcept(db, intent.conceptId)?.title ?? "";
+        const topic = owner.get(part);
+        return { part, topic, parts: [...owner].filter(([, name]) => name === topic).map(([name]) => name), asked: questionsOn(db, intent.objectiveId) };
+      });
+      if (topic) extra.partOfTopic = { topic, thisPart: part, otherParts: parts.filter(name => name !== part), note: "Teach and ask about this part only. The others have their own lessons." };
+      if (asked.length) Object.assign(extra, { questionsSoFar: asked, questionsNote: `If ${part} has a side these have not touched, ask about that side now.` });
       const title = withProfile(scope.profile, (db) => getConcept(db, (result.state as { intent?: { conceptId?: string } }).intent?.conceptId ?? "")?.title);
       const questions = title ? trail.about(scope.profile, title).slice(-3).map(({ question }) => question) : [];
       if (questions.length) Object.assign(extra, { askedBefore: questions, askedBeforeNote: "Their own earlier questions on this topic. Start from them. They do not show what the learner knows." });
+    }
+    if (result.state?.phase === "awaiting_response" && result.state.pedagogy?.stage === "completion") {
+      const { attemptId } = result.state;
+      const taught = withProfile(result.state.profile, db => attemptId === null ? undefined : db.prepare(
+        "SELECT a.content FROM exposure_events e JOIN teaching_artifacts a ON e.teaching_artifact_id = a.id WHERE e.attempt_id = ? AND e.exposure_type IN ('worked_example_shown', 'explanation_shown') ORDER BY e.seq LIMIT 1"
+      ).pluck().get(attemptId)) as string | undefined;
+      if (taught) Object.assign(extra, {
+        savedLesson: taught.slice(taught.indexOf("\n\n") + 2),
+        how: "This lesson is unfinished. If this is a new chat or time has passed, recap savedLesson in a sentence or two. Then show the question and wait. Do not ask whether they read it. When they answer, call submit_answer with their exact words.",
+      });
     }
     const phase = result.state?.phase;
     const isUnfinished = phase !== "recommendation" && phase !== "no_action" && phase !== "needs_budget";
