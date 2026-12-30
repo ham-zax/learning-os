@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { backupLearnerStore, restoreLearnerStore } from "../src/profile/index.js";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { createLearningOsRuntime } from "../src/runtime.js";
 import { privateStore } from "../src/learner/private-store.js";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -233,7 +234,7 @@ it("separates wrong answers, correction, reconstruction and mark revision", asyn
   const retry = await call("submit_answer", { lessonToken, answer });
   expect(retry.lessonToken).toBe(correction.lessonToken);
   await call("submit_answer", { lessonToken, answer: "changed" }, true);
-  const args = { lessonToken: correction.lessonToken, answer: "Because work is distributed." };
+  const args = { lessonToken: correction.lessonToken, answer: "Because work is distributed.", linkDemonstrated: true };
   expect((await call("submit_answer", args)).lessonComplete).toBe(true);
   await call("submit_answer", args);
   expect(rows().map(x => x.response_text)).toEqual([answer,args.answer]);
@@ -353,8 +354,8 @@ it("keeps the first wrong mark after a second try at the same question", async (
     assessment: { result: "incorrect", metCriteria: [], reason: "Splits one request." },
     feedback: { explanation: "A request is not split. Each goes to one node.", checkQuestion: task.task } });
   expect(wrong.phase).toBe("awaiting_check_answer");
-  expect(wrong.how).toContain("send no assessment");
-  const again = await call("submit_answer", { lessonToken: wrong.lessonToken, answer });
+  expect(wrong.how).toContain("linkDemonstrated");
+  const again = await call("submit_answer", { lessonToken: wrong.lessonToken, answer, linkDemonstrated: true });
   expect(again).toMatchObject({ answerSaved: true, lessonComplete: true });
   expect(rows("evidence_events").map(({ result }) => result)).toEqual(["incorrect"]);
 });
@@ -564,4 +565,248 @@ it("lets the learner turn remembering off, forget questions, and keeps the trail
   restoreLearnerStore(copy, restored);
   const again = await fixture({}, restored);
   expect((await again.call("progress")).explored).toMatchObject([{ topic: "LangGraph", times: 1 }]);
+});
+
+const miss = { result: "incorrect", reason: "Splits a single request.", metCriteria: [] };
+async function checkFixture() {
+  const source = await fixture();
+  const { lessonToken } = await source.open();
+  const marked = await source.call("submit_answer", { lessonToken, answer: "One request is split.", assessment: miss });
+  expect(marked.teachingDecision.stopWhen).toContain("feedbackSaved");
+  expect(marked.teachingRules.join(" ")).toContain("metaphor");
+  const check = await source.call("submit_answer", { lessonToken, feedback: {
+    explanation: "Each request goes to just one node.", checkQuestion: "Why can throughput rise?",
+  } });
+  expect(check.how).toMatch(/clarify once/i);
+  expect(JSON.stringify([marked, check])).not.toMatch(/repairSaved|action='repair'|reconstructionPrompt|reconstructionQuestion|leave the question pending/i);
+  return { ...source, token: check.lessonToken };
+}
+
+it("recovers only the missing check verdict and preserves the gap across replay and backup", async () => {
+  const { call, token, restart, dataDir, rows, stop } = await checkFixture();
+  const words = "  Still splitting one request.\n";
+  const args = { lessonToken: token, answer: words };
+  expect(await call("submit_answer", args, true)).toMatchObject({ code: "CHECK_VERDICT_REQUIRED", error: expect.stringContaining("linkDemonstrated") });
+  await restart();
+  expect(await call("next_lesson")).toMatchObject({ phase: "check_needs_verdict", savedAnswer: words, lessonToken: token, how: expect.stringContaining("only") });
+  await call("submit_answer", { ...args, answer: "Different", linkDemonstrated: true }, true);
+  await call("submit_answer", { lessonToken: token, declined: true }, true);
+  const closed = await call("submit_answer", { lessonToken: token, linkDemonstrated: false });
+  expect(closed).toMatchObject({ phase: "gap_still_open", linkDemonstrated: false, nextAction: "save_help",
+    nextStep: { thisTopicReturns: expect.any(String) }, teachingDecision: { recommendedMove: "explain_directly" } });
+  expect(rows("attempts")[0]).toMatchObject({ response_text: "One request is split.", reconstruction_response_text: words });
+  expect(rows().at(-1)?.response_text).toBe(words);
+  expect(rows("sessions")[0]).toMatchObject({ phase: "complete", reconstruction_status: "completed" });
+  expect(rows("teaching_artifacts").filter(x => String(x.id).startsWith("open-gap:"))).toHaveLength(1);
+  const retry = { ...args, linkDemonstrated: false };
+  expect(await call("submit_answer", retry)).toEqual(closed);
+  expect((await call("submit_answer", { ...retry, linkDemonstrated: true }, true)).code).toBe("VERDICT_CONFLICT");
+  expect((await call("submit_answer", { ...retry, answer: "Different" }, true)).code).toBe("DIFFERENT_ANSWER_SAVED");
+  const solution = { lessonToken: token, kind: "answer", text: "Two nodes can process two separate requests in parallel." };
+  expect(await call("save_help", solution)).toMatchObject({ phase: "gap_still_open", show: solution.text });
+  await call("save_help", solution);
+  expect(rows("exposure_events").map(x => x.exposure_type)).toEqual(["corrective_feedback_shown", "solution_walkthrough"]);
+  expect(rows("evidence_events").map(x => x.result)).toEqual(["incorrect"]);
+  await stop();
+  const snapshot = join(temp(), "copy");
+  await backupLearnerStore(snapshot, { dataDir });
+  const restored = temp();
+  restoreLearnerStore(snapshot, restored);
+  const target = await fixture({}, restored);
+  expect(await target.call("submit_answer", retry)).toMatchObject({ phase: "gap_still_open", show: solution.text });
+  const topic = "Scalability Fundamentals";
+  expect((await target.call("progress")).goal.stillUnclear).toEqual([topic]);
+  expect((await target.call("progress", { show: "details" })).summary.stillUnclear).toEqual([topic]);
+  const next = await target.call("next_lesson");
+  expect(next.stillUnclear).toEqual({ topic, answer: words });
+  const opened = await target.call("start_lesson", { ...task, task: "What happens to two simultaneous requests?", lessonToken: next.lessonToken });
+  await target.call("submit_answer", { lessonToken: opened.lessonToken, answer, assessment });
+  expect((await target.call("progress")).goal.stillUnclear).toBeUndefined();
+});
+
+it("rolls back both answer writes if the open-gap marker cannot be written", async () => {
+  const { call, token, dataDir, rows } = await checkFixture();
+  const db = new Database(join(dataDir, "profiles", "ada", "tutor.db"));
+  try {
+    db.exec(`CREATE TRIGGER fail_marker BEFORE INSERT ON teaching_artifacts WHEN NEW.id LIKE 'open-gap:%'
+      BEGIN SELECT RAISE(ABORT, 'simulated marker failure'); END`);
+    await call("submit_answer", { lessonToken: token, answer: "idk", linkDemonstrated: false }, true);
+    expect(rows().at(-1)?.response_text).toBeNull();
+    expect(rows("attempts")[0]?.reconstruction_response_text).toBeNull();
+    expect(rows("sessions")[0]?.reconstruction_status).toBe("required");
+    db.exec("DROP TRIGGER fail_marker");
+  } finally { db.close(); }
+  expect(await call("next_lesson")).toMatchObject({ phase: "check_needs_verdict", savedAnswer: "idk" });
+  expect((await call("submit_answer", { lessonToken: token, linkDemonstrated: false })).phase).toBe("gap_still_open");
+});
+
+it.each(["ok", "no idea", "i dont know"])("distinguishes a missed check (%s) from refusal", async words => {
+  const { call, token, rows } = await checkFixture();
+  if (words === "ok") await call("submit_answer", { lessonToken: token, answer: words, linkDemonstrated: true }, true);
+  expect((await call("submit_answer", { lessonToken: token, answer: words, linkDemonstrated: false })).phase).toBe("gap_still_open");
+  expect(rows().at(-1)?.response_text).toBe(words);
+});
+
+it("leaves a pause pending and reserves opt-out for explicit refusal", async () => {
+  const { call, token, rows } = await checkFixture();
+  expect((await call("next_lesson")).lessonToken).toBe(token);
+  await call("submit_answer", { lessonToken: token, declined: true });
+  expect((await call("submit_answer", { lessonToken: token, declined: true })).alreadySaved).toBe(true);
+  expect(rows("sessions")[0]?.reconstruction_status).toBe("opted_out");
+  expect(rows("attempts")[0]?.reconstruction_response_text).toBeNull();
+});
+
+it("redirects a third hint on one step to an explanation and leaves the question open", async () => {
+  const { call, open, rows } = await fixture();
+  const { lessonToken } = await open();
+  const hint = (text: string) => call("save_help", { lessonToken, kind: "hint", text });
+  await hint("First");
+  expect((await hint("Second")).teachingDecision.recommendedMove).toBe("change_representation");
+  expect(await hint("Third")).toMatchObject({ saved: false, nextAction: "save_help", teachingDecision: { recommendedMove: "explain_directly" } });
+  expect(rows("hint_observations")).toHaveLength(2);
+  const direct = await call("save_help", { lessonToken, kind: "answer", learnerAsked: "Just tell me", text: "More throughput." });
+  expect(direct.how).toMatch(/stop without a quiz/i);
+  expect(rows("exposure_events")[0]?.exposure_type).toBe("answer_revealed");
+  expect(rows()[0]?.response_text).toBeNull();
+  await call("submit_answer", { lessonToken, answer, assessment });
+  expect(rows("evidence_events")[0]?.retrieval_valid).toBe(0);
+});
+
+it("makes questions optional for a detour and preserves explicit guided teaching", async () => {
+  const { call } = await fixture();
+  const input = { question: "Why does caching help?", topic: "Caching" };
+  const automatic = (await call("teach", input)).teachingDirective.join(" ");
+  expect(automatic).toMatch(/complete answer first.*ignored/i);
+  expect(automatic).not.toContain("ask one reasoning question");
+  const guided = (await call("teach", { ...input, questioning: "guided" })).teachingDirective.join(" ");
+  expect(guided).toContain("Ask one reasoning or inference question");
+  expect(guided).not.toContain("complete answer first");
+});
+
+async function recentPractice() {
+  const { call } = await fixture();
+  const topics = ["Widget branching", "Widget joining", "Widget scaling", "Widget routing"];
+  const { planToken } = await call("plan", { topic: "Widget processing", topics, learner: "Ada" });
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  for (const [i, title] of topics.slice(0, 3).entries()) {
+    const next = await call("next_lesson");
+    expect(next.learnerLevel).toBeUndefined();
+    const { lessonToken } = await call("start_lesson", { ...task, task: "Explain " + title, lessonToken: next.lessonToken });
+    await call("submit_answer", i === 1
+      ? { lessonToken, answer: "Split.", assessment: miss, feedback: { explanation: "Work is shared." } }
+      : { lessonToken, answer, assessment });
+  }
+  return call;
+}
+
+it("asks first on an unfamiliar topic after strong, miss, strong", async () => {
+  const call = await recentPractice();
+  const next = await call("next_lesson");
+  const start = await call("start_lesson", { ...task, lessonToken: next.lessonToken });
+  for (const turn of [next, start, await call("next_lesson")]) {
+    expect(turn.learnerLevel).toContain("demanding");
+    expect(turn.teachingDecision.recommendedMove).toBe("ask_independently");
+    expect(turn.details.pedagogy.stage).toBe("independent");
+    expect(JSON.stringify(turn)).not.toMatch(/worked[ _]example|teach before testing|new or rusty/i);
+  }
+});
+
+it("expires recent strength after fifteen days without changing the topic", async () => {
+  const call = await recentPractice();
+  const next = await call("next_lesson");
+  expect(next.learnerLevel).toContain("demanding");
+  await call("start_lesson", { ...task, lessonToken: next.lessonToken });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(Date.now() + 15 * 86400000);
+    const later = await call("next_lesson");
+    expect(later.learnerLevel).toBeUndefined();
+    expect(later.teachingDecision.recommendedMove).toBe("offer_worked_example");
+    expect(later.how).toMatch(/teach the basics/i);
+  } finally { vi.useRealTimers(); }
+});
+
+it("keeps the last gap and teaching out of unaided review, interview and mock prompts", async () => {
+  const { call, token } = await checkFixture();
+  const answer = "Still splitting a private widget";
+  const { nextStep } = await call("submit_answer", { lessonToken: token, answer, linkDemonstrated: false });
+  await call("save_help", { lessonToken: token, kind: "answer", text: "Private solution trace." });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(Date.parse(nextStep.thisTopicReturns) + 1000);
+    for (const mode of ["interview", "mock", "review"]) {
+      const next = await call("next_lesson", { mode });
+      expect(next.details.intent).toMatchObject({ deliveryContext: mode, reasonKind: "due_retrieval" });
+      expect(next.details.pedagogy.stage).toBe("independent");
+      expect(JSON.stringify(next)).not.toMatch(/stillUnclear|private widget|Private solution trace|offer_worked_example/);
+      if (mode === "review") {
+        const start = await call("start_lesson", { lessonToken: next.lessonToken, ...task, task: "Compare two pools." });
+        expect(start.teachingDecision.recommendedMove).toBe("ask_independently");
+        expect(start.stillUnclear).toBeUndefined();
+      }
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+it("keeps explicit requests for the basics ahead of recent successes", async () => {
+  const { call } = await fixture();
+  const { planToken } = await call("plan", { topic: "Widget processing", topics: ["Widget A", "Widget B", "Widget C"], level: "new" });
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  for (const title of ["Widget A", "Widget B"]) {
+    const { lessonToken } = await call("next_lesson");
+    const start = await call("start_lesson", { ...task, lessonToken, task: "Explain " + title });
+    await call("submit_answer", { lessonToken: start.lessonToken, answer, assessment });
+  }
+  const third = await call("next_lesson");
+  expect(third.learnerLevel).toContain("basics");
+  expect(third.how).toContain("Teach the basics");
+  expect(third.teachingRules.join(" ")).toContain("analogy");
+  expect(third.teachingDecision.recommendedMove).not.toBe("ask_independently");
+});
+
+it("leaves legacy guidance and check validation byte-identical across learner calls", async () => {
+  const { stop, dataDir, token } = await checkFixture();
+  await stop();
+  const legacy = createLearningOsRuntime({ dataDir, reposConfig: { repos: {} } });
+  const learner = legacy.forCatalog("learner");
+  const snapshot = async () => JSON.stringify([
+    legacy.getTools(), legacy.instructions,
+    await legacy.callTool("study_resume", { profile: "ada", oneEpisode: true }),
+    await legacy.callTool("teach_topic", { question: "Why does caching help?" }),
+  ]);
+  try {
+    const before = await snapshot();
+    expect(before).toContain("ask one reasoning question");
+    expect(before).toContain("leave the question pending");
+    await learner.callTool("teach", { question: "Why does caching help?", topic: "Caching" });
+    await learner.callTool("next_lesson");
+    await expect(learner.callTool("submit_answer", { lessonToken: token, answer: "idk" })).rejects.toMatchObject({ code: "CHECK_VERDICT_REQUIRED" });
+    const reconstruct = (outcome: string) => legacy.callTool("study_repair", {
+      profile: "ada", attemptId: 1, action: "reconstruct", outcome, responseText: "idk",
+    });
+    await expect(reconstruct("unresolved")).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(reconstruct("completed")).rejects.toMatchObject({ code: "RECONSTRUCTION_RESPONSE_REQUIRED" });
+    expect(await snapshot()).toBe(before);
+  } finally { legacy.close(); }
+});
+
+it("keeps an earlier independent success in evidence but reports a later gap on that topic", async () => {
+  const { call, open, rows } = await fixture();
+  const { lessonToken } = await open();
+  const first = await call("submit_answer", { lessonToken, answer, assessment });
+  const topic = "Scalability Fundamentals";
+  expect((await call("progress")).goal.doneWithoutHelp).toContain(topic);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(Date.parse(first.nextStep.thisTopicReturns) + 1000);
+    const review = await call("next_lesson", { mode: "review" });
+    const started = await call("start_lesson", { lessonToken: review.lessonToken, ...task, task: "Explain a four-node pool." });
+    const check = await call("submit_answer", { lessonToken: started.lessonToken, answer: "Split requests.", assessment: miss,
+      feedback: { explanation: "A request goes to one node.", checkQuestion: "What changes with four nodes?" } });
+    await call("submit_answer", { lessonToken: check.lessonToken, answer: "It splits in four.", linkDemonstrated: false });
+    const { goal } = await call("progress");
+    expect(goal.stillUnclear).toContain(topic);
+    expect(goal.doneWithoutHelp ?? []).not.toContain(topic);
+    expect(rows("evidence_events").map(x => x.result)).toEqual(["correct", "incorrect"]);
+  } finally { vi.useRealTimers(); }
 });

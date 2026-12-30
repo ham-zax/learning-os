@@ -1,11 +1,12 @@
 /**
  * Learner tools: the workflow behind the eight-tool catalog.
  *
- * Every write goes through the existing study operations, so evidence rules, idempotency and recovery
+ * Writes go through the study operations or kernel, so evidence rules, idempotency and recovery
  * stay in one place. This layer owns what an agent should not have to carry: which learner, goal and
  * question a call belongs to, what is already saved, and what comes next.
  */
 import { deriveTeachingDecision, type TeachingDecision } from "../teacher-decision.js";
+import { checkGuidance, explain, hasGap, lessonGuidance, oneOffRule, opening, verdictOnly, withOpenGaps } from "./teaching.js";
 import { privateStore } from "./private-store.js";
 import type Database from "better-sqlite3";
 import type { z } from "zod";
@@ -14,7 +15,7 @@ import { getConcept, getGoal, getGoalObjectives, getSession, listGoals } from ".
 import type { TeacherKernel } from "../teacher.js";
 import { formatZodValidationIssues, OperationError } from "../errors.js";
 import { getAttemptSubquestions } from "../kernel/questions.js";
-import { describeGoal, findLearningGoal } from "../learner-view.js";
+import { describeGoal, findLearningGoal, returnsInWords, topicReturnsAt } from "../learner-view.js";
 import type { McpToolDefinition } from "../mcp/catalog.js";
 import type { ProfileOperations } from "../operations/profile-operations.js";
 import { projectAttemptState, type TrackedSessionState } from "../operations/tracked-projection.js";
@@ -52,7 +53,6 @@ export interface LearnerTools {
 
 /** Study guidance names the older tools. An agent on this catalog must never be sent to one of them. */
 const RENAMES: Array<[RegExp, string]> = [
-  [/Record it with study_assist before display/gu, "Pass it as start_lesson's lesson before display"],
   [/study_capture\(action='propose'\)|study_onboard\(action='propose'\)/gu, "plan"],
   [/study_profile\(action='goals'\)/gu, "progress"],
   [/study_assist/gu, "save_help"],
@@ -95,7 +95,7 @@ function forTeacher(value: unknown): unknown {
 
 const PHASES: Record<TrackedSessionState["phase"], { phase: string; nextAction: string; how: string }> = {
   recommendation: { phase: "ready_to_start", nextAction: "start_lesson",
-    how: "Write one task and its criteria and call start_lesson before you teach or show the task. Put any teaching you will show first in lesson. If you must ask how well they know the topic, ask that first." },
+    how: "Call start_lesson with the task and criteria before display." },
   awaiting_response: { phase: "awaiting_answer", nextAction: "submit_answer",
     how: "Show the question and wait for the learner. When they answer, call submit_answer with their exact words." },
   awaiting_assessment: { phase: "answer_needs_marking", nextAction: "submit_answer",
@@ -106,8 +106,7 @@ const PHASES: Record<TrackedSessionState["phase"], { phase: string; nextAction: 
     how: "Call submit_answer with lessonToken, a new assessment and correctMark saying why." },
   feedback_repair: { phase: "needs_correction", nextAction: "submit_answer",
     how: "The answer and mark are saved. Before you explain the gap, call submit_answer with lessonToken and feedback. Correct the wrong belief without solving the question, and use checkQuestion to let them try again. For a slip, just correct it." },
-  reconstruction: { phase: "awaiting_check_answer", nextAction: "submit_answer",
-    how: "Show the saved correction, then ask the question word for word. When they answer in their own words, call submit_answer with the answer only. The first mark stands, so send no assessment. Use declined only if they refuse." },
+  reconstruction: { phase: "awaiting_check_answer", nextAction: "submit_answer", how: checkGuidance },
   completion: { phase: "lesson_complete", nextAction: "next_lesson",
     how: "Close in one or two plain sentences from nextStep. Offer to go on or stop. Call next_lesson only if they want more." },
   pending_attempt: { phase: "lesson_complete", nextAction: "next_lesson",
@@ -121,6 +120,7 @@ const PHASES: Record<TrackedSessionState["phase"], { phase: string; nextAction: 
 const TOKEN = /^q\.([a-z0-9]+(?:-[a-z0-9]+)*)\.(\d{1,12})\.(\d{1,12})\.([a-f0-9]{64})$/u;
 interface Question {
   token: string; profile: string; goalId: string; attemptId: number; seq: number;
+  sessionId: number;
   /** False once a later question replaced this one. */
   isCurrent: boolean; purpose: string; savedAnswer: string | null; nextQuestion: string | null;
 }
@@ -215,7 +215,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       if (rows.length && !row) return unknown();
       const isCurrent = (live.at(-1)?.seq ?? 0) === seq;
       return {
-        token, profile, attemptId, seq, goalId: session.goal_id, isCurrent, purpose: row?.purpose ?? "response",
+        token, profile, attemptId, seq, sessionId: session.id, goalId: session.goal_id, isCurrent, purpose: row?.purpose ?? "response",
         savedAnswer: row ? row.response_text ?? (isCurrent && row.purpose === "response" ? saved.response_text : null) : saved.response_text,
         nextQuestion: isCurrent ? null : live.at(-1)?.prompt_text ?? null,
       };
@@ -248,9 +248,15 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     const { criteria, skills } = showsCriteria ? criteriaOf(state.profile, attemptId) : { criteria: [], skills: [] };
     const unmet = new Set("unmetCriteria" in state ? state.unmetCriteria.map(({ id }) => id) : []);
     const ungradable = "assessmentStatus" in state && state.assessmentStatus === "ungradable";
-    const names = withProfile(state.profile, (db) => ({ goal: getGoal(db, state.goalId)?.name ?? null }));
-    const rules = (result.teachingGuidance as { rules?: unknown } | undefined)?.rules;
-    const decision = (result.teachingDecision as TeachingDecision | undefined) ?? deriveTeachingDecision(state);
+    const { goal, info } = withProfile(state.profile, db => ({
+      goal: getGoal(db, state.goalId)?.name ?? null, info: opening(db, state),
+    }));
+    const held = state.phase === "reconstruction" && lessonToken ? store.pending(lessonToken) : null;
+    const { how, rules, move: decision, level } = lessonGuidance(state, info,
+      (result.teachingDecision as TeachingDecision | undefined) ?? deriveTeachingDecision(state),
+      (result.teachingGuidance as { situations: string[] } | undefined)?.situations ?? [], !!held);
+    const details = forTeacher(info.strong && "pedagogy" in state
+      ? { ...state, pedagogy: { ...state.pedagogy, stage: "independent", scaffold: "independent" } } : state);
     const teachingDecision = decision && {
       recommendedMove: decision.recommendedMove,
       assistanceLevel: decision.assistanceLevel,
@@ -260,26 +266,35 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
         ? { missingLink: decision.missingLink } : {}),
     };
     const question = state.phase === "awaiting_response" ? state.prompt : state.phase === "reconstruction" ? state.reconstructionPrompt : undefined;
-    const reported = Object.fromEntries(["whyNow", "learnerLevel", "topicNotes", "lastLesson", "goalCode", "nextStep"]
+    const reported = Object.fromEntries(["whyNow", "topicNotes", "lastLesson", "goalCode", "nextStep"]
       .flatMap((key) => result[key] ? [[key, key === "nextStep" ? publicStep(result[key]) : result[key]]] : []));
+    if (info.whyNow && reported.whyNow) reported.whyNow = info.whyNow;
+    if (info.protectedTask && reported.lastLesson) {
+      // Enough to set a changed case, without the earlier teaching or answer.
+      const { when, question: earlier, result: mark } = reported.lastLesson as Result;
+      reported.lastLesson = { when, question: earlier, result: mark };
+    }
     return {
       saved,
       ...extra,
-      phase: ungradable && step.phase === "lesson_complete" ? "closed_without_mark" : step.phase,
+      ...(held ? { saved: true, answerSaved: true, savedAnswer: held.words } : {}),
+      phase: held ? "check_needs_verdict" : ungradable && step.phase === "lesson_complete" ? "closed_without_mark" : step.phase,
       lessonComplete: step.phase === "lesson_complete" && !ungradable,
       nextAction: step.nextAction,
-      how: extra.how ?? step.how,
+      how: extra.how ?? how ?? step.how,
       lessonToken,
       learner: listProfiles({ dataDir }).find((profile) => profile.id === state.profile)?.displayName ?? state.profile,
-      goal: names.goal,
+      goal,
+      ...(level ? { learnerLevel: level } : {}),
+      ...(info.stillUnclear ? { stillUnclear: info.stillUnclear } : {}),
       ...(question ? { question: forTeacher(question) } : {}),
       ...("submittedResponse" in state && state.submittedResponse ? { savedAnswer: state.submittedResponse } : {}),
       ...(criteria.length ? { criteria: criteria.map((item, index) => ({ number: index + 1, text: item.description, ...(unmet.has(item.id) ? { met: false } : {}) })) } : {}),
       ...(skills.length > 1 ? { skills } : {}),
       ...reported,
-      ...(rules ? { teachingRules: guidance(rules) } : {}),
+      ...(rules.length ? { teachingRules: guidance(rules) } : {}),
       ...(teachingDecision ? { teachingDecision } : {}),
-      ...(forTeacher(state) ? { details: forTeacher(state) } : {}),
+      ...(details ? { details } : {}),
     };
   }
 
@@ -349,6 +364,10 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       if (key in result) result[key] = guidance(result[key]);
     }
     const answersNow = result.mode !== "redirect_to_codebase" && result.mode !== "clarify_source";
+    if (Array.isArray(result.teachingDirective)) {
+      result.teachingDirective = result.teachingDirective.map(oneOffRule);
+      if (answersNow) (result.teachingDirective as string[]).push(explain);
+    }
     const profile = learnerId();
     if (answersNow && !result.learningGoal && profile !== null) {
       const { link } = inPlan(profile, topic, partOf);
@@ -401,10 +420,11 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     const learner = learners.find(({ id }) => id === profile)?.displayName ?? profile;
     if (show === "details") {
       const { profile: _profile, ...report } = await study("study_status", { view: "progress", profile, goalId });
-      return { learner, ...report, nextStep: publicStep(report.nextStep), guidance: guidance(report.guidance), ...others };
+      const summary = withProfile(profile, db => withOpenGaps(db, goalId, report.summary as Result));
+      return { learner, ...report, summary, nextStep: publicStep(report.nextStep), guidance: guidance(report.guidance), ...others };
     }
     const status = await study("study_status", { profile, goalId });
-    const goal = status.goal as Result;
+    const goal = withProfile(profile, db => withOpenGaps(db, goalId, status.goal as Result));
     const nextStep = publicStep(status.nextStep) as { kind?: string };
     const explored = trail.summary(profile, 8);
     return {
@@ -556,6 +576,81 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     return formatZodValidationIssues(error, undefined, FIELD_NAMES).slice(0, 4).map((issue) => `${part}.${issue.path}: ${issue.message}`).join(" ");
   }
 
+  // Rebuild this receipt from the attempt, even after a lost response or restart.
+  function gapReply(q: Question, solution?: string): Result {
+    return withProfile(q.profile, (db, _profile, kernel) => {
+      if (!hasGap(db, q.attemptId)) throw new InputError("INVALID_PHASE", "No unresolved check on this lesson.");
+      const ids = db.prepare(`SELECT DISTINCT objective_id FROM exposure_events
+        WHERE attempt_id = ? AND exposure_type = 'corrective_feedback_shown' ORDER BY seq`).pluck().all(q.attemptId) as string[];
+      const objective = ids[0];
+      if (!objective) throw new InputError("INVALID_PHASE", "No recorded correction for this check.");
+      const saved = db.prepare(`SELECT a.content FROM exposure_events e JOIN teaching_artifacts a ON a.id = e.teaching_artifact_id
+        WHERE e.attempt_id = ? AND e.source_ref = 'check_walkthrough' LIMIT 1`).pluck().get(q.attemptId) as string | undefined;
+      if (solution !== undefined) {
+        if (saved !== undefined && saved !== solution) throw new InputError("DIFFERENT_SOLUTION", "A different explanation was already saved. Do not show a replacement.");
+        if (saved === undefined) kernel.recordExposure(q.sessionId, {
+          attemptId: q.attemptId, objectiveIds: ids, exposureType: "solution_walkthrough",
+          sourceRef: "check_walkthrough", teachingMaterial: { content: solution },
+        });
+      }
+      const ready = solution !== undefined || saved !== undefined;
+      return {
+        saved: true, answerSaved: true, lessonToken: q.token, phase: "gap_still_open", lessonComplete: true,
+        linkDemonstrated: false, nextAction: ready ? "next_lesson" : "save_help",
+        nextStep: returnsInWords(topicReturnsAt(db, objective), new Date().toISOString()),
+        teachingDecision: { recommendedMove: "explain_directly", assistanceLevel: "direct", stopWhen: "No more questions or mastery claim. They may move on." },
+        ...(ready ? { show: saved ?? solution } : { teachingRules: [explain] }),
+        how: ready ? "Show the saved explanation once. Say when this returns if scheduled. Stop unless they want to continue."
+          : "The gap remains. Before display, save the full answer with a different example or trace via save_help (kind=answer, lessonToken, text). Say when it returns if scheduled.",
+      };
+    });
+  }
+
+  async function checkAnswer(q: Question, raw: Result, answer?: string): Promise<Result> {
+    const pending = store.pending(q.token);
+    const verdict = raw.linkDemonstrated;
+    const words = q.savedAnswer ?? pending?.words ?? answer;
+    if (answer !== undefined && answer !== words) throw new InputError("DIFFERENT_ANSWER_SAVED", "A different check answer is saved. Resume with next_lesson.");
+    if (raw.declined === true) {
+      if (words !== undefined || Object.keys(raw).length !== 2) throw new InputError("INVALID_ARGUMENT", "Send only lessonToken and declined for an explicit refusal without an answer.");
+      if (withProfile(q.profile, db => getSession(db, q.sessionId)?.reconstruction_status === "opted_out")) {
+        return reply(currentLesson(q), true, { alreadySaved: true, note: "The learner declined this check." });
+      }
+      const result = await study("study_repair", { ...scopeOf(q), action: "reconstruct", outcome: "opted_out" });
+      return reply(result, true, { note: "The check question is closed without an answer." });
+    }
+    if (words === undefined) throw new InputError("MISSING_ANSWER", "Send the check answer and linkDemonstrated.");
+    if (q.savedAnswer !== null) {
+      const unresolved = withProfile(q.profile, db => hasGap(db, q.attemptId));
+      if (verdict === unresolved) throw new InputError("VERDICT_CONFLICT", "The saved verdict differs. Nothing changed.");
+      if (typeof verdict !== "boolean") throw new InputError("CHECK_VERDICT_REQUIRED", "The check is closed. Repeat the original linkDemonstrated verdict to retrieve its receipt.");
+      pending?.clear();
+      return unresolved ? gapReply(q) : reply(currentLesson(q), true, { alreadySaved: true, answerSaved: true, linkDemonstrated: true });
+    }
+    const current = currentLesson(q);
+    if (current.state?.phase !== "reconstruction") throw new InputError("INVALID_PHASE", "This check is closed.");
+    const held = pending ?? store.pending(q.token, words)!;
+    if (typeof verdict !== "boolean" || Object.keys(raw).some(key => !["lessonToken", "answer", "linkDemonstrated"].includes(key))) {
+      throw new InputError("CHECK_VERDICT_REQUIRED", verdictOnly, true, { nextAction: "submit_answer", answerSaved: true, lessonToken: q.token });
+    }
+    if (!verdict) {
+      withProfile(q.profile, (_db, _profile, kernel) => kernel.resolveSessionReconstruction(q.sessionId, {
+        outcome: "unresolved", responseText: words, questionSeq: q.seq,
+      }));
+      held.clear();
+      return gapReply(q);
+    }
+    try {
+      const result = await study("study_repair", { ...scopeOf(q), action: "reconstruct", outcome: "completed", responseText: words });
+      held.clear();
+      return reply(result, true, { answerSaved: true, linkDemonstrated: true });
+    } catch (error) {
+      if (!(error instanceof OperationError) || error.code !== "RECONSTRUCTION_RESPONSE_REQUIRED") throw error;
+      throw new InputError(error.code, "Acknowledgment alone cannot demonstrate the link. The answer is saved. Retry with linkDemonstrated=false.", true,
+        { nextAction: "submit_answer", answerSaved: true, lessonToken: q.token });
+    }
+  }
+
   /**
    * Saves the answer before looking at anything else. A wrong or missing assessment then costs a retry
    * of the assessment, never the learner's words.
@@ -586,10 +681,12 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       throw new InputError("OLD_QUESTION", "Question replaced. Resume with next_lesson.");
     }
     if (raw.correctMark !== undefined && answer === undefined) {
-      if (problems.length || raw.feedback || raw.declined || raw.partsDone) throw new InputError("INVALID_ARGUMENT", "Submit a correction separately.");
+      if (problems.length || raw.feedback || raw.declined || raw.partsDone || raw.linkDemonstrated !== undefined || store.pending(lessonToken)) throw new InputError("INVALID_ARGUMENT", "Submit a correction separately after resolving the pending answer.");
       if (typeof raw.correctMark !== "string" || !raw.correctMark.trim()) throw new InputError("INVALID_ARGUMENT", "Give the reason for correctMark.");
       return correctMark(question, raw);
     }
+    if (question.purpose === "reconstruction") return checkAnswer(question, raw, answer);
+    if (raw.linkDemonstrated !== undefined) problems.push("linkDemonstrated is only for a check answer.");
     if (raw.correctMark !== undefined) problems.push("Send correctMark separately with the corrected assessment.");
     if (raw.partsDone !== undefined && !["all","stopped_early"].includes(String(raw.partsDone))) problems.push("Invalid partsDone.");
     if (raw.declined !== undefined && (typeof raw.declined !== "boolean" || answer !== undefined)) problems.push("Invalid declined.");
@@ -605,12 +702,6 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
         extra.alreadySaved = true;
         if (!question.isCurrent) return reply(currentLesson(question), true, { ...extra, answerSaved: true, ...(problems.length ? { problem: problems.join(" ") } : {}), note: "This answer was saved before. The question below is the current one." });
 
-      } else if (question.purpose === "reconstruction") {
-        result = await study("study_repair", { ...scopeOf(question), action: "reconstruct", outcome: "completed", responseText: answer });
-        if (raw.assessment !== undefined || raw.feedback !== undefined || raw.followUp !== undefined) {
-          problems.push("A check answer needs no new assessment, feedback or follow-up.");
-        }
-        return reply(result, true, { answerSaved: true, ...(problems.length ? { problem: problems.join(" ") } : {}) });
       } else {
         const current = currentLesson(question);
         if (current.state?.phase !== "awaiting_response") throw new InputError("INVALID_PHASE", "Resume the current lesson.");
@@ -640,8 +731,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       extra.answerSaved = true;
       question = readToken(tokenFor(question.profile, question.attemptId));
     } else if (raw.declined === true) {
-      result = await study("study_repair", { ...scopeOf(question), action: "reconstruct", outcome: "opted_out" });
-      return reply(result, true, { note: "The check question is closed without an answer." });
+      throw new InputError("INVALID_ARGUMENT", "Only a check question can be declined.");
     }
 
     // 2. The mark.
@@ -781,12 +871,22 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       if (input.text) return input.text;
       throw new InputError("INVALID_ARGUMENT", "Put what you will show in text. Nothing was saved.");
     };
+    if (question.purpose === "reconstruction" && input.kind === "answer" && question.savedAnswer !== null) {
+      return gapReply(question, need());
+    }
     let result: StudyResult;
     switch (input.kind) {
-      case "hint":
+      case "hint": {
+        const current = currentLesson(question);
+        if (current.state?.phase === "awaiting_response" && deriveTeachingDecision(current.state)?.recommendedMove === "change_representation") {
+          return { ...reply(current, false), nextAction: "save_help", teachingRules: [explain],
+            teachingDecision: { recommendedMove: "explain_directly", assistanceLevel: "direct", stopWhen: "Stop after this step." },
+            how: "Do not show another hint. Save the explanation of the blocked step with save_help kind=explanation, then explain and stop." };
+        }
         result = options.hint({ ...scope, level: input.hintLevel ?? 2 }, input.learnerAsked
           ? `Learner request (JSON string): ${JSON.stringify(input.learnerAsked)}\n\n${need()}` : need());
         break;
+      }
       case "smaller_question":
         result = options.split({ ...scope, expectedQuestionSeq: question.seq, promptText: need(),
           scopeNote: input.title ?? "A smaller part of the same task.", criterionIndex: (input.criterion ?? 1) - 1 });
@@ -808,6 +908,10 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
         result = await study("study_assist", { ...scope, kind: "teach_first", explanation, requestText: input.learnerAsked, exposureType });
       }
     }
+    if (input.kind === "hint" && result.state && deriveTeachingDecision(result.state)?.recommendedMove === "finish_remaining_step") {
+      return reply(result, true, { how: "Show this hint once, then wait for their attempt." });
+    }
+    if (input.kind === "answer" || input.kind === "explanation" || input.kind === "hint") return reply(result, true);
     return reply(result, true, { how: "Now show it. The open question stays the same unless a smaller one replaced it. This answer will count as given with help." });
   }
 
@@ -865,7 +969,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
         : `Request refused (${error.code}). Check ${nextAction} before retrying.`;
       const how = safe?.recovery ?? (error.code === "NO_PLAN" ? "Call plan and wait for approval." : validation ?? message);
       throw new OperationError(error.code, validation ?? message, error.retryable,
-        { ...safe, nextAction, ...(lesson ? { saved: false, phase: "refused", lessonToken: null, how } : {}) });
+        { ...safe, nextAction, ...(lesson ? { saved: safe?.answerSaved === true, phase: "refused", lessonToken: safe?.lessonToken ?? null, how } : {}) });
     }
   }
 }

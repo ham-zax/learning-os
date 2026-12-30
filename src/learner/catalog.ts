@@ -105,7 +105,7 @@ export const AssessmentSchema = z.strictObject({
   claims: z.array(z.strictObject({
     claimId: text, criterion: count, seen: z.boolean(), description: text.optional(), fix: text.optional(),
   })).optional().describe("Known mistakes this answer showed (seen) or cleared."),
-  learnerConfidence: z.enum(["low", "medium", "high"]).optional(),
+  learnerConfidence: z.enum(["low", "medium", "high"]).optional().describe("Only if volunteered."),
 });
 export const FeedbackSchema = z.strictObject({
   explanation: text.describe("What you will show. Quote or name the wrong belief, say it is wrong, say what is true instead and why, and give at most one small cue. Do not solve the question they missed."),
@@ -124,12 +124,13 @@ export const SubmitAnswerSchema = z.strictObject({
   followUp: FollowUpSchema.optional().describe("Keep the lesson open and ask this next, instead of marking."),
   partsDone: z.enum(["all", "stopped_early"]).optional().describe("Only for a task split into parts."),
   declined: z.boolean().optional().describe("The learner refused the check question."),
+  linkDemonstrated: z.boolean().optional().describe("Required for check answers. Did they explain the missing link? False for a miss, acknowledgment or 'no idea'."),
   correctMark: text.optional().describe("Reason an earlier mark was wrong. Send with the new assessment."),
 });
 
 export const SaveHelpSchema = z.strictObject({
   kind: z.enum(["hint", "explanation", "worked_example", "answer", "smaller_question", "prepared_example", "revision_note"]),
-  lessonToken: lessonToken.optional().describe("The open lesson. Not needed for a revision_note."),
+  lessonToken: lessonToken.optional().describe("Open lesson or missed check. Optional for revision_note."),
   text: text.max(16384).optional().describe("Exactly what you will show."),
   hintLevel: z.number().int().min(1).max(5).optional().describe("1 a nudge, 5 nearly the answer."),
   learnerAsked: text.optional().describe("The learner's own request."),
@@ -159,11 +160,11 @@ export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It rem
 - "Where was I?", "how am I doing?": \`progress\`.
 - A plan or course: \`plan\`, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
 - "Continue", "start", "next": \`next_lesson\`. Then \`start_lesson\` before you teach, and \`submit_answer\` when they answer.
-- Help during a lesson: \`save_help\` before you show it. Give no help during an interview or mock.
+- Help during a lesson: save_help before display. For "just tell me", save kind=answer, explain and stop. No coaching during interviews or mocks.
 
 Every reply says what was saved and has nextAction. Follow it. Use the newest lessonToken. These replies are private notes to you. Do not talk to the learner about saving, recording or marking, unless something could not be saved or they ask. Never say something was saved when saved is false or a call failed. After a timeout resume with next_lesson to check progress. You can safely repeat the same start_lesson or submit_answer with its original token.
 
-The learner should do the thinking. Ask them to predict, diagnose or choose and say why, in a case your teaching did not solve. If your lesson or the question itself already states the answer, change it. Teach the words they need and when the idea does not help, then stop before the step they must work out. After a mistake, correct the belief behind it but leave the missed question unsolved, and let them try it again. When they answer, confirm what is now right. If they are still wrong, explain the full answer.
+In lessons, ask for a prediction, diagnosis or choice and why, in a case your teaching did not solve. If your lesson or the question itself already states the answer, change it. Teach the words they need and where the idea fails. Correct a misconception and let them retry. Judge only the missing link on that check. Follow the returned move.
 
 Send the learner's words exactly. Never invent an answer or an approval. If their message is not an answer to the open question, reply without submitting it. An answer given after help is progress, but not proof they can do it alone.
 

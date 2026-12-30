@@ -135,6 +135,7 @@ export type ResolveSessionReconstructionInput = CompleteSessionFeedbackInput & (
       /** Answer this pending reconstruction subquestion and resolve reconstruction in one transaction. */
       questionSeq?: number;
     }
+  | { outcome: "unresolved"; responseText: string; questionSeq: number }
   | { outcome: "opted_out"; responseText?: never; questionSeq?: never }
 );
 
@@ -1675,13 +1676,18 @@ export function completeSessionFeedback(
   })();
 }
 
+export const openGapId = (attemptId: number) => `open-gap:${attemptId}`;
+
 export function resolveSessionReconstruction(
   db: Database.Database,
   sessionId: number,
   input: ResolveSessionReconstructionInput,
 ): Session {
-  if (input.outcome !== "completed" && input.outcome !== "opted_out") {
+  if (input.outcome !== "completed" && input.outcome !== "opted_out" && input.outcome !== "unresolved") {
     throw new Error("Reconstruction outcome must be completed or opted_out");
+  }
+  if (input.outcome === "unresolved" && !Number.isSafeInteger(input.questionSeq)) {
+    throw new Error("An unresolved check requires the pending question");
   }
   return db.transaction(() => {
     const session = SessionSchema.parse(db.prepare(`SELECT * FROM sessions WHERE id = ?`).get(sessionId));
@@ -1699,8 +1705,10 @@ export function resolveSessionReconstruction(
       throw new Error(`Session ${sessionId} reconstruction requires submitted learner work`);
     }
 
-    if (input.outcome === "completed") {
-      const responseText = requireReconstructionResponse(input.responseText);
+    if (input.outcome !== "opted_out") {
+      const responseText = input.outcome === "unresolved"
+        ? requireNonEmpty(input.responseText, "Check answer")
+        : requireReconstructionResponse(input.responseText);
       if (input.questionSeq !== undefined) {
         answerAttemptSubquestion(db, attempt.id, {
           seq: input.questionSeq,
@@ -1721,12 +1729,18 @@ export function resolveSessionReconstruction(
       if (update.changes !== 1) {
         throw new Error(`Attempt ${attempt.id} reconstruction response is already recorded`);
       }
+      // The session tracks whether the exchange ended. Keep the remaining gap
+      // with the attempt, even when a later task reuses the session.
+      if (input.outcome === "unresolved") {
+        db.prepare(`INSERT INTO teaching_artifacts (id, content, content_format, created_at)
+                    VALUES (?, 'unresolved', 'text', ?)`).run(openGapId(attempt.id), new Date().toISOString());
+      }
     } else if ("responseText" in input && input.responseText !== undefined) {
       throw new Error("Reconstruction opt-out must not include a learner reconstruction response");
     }
     persistActiveTime(db, session.active_attempt_id, input.activeTimeSeconds);
     db.prepare(`UPDATE sessions SET reconstruction_status = ? WHERE id = ?`)
-      .run(input.outcome, sessionId);
+      .run(input.outcome === "unresolved" ? "completed" : input.outcome, sessionId);
     setSessionToNextUnresolvedOrComplete(db, sessionId, true);
     return SessionSchema.parse(db.prepare(`SELECT * FROM sessions WHERE id = ?`).get(sessionId));
   })();

@@ -36,7 +36,15 @@ function list(names: readonly string[]): string {
   return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
-function topicOf(db: Database.Database, objectiveId: string): string {
+export function objectiveOfAttempt(db: Database.Database, attemptId: number | null): string | null {
+  if (attemptId === null) return null;
+  const row = db.prepare(`SELECT target.objective_id FROM attempts attempt
+    JOIN challenge_targets target ON target.challenge_id = attempt.challenge_id AND target.version = attempt.challenge_version
+    WHERE attempt.id = ? ORDER BY target.position LIMIT 1`).get(attemptId) as { objective_id: string } | undefined;
+  return row?.objective_id ?? null;
+}
+
+export function topicOf(db: Database.Database, objectiveId: string): string {
   const objective = getLearningObjective(db, objectiveId);
   return (objective && getConcept(db, objective.concept_id)?.title) ?? "this topic";
 }
@@ -122,7 +130,7 @@ export function saveStatedBasics(db: Database.Database, goalId: string, objectiv
 }
 
 /** What the learner said about their level when the plan was made, so no lesson asks again. */
-function statedLevelHint(db: Database.Database, goalId: string, objectiveId: string | null): string | null {
+export function statedLevelHint(db: Database.Database, goalId: string, objectiveId: string | null): string | null {
   if (objectiveId === null) return null;
   const saved = db.prepare("SELECT 1 FROM teaching_artifacts WHERE id = ?");
   const basics = getGoalObjectives(db, goalId).map((link) => link.objective_id).filter((id) => saved.get(statedBasicsRef(goalId, id)));

@@ -74,6 +74,7 @@ import {
   levelHint,
   lastAnswerIn,
   lastLessonOn,
+  objectiveOfAttempt,
   openExerciseTopics,
   returnsInWords,
   topicNotesFor,
@@ -187,14 +188,6 @@ function withTrackedTeaching<T extends { state?: TrackedSessionState | null }>(
     ...(guidance ? { teachingGuidance: guidance } : {}),
     ...(decision ? { teachingDecision: decision } : {}),
   };
-}
-
-function objectiveOfAttempt(db: Database.Database, attemptId: number | null): string | null {
-  if (attemptId === null) return null;
-  const row = db.prepare(`SELECT target.objective_id FROM attempts attempt
-    JOIN challenge_targets target ON target.challenge_id = attempt.challenge_id AND target.version = attempt.challenge_version
-    WHERE attempt.id = ? ORDER BY target.position LIMIT 1`).get(attemptId) as { objective_id: string } | undefined;
-  return row?.objective_id ?? null;
 }
 
 function conceptOfAttempt(db: Database.Database, attemptId: number | null): string | null {

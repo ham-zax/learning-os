@@ -18,11 +18,19 @@ Both listeners and stdio default to `legacy`. Set `LEARNING_OS_MCP_CATALOG=learn
 | study_respond | `submit_answer` commits or advances with followUp, `save_help` smaller_question splits |
 | study_assess | `submit_answer` with assessment, criterion numbers, confidence, skill results and claim observations |
 | study_assist | `start_lesson` lesson, or `save_help` hint, explanation, worked_example, answer or prepared_example |
-| study_repair | `submit_answer` feedback with an optional checkQuestion, then answer or explicit declined. The engine closes eligible feedback. |
+| study_repair | `submit_answer` feedback with an optional checkQuestion, then answer and linkDemonstrated, or an explicit decline. |
 | study_lifecycle | `next_lesson` setAside for pause, drop or faulty question, returnToPaused to resume. `submit_answer` correctMark for a mistaken grade. |
 | study_settings | `next_lesson` preferences for question size, discussion, dictation and focus |
 
 The pilot deliberately keeps advanced controls in legacy. The agent cannot supply clock overrides, storage IDs for individual writes, manual elapsed time, raw curriculum records, source claims, custom dependency graphs or activation metadata. The server owns those decisions or uses the engine defaults. Notes are goal-scoped. Prepared examples use the existing pack and stage. Session-only settings, custom capture labels and capability overrides, bookmark next-move labels, alternate defect scopes, manual feedback close, arbitrary evidence invalidation or restoration and multi-skill grade revisions stay in legacy. These require additional targeting or audit fields. Use legacy for those workflows. No existing records are migrated.
+
+## Teaching decisions
+
+For an unfamiliar practice topic, ask first if two of the last three graded attempts in this goal were correct without help on different topics in the past 14 days. Respect requests for the basics. Start due reviews unaided and defer coaching during interviews and mocks. After two hints on a step, explain that step on the next request and stop. For a one-off question, answer first and skip a quiz unless the learner wants practice or one specific distinction remains unclear.
+
+On a check, judge only the missing link. Clarify once in chat if necessary, then submit the learner’s exact words from both messages if relevant. A missing `linkDemonstrated` leaves the words pending. Resume with `next_lesson` and supply only the verdict and token. Use `declined` only for an explicit refusal.
+
+A miss, including “no idea”, gets `linkDemonstrated: false`. The exchange ends with `gap_still_open`. Record the full walkthrough with `save_help` (kind `answer`) before showing it, then stop without another question. The first answer and mark stand. Session completion ends the exchange, and an attempt-specific marker preserves the gap until a later effective attempt supersedes it in the learner view.
 
 ## Recovery and privacy
 
@@ -81,7 +89,7 @@ A final check of the committed teaching code covered all four scenarios, two rep
 | Helium, scaling | 8 | 14 / 2 | +1.4 | 13 / 3 | +1.5 |
 | Sol, scaling | 8 | 9 / 7 | +0.1 | 5 / 11 | -0.4 |
 
-All 31 learner lessons finished with every saved answer verbatim. The Sol result is mixed. Its hint, unclear and interruption lessons scored 0.5 to 0.8 below legacy over six pairs, which may be chance. Judges often said the question was a choice between two options that its own facts settled. The simulated learner always got the second try right, so a second wrong answer was not exercised.
+All 31 learner lessons finished with every saved answer verbatim. In the extended comparison of Sol’s hint, unclear-answer and interruption lessons, the two catalogs were about level over 15 pairs (Astra −0.1, Sonnet +0.65). Judges often said the question was a choice between two options that its own facts settled. The simulated learner always got the second try right, so a second wrong answer was not exercised.
 
 ## Pre-review comparison against 09e0730
 
