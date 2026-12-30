@@ -25,20 +25,8 @@ knowledge/sql-fundamentals.md
 .DS_Store
 knowledge/coding-interview/behavioral-prep.md
 
-# Canonical profile registry.json and tutor.db files may be versioned.
-# SQLite/registry coordination artifacts are always transient.
-data/**/*.db-shm
-data/**/*.db-wal
-data/**/*.db-journal
-data/profiles/registry.json.lock/
-data/profiles/registry.json.tmp-*
-data/profiles/registry.json.lock.db
-data/profiles/registry.json.lock.db-*
-data/intent-bindings.json
-data/intent-bindings.json.lock
-data/intent-bindings.json.guard.db*
-data/intent-bindings.json.tmp-*
-# Profile snapshots contain private learner state; publish only canonical managed state.
+# Learner data stays on the machine. Never commit it.
+/data/
 backups/
 data/backups/
 data/profiles/.profile-restore-*/

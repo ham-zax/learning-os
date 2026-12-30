@@ -245,27 +245,22 @@ If there is no `config.json`, the CLI defaults to 30 minutes and `./knowledge`. 
 
 A goal-specific onboarding daily budget takes precedence over the global `daily_minutes` value for `tutor today`. An explicit `--minutes` takes precedence over both. `tutor continue` treats the goal budget as a suggestion only and asks for current remaining time before planning new work.
 
-## 9. Checkpoint and version learner state
+## 9. Back up learner state
 
-Canonical managed learner state is intentionally versioned in this repository. When learner state changes, flush the profile's WAL and verify integrity before staging and committing it:
+Git ignores `data/`, because the databases contain the learner's own answers. Back them up outside the repository instead:
 
 ```bash
-npm run tutor -- profile checkpoint <profile-id>
-git add data/profiles/registry.json data/profiles/<profile-id>/tutor.db
-git commit -m "data: checkpoint learner progress"
-git push
+npm run tutor -- store backup <new-private-folder>
 ```
 
-The checkpoint command changes only SQLite state; it does not stage, commit, or push. Keep `*.db-wal`, `*.db-shm`, `*.db-journal`, and registry lock/temp artifacts out of Git.
-
-The canonical database contains learner responses, goals, evidence, exposure history, and scheduling state. Pushing it makes that state available to repository readers. Use one canonical writer: independently modified SQLite files on multiple branches or machines cannot be safely text-merged.
+Use `store restore` to move the store to another machine. Keep one writer: separately changed SQLite files cannot be merged.
 
 ## 10. Where your data lives
 
 ```text
 learning-os/
 ├── knowledge/              # reusable, versioned curriculum
-├── data/                   # canonical profile files are versioned learner state
+├── data/                   # learner state, ignored by Git
 │   └── profiles/
 │       ├── registry.json
 │       └── <profile-id>/

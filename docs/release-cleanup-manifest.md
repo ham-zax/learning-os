@@ -4,6 +4,8 @@ This inventory records tracked paths at Core revision `c4b98a7d2d939861e81c1ddf4
 
 ## Private learner store
 
+Done on 2026-12-30 with owner approval: the three paths below are untracked and `/data/` is ignored. The files stay on disk, and earlier copies stay in Git history.
+
 | Tracked path | Planned action after an approved and checked backup |
 | --- | --- |
 | `data/profiles/backend-systems/tutor.db` | Preserve the original and the verified external snapshot. Remove the path from Git tracking in a separate approved change. |

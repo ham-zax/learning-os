@@ -12,7 +12,7 @@ Teacher pedagogy decides:
 how to make the selected interaction cognitively valuable
 ```
 
-The live learner database remains under `data/profiles/`; current `AGENTS.md` governs checkpointing and versioning of canonical learner state. This document is intentionally portable so the learning setup, lesson shape, and pedagogical intent are available from any clone of the repository. A fresh teacher must still resolve the live profile through Learning OS before making sequencing, evidence, readiness, review, or next-action decisions.
+The live learner database remains under `data/profiles/`; Git ignores it, so back it up with `store backup`. This document is intentionally portable so the learning setup, lesson shape, and pedagogical intent are available from any clone of the repository. A fresh teacher must still resolve the live profile through Learning OS before making sequencing, evidence, readiness, review, or next-action decisions.
 
 ## Personalized goal
 
