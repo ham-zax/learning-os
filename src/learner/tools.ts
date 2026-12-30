@@ -405,6 +405,9 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     if (input.whatChanged && !input.taskFamily) {
       throw new InputError("INVALID_ARGUMENT", "Give taskFamily with whatChanged. Nothing was saved.");
     }
+    if (input.lesson?.trim() && !input.learnerWorksOut) {
+      throw new InputError("INVALID_ARGUMENT", "Give learnerWorksOut with lesson: the conclusion the learner must reach alone. Check that lesson and task do not state it. Nothing was saved.");
+    }
     const criteria = input.criteria.map((item, index) => typeof item === "string" ? { id: `c${index + 1}`, description: item }
       : { id: `c${index + 1}`, description: item.text, ...(item.checksClaims?.length ? { claimIds: item.checksClaims } : {}) });
     let opened: StudyResult;

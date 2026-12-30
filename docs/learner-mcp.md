@@ -32,6 +32,26 @@ The pilot deliberately keeps advanced controls in legacy. The agent cannot suppl
 - Send the exact answer. A pending follow-up temporarily stores the words privately until the engine accepts the step or the fallback answer. Resume after interruption. If assessmentPending is true, send only the assessment with the current token. A rejected mark or correction does not erase the answer. Use returned phase and nextAction to distinguish an answer, an assessment and a finished lesson.
 - Treat any tool error, ignored input, rejected mark or partial refusal as a failure in comparisons. Count each affected call once. Check answers against the synthetic learner transcript and completed sessions in disposable stores. Count planning and ad hoc code questions separately from tracked lesson calls.
 
+## Teaching before a task
+
+`start_lesson` requires `learnerWorksOut` whenever it carries a `lesson`. The teacher names the conclusion the learner must reach alone, then writes teaching that stops short of it. The server checks only that the field is present. It cannot tell whether the lesson gives the answer away. The field is not saved or returned. A refusal saves nothing, so the same token can be used again. Omit both fields when the learner answers unaided. The question and lesson travel in one call, so losing the chat between them does not leave an untaught question. If the server refuses the lesson, the reply says lessonSaved is false.
+
+### Blind comparison, 2026-12-30
+
+Each pair used the same scenario on both catalogs, with throwaway stores and a simulated learner. Scenarios were a wrong answer, a hint request, an unclear answer and an interruption. GPT 6.3 Astra (medium) and Claude Sonnet 5.6 (high) judged each pair in both orders without knowing the catalog. Gap is the learner catalog's mean score minus legacy, out of 30. Before and after rows are separate runs. Before rows use the same scenarios and repeats as the after rows.
+
+| Teacher and topic | Pairs | Astra learner / legacy | Astra gap | Sonnet learner / legacy | Sonnet gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sol, scaling, before | 12 | 3 / 21 | -1.9 | 1 / 23 | -2.4 |
+| Sol, scaling, after | 12 | 18 / 6 | +0.5 | 21 / 3 | +1.6 |
+| Helium, scaling, before | 12 | 8 / 16 | -1.9 | 9 / 13, 2 ties | -1.1 |
+| Helium, scaling, after | 12 | 17 / 7 | +0.6 | 21 / 3 | +1.2 |
+| Sol, tokenization, after | 12 | 16 / 8 | +0.1 | 11 / 13 | 0.0 |
+
+All 36 learner lessons after the change finished, with every saved answer verbatim, at about 4.7 calls against 9.1 on legacy.
+
+Limits: lessons after a wrong answer still scored below legacy for Helium and for tokenization, by 1.0 to 2.0 points. Clarity was lower in every run because opening explanations were dense. Tokenization was not measured before the change. The new wording and the required field were not tested separately. Saving the question before asking the learner's level was also tried. It scored worse because an interruption could leave a question that was never taught. Hosted connectors and real learners were not tested. Keep the legacy default.
+
 ## Pre-review comparison against 09e0730
 
 These measurements predate the fixes for verbatim content, teaching decisions, errors, planning, recovery and backups. They do not measure the revised teaching behavior.

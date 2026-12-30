@@ -80,10 +80,11 @@ export const NextLessonSchema = z.strictObject({
 
 export const StartLessonSchema = z.strictObject({
   lessonToken,
-  task: text.max(2048).describe("The one question the learner will answer."),
+  task: text.max(2048).describe("The one question the learner will answer. Ask for a prediction, diagnosis or choice with a reason, not for definitions or labels. Do not state the conclusion in it."),
   criteria: z.array(z.union([text.max(512), z.strictObject({ text: text.max(512), checksClaims: z.array(text).optional() })])).min(1).max(5)
     .describe("What a correct answer must show. Fixed now, and never shown to the learner before they answer."),
-  lesson: z.string().optional().describe("The exact teaching you will show before the task. Omit if the learner answers unaided."),
+  learnerWorksOut: text.max(512).optional().describe("Needed with lesson; write it first. The conclusion the learner must reach alone, which neither lesson nor task states. Private."),
+  lesson: z.string().optional().describe("The exact teaching you will show before the task: the words and ideas they need, one simpler example from a different situation, and when the idea does not help. It must not state learnerWorksOut. Omit if the learner answers unaided."),
   context: text.max(4096).optional().describe("Code or facts shown with the task."),
   taskFamily: text.max(128).optional().describe("Short stable name for this kind of task. Reuse it for rewordings."),
   whatChanged: text.max(1024).optional().describe("For a transfer task: what differs from earlier ones."),
@@ -103,7 +104,7 @@ export const AssessmentSchema = z.strictObject({
 });
 export const FeedbackSchema = z.strictObject({
   explanation: text.describe("The exact correction you will show."),
-  checkQuestion: text.optional().describe("One question to check the missing link. Omit for a slip."),
+  checkQuestion: text.optional().describe("A changed case that checks the missing link. explanation must not already answer it. Omit for a slip."),
 });
 export const FollowUpSchema = z.strictObject({
   question: text.max(1024),
@@ -155,7 +156,9 @@ export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It rem
 - "Continue", "start", "next": \`next_lesson\`. Then \`start_lesson\` before you teach, and \`submit_answer\` when they answer.
 - Help during a lesson: \`save_help\` before you show it. Give no help during an interview or mock.
 
-Every reply says what was saved and has nextAction. Follow it. Use the newest lessonToken. If saved is false or a call fails, never tell the learner it was saved. After a timeout resume with next_lesson to check progress. You can safely repeat the same start_lesson or submit_answer with its original token.
+Every reply says what was saved and has nextAction. Follow it. Use the newest lessonToken. These replies are private notes to you. Do not talk to the learner about saving, recording or marking, unless something could not be saved or they ask. Never say something was saved when saved is false or a call failed. After a timeout resume with next_lesson to check progress. You can safely repeat the same start_lesson or submit_answer with its original token.
+
+The learner should do the thinking. Ask them to predict, diagnose or choose and say why, in a case your teaching did not solve. If your lesson or the question itself already states the answer, change it. Teach the words they need and when the idea does not help, then stop before the step they must work out. After a mistake, check with a changed case, not a repeat of your correction.
 
 Send the learner's words exactly. Never invent an answer or an approval. If their message is not an answer to the open question, reply without submitting it. An answer given after help is progress, but not proof they can do it alone.
 

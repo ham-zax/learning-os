@@ -56,7 +56,7 @@ function client(url: string) {
     return JSON.parse(content);
   };
 }
-const task = { task: "How do more nodes help?", criteria: ["private-requirement", "throughput"] };
+const task = { task: "How do more nodes help?", criteria: ["private-requirement", "throughput"], learnerWorksOut: "private-conclusion" };
 const assessment = { result: "correct", metCriteria: [1, 2], reason: "Covers both." };
 const answer = "  More nodes share load.\nThroughput increases.  ";
 async function fixture(repos = {}, dataDir = temp(), knowledgeRoot?: string) {
@@ -77,6 +77,7 @@ async function fixture(repos = {}, dataDir = temp(), knowledgeRoot?: string) {
     const start = { lessonToken: next.lessonToken, ...task, lesson };
     const opened = await call("start_lesson", start);
     expect(JSON.stringify(opened)).not.toContain("private-requirement");
+    expect(JSON.stringify(opened)).not.toContain("private-conclusion");
     return { opened, start, lessonToken: opened.lessonToken };
   }
   function rows(table = "attempt_subquestions", learner = "ada") {
@@ -318,6 +319,29 @@ it("withholds coaching in an interview even when opening and teaching are reques
   expect(result.answerSaved).toBe(true);
   expect(result.problem).toContain("follow-up");
   expect(rows()).toMatchObject([{ response_text: answer }]);
+});
+
+it("refuses teaching that does not say what is left for the learner, and saves nothing", async () => {
+  const { call, plan, rows } = await fixture();
+  const { planToken } = await plan();
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  const { lessonToken } = await call("next_lesson");
+  const { learnerWorksOut, ...unplanned } = task;
+  const refused = await call("start_lesson", { ...unplanned, lessonToken, lesson: "Nodes are machines." }, true);
+  expect(refused.error).toMatch(/learnerWorksOut.*Nothing was saved/u);
+  expect(rows("attempts")).toHaveLength(0);
+  const started = await call("start_lesson", { ...unplanned, learnerWorksOut, lessonToken, lesson: "Nodes are machines." });
+  expect(started).toMatchObject({ questionSaved: true, lessonSaved: true });
+  expect(JSON.stringify([started, await call("next_lesson"), await call("progress")])).not.toContain(learnerWorksOut);
+});
+
+it("starts a lesson without teaching when the learner answers unaided", async () => {
+  const { call, plan } = await fixture();
+  const { planToken } = await plan();
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  const { lessonToken } = await call("next_lesson");
+  const { learnerWorksOut: _unused, ...unaided } = task;
+  expect(await call("start_lesson", { ...unaided, lessonToken })).toMatchObject({ questionSaved: true, lessonSaved: false });
 });
 
 it("keeps verbatim answers, tasks, teaching, notes and approved code separate from instructions", async () => {
