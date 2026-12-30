@@ -46,7 +46,7 @@ describe("operator doctor", () => {
       checks: expect.arrayContaining([
         expect.objectContaining({ id: "store", state: "not_configured", details: { path: dataDir, source: "env" } }),
         expect.objectContaining({ id: "sqlite", state: "healthy" }),
-        expect.objectContaining({ id: "identity", details: expect.objectContaining({ contractVersion: "1.8.0", contractSha256: expect.stringMatching(/^[a-f0-9]{64}$/) }) }),
+        expect.objectContaining({ id: "identity", details: expect.objectContaining({ contractVersion: "1.9.0", contractSha256: expect.stringMatching(/^[a-f0-9]{64}$/) }) }),
       ]),
     });
     expect(readdirSync(root)).toEqual([]);

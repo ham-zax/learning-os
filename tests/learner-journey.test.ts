@@ -62,7 +62,7 @@ describe("learner journey across sessions", () => {
     expect(first.opened.state.presentation.markdown.match(/Explain scalability/gu)).toHaveLength(1);
     // The day it ends, the lesson says what is next and when this topic returns.
     expect(first.assessed.nextStep).toMatchObject({ kind: "recommend", topic: "Caching",
-      thisTopicReturns: "2026-09-15T14:00:00.000Z", suggestedNextOperation: { tool: "study_resume" } });
+      thisTopicReturns: "2026-09-15T14:00:00.000Z", thisTopicReturnsWhen: "tomorrow", suggestedNextOperation: { tool: "study_resume" } });
 
     vi.setSystemTime(new Date("2026-09-14T18:20:00Z"));
     const second = await study({ taught: true });

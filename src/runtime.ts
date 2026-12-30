@@ -45,7 +45,9 @@ import { computeRelianceSummary, type TrackedSessionState } from "./operations/t
 import {
   createUniversalTeachingOperations,
   type UniversalTeachingOperations,
+  listReadablePaths,
 } from "./operations/universal-teaching.js";
+import { resolveSourceRoute } from "./operations/source-routing.js";
 import {
   getActiveProfile,
   listProfiles,
@@ -69,6 +71,7 @@ import {
   levelHint,
   lastLessonOn,
   openExerciseTopics,
+  returnsInWords,
   topicNotesFor,
   topicReturnsAt,
 } from "./learner-view.js";
@@ -358,7 +361,9 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
       const topicNotes = conceptId ? topicNotesFor(db, knowledgeRoot, conceptId) : null;
       const lastLesson = state.phase === "recommendation" ? lastLessonOn(db, state.intent.objectiveId, now) : null;
       const stage = state.phase === "recommendation" || state.phase === "awaiting_response" ? state.pedagogy?.stage : null;
-      const learnerLevel = stage === "worked_example" ? levelHint(db, state.goalId) : null;
+      const learnerLevel = stage === "worked_example" ? levelHint(db, state.goalId,
+        state.phase === "recommendation" ? state.intent.objectiveId : objectiveOfAttempt(db, "attemptId" in state ? state.attemptId : null)) : null;
+      const goalCode = state.phase === "recommendation" || stage === "worked_example" ? goalCodeFor(db, state.goalId) : null;
       const finished = state.phase === "completion" || state.phase === "no_action" ||
         (state.phase === "pending_attempt" && state.feedback?.nextAction === "complete_feedback");
       const objectiveId = finished ? objectiveOfAttempt(db, state.attemptId) : null;
@@ -366,17 +371,28 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         ...result,
         ...(state.phase === "recommendation" ? { whyNow: explainWhyNow(db, state.intent, now) } : {}),
         ...(learnerLevel ? { learnerLevel } : {}),
+        ...(goalCode ? { goalCode } : {}),
         ...(lastLesson ? { lastLesson } : {}),
         ...(topicNotes ? { topicNotes } : {}),
         ...(finished ? {
           nextStep: {
-            ...(objectiveId ? { thisTopicReturns: topicReturnsAt(db, objectiveId) } : {}),
+            ...(objectiveId ? returnsInWords(topicReturnsAt(db, objectiveId), now) : {}),
             ...describeNextStep(db, kernel.getStudyContinuation({ goalId: state.goalId, oneEpisode: true, now }),
               { profile, goalId: state.goalId, now }),
           },
         } : {}),
       };
     });
+  }
+
+  /** The approved repository a goal is about, when its aim names one. */
+  function goalCodeFor(db: Database.Database, goalId: string) {
+    const goal = getGoal(db, goalId);
+    const reposConfig = reposReader.getReposConfig();
+    // The learner approved this aim, so a repository name with a matching file name is enough here.
+    const route = goal && resolveSourceRoute(reposConfig, goal.target_outcome ?? goal.target ?? goal.name);
+    const repo = route?.kind === "registered_repository" ? route.repo : null;
+    return repo ? { repo, paths: listReadablePaths(reposConfig, repo), guidance: getTeachingContractSlice("goal_code") } : null;
   }
 
   /** Links an ad-hoc question to the learner's own goal. Teaching works the same without one. */

@@ -50,7 +50,7 @@ const deadlineDateOrTime = z.string().refine(
 );
 const purpose = z.enum(["interview", "role_readiness", "long_term_mastery"]);
 const experienceDepth = z.enum(["none", "exposed", "working", "deep"])
-  .describe("none: new to it, or wants the basics; taught first. Any other value: the learner tries a question before any teaching.");
+  .describe("none: new, rusty or wants the basics; taught first. Any other value: the learner tries a question before any teaching.");
 const areaFields = {
   label: nonBlank,
   topicId: nonBlank.optional(),
@@ -513,7 +513,7 @@ export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply
       status: prepared.status,
       confirmationToken: prepared.confirmationToken,
       ...(goalGuidance ? { existingGoalGuidance: goalGuidance } : {}),
-      ...(levelUnknown(input.intake) ? { levelGuidance: "The plan does not know the learner's level. Unless they have said, ask in one question how well they know these topics before you present it. If they know some well, propose again with those in strengths. If they are new to some or want the basics, use existingExperience with depth none, so those are taught first." } : {}),
+      ...(levelUnknown(input.intake) ? { levelGuidance: "The plan does not know the learner's level. Unless they have said, ask in one question how well they know these topics before you present it. If they know some well, propose again with those in strengths. If some are new or rusty or they want the basics, use existingExperience with depth none, so those are taught first." } : {}),
       ...(orderUnknown(prepared.missingConcepts) ? { orderGuidance: "These topics are outside the library, so the plan does not know their order. If one builds on another, propose again with buildsOn so the foundation comes first." } : {}),
       confirmationGuidance: "Present this proposal in plain words and wait for explicit learner approval. Then call study_onboard with only action='confirm', confirmed=true and confirmationToken. If the learner changes anything, propose again.",
     };

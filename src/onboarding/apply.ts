@@ -42,6 +42,7 @@ import type {
   LearnerProfile,
   ProfileStoreOptions,
 } from "../profile/types.js";
+import { saveStatedBasics } from "../learner-view.js";
 import { allCatalogConcepts } from "./catalog.js";
 import { buildOnboardingProposal } from "./planner.js";
 import type {
@@ -624,7 +625,10 @@ export function buildOnboardingActivation(
   const activatedObjectives = [...byKey.values()].sort((left, right) =>
     left.objectiveId.localeCompare(right.objectiveId),
   );
-  return { concepts, activatedObjectives, diagnostics };
+  const statedBasics = proposal.objectives
+    .filter(({ competenceAssumption }) => competenceAssumption === "no_exposure_claimed" || competenceAssumption === "weakness_claimed")
+    .map(({ key }) => byKey.get(key)!.objectiveId);
+  return { concepts, activatedObjectives, diagnostics, statedBasics };
 }
 
 function derivePrerequisiteDiagnosticGaps(
@@ -878,6 +882,7 @@ export function applyConfirmedOnboarding(
           });
         }
 
+    saveStatedBasics(db, goalId, activation.statedBasics, input.confirmedAt);
     const context = getDurablePreparationContext(db, goalId)!;
     return { profile, goalId, activatedObjectives: activation.activatedObjectives,
       ...summarizeOnboardingProgress(context, activation.diagnostics) };

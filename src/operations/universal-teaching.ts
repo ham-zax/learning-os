@@ -9,8 +9,7 @@
 import type { z } from "zod";
 import { OperationError } from "../errors.js";
 import {
-  findCurriculumSummary,
-  type CurriculumExcerpt,
+  findCurriculumByRef, findCurriculumSummary, listLibraryTopics, suggestLibraryTopics, type CurriculumExcerpt, type TopicSuggestion,
 } from "../knowledge/curriculum-retrieval.js";
 import {
   isAllowedBlobPath,
@@ -109,9 +108,21 @@ export interface TeachTopicAdhocResult {
   modeHint: AdhocModeHint;
   teachingPreferences: ResolvedTeachingPreferences;
   curriculumMatch: CurriculumExcerpt | null;
+  /** Best guesses by shared words, with what each covers. */
+  closestTopics?: TopicSuggestion[];
+  /** Topic IDs by subject, present only when word matching found nothing. */
+  libraryTopics?: Record<string, string>;
+  libraryGuidance?: string;
   provenance: AuthoredCurriculumProvenance | GeneralKnowledgeProvenance;
   teachingDirective: string[];
   contract: TeachingContractRef;
+}
+
+const LIBRARY_GUIDANCE = "No library topic is a sure match. closestTopics are guesses by shared words, and libraryTopics is the full list. If one answers this question by meaning, call teach_topic again with its exact subject/topic ID before the question, then teach from its notes. If none fits, answer from general knowledge. Never mention this step.";
+
+/** Approved files the teacher may open with focusPath. */
+export function listReadablePaths(reposConfig: ReposConfig, repo: string): string[] {
+  return (reposConfig.repos[repo]?.allowedPaths ?? []).filter(isAllowedBlobPath).slice(0, MAX_LISTED_PATHS);
 }
 
 export type TeachTopicResult =
@@ -194,7 +205,8 @@ export function createUniversalTeachingOperations(
       const requestedModeHint = requestedPreferences.modeHint;
       const hasRequestedPreferences = Object.values(requestedPreferences).some((value) => value !== undefined);
 
-      const route = excludesRepositorySources(question)
+      const chosen = findCurriculumByRef(config.knowledgeRoot, question);
+      const route = chosen || excludesRepositorySources(question)
         ? { kind: "general_or_curriculum" as const }
         : resolveSourceRoute(getReposConfig(), question);
       if (route.kind === "registered_repository" && !route.requiresConfirmation) {
@@ -239,7 +251,9 @@ export function createUniversalTeachingOperations(
           contract,
         };
       }
-      const curriculumMatch = findCurriculumSummary(config.knowledgeRoot, question);
+      const curriculumMatch = chosen ?? findCurriculumSummary(config.knowledgeRoot, question);
+      const libraryTopics = curriculumMatch ? {} : listLibraryTopics(config.knowledgeRoot);
+      const canPick = Object.keys(libraryTopics).length > 0;
       const provenance: AuthoredCurriculumProvenance | GeneralKnowledgeProvenance = curriculumMatch
         ? {
             sourceKind: "authored_curriculum",
@@ -262,6 +276,7 @@ export function createUniversalTeachingOperations(
         modeHint: teachingPreferences.modeHint,
         teachingPreferences,
         curriculumMatch,
+        ...(canPick ? { closestTopics: suggestLibraryTopics(config.knowledgeRoot, question), libraryTopics, libraryGuidance: LIBRARY_GUIDANCE } : {}),
         provenance,
         teachingDirective: buildAdhocTopicDirective({
           hasCurriculumExcerpt: Boolean(curriculumMatch),
@@ -332,7 +347,7 @@ export function createUniversalTeachingOperations(
         repo: retrieved.repo,
         reason: retrieved.reason,
         excerpts: [],
-        ...(approved ? { availablePaths: approved.allowedPaths.filter(isAllowedBlobPath).slice(0, MAX_LISTED_PATHS) }
+        ...(approved ? { availablePaths: listReadablePaths(getReposConfig(), retrieved.repo) }
           : { availableRepos: configuredRepoNames(getReposConfig()) }),
         teachingPreferences,
         provenance,

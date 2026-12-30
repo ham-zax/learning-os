@@ -131,4 +131,62 @@ describe("paths around a lesson", () => {
     expect(listed).toMatchObject({ title: "Scaling", stale: false });
     expect(listed).not.toHaveProperty("markdown");
   });
+
+  it("remembers the level the learner gave when the plan was made", async () => {
+    const plan = async (id: string, existingExperience: object[]) => {
+      const { confirmationToken } = await call("study_onboard", { action: "propose", target: { mode: "create_profile", id, displayName: id },
+        intake: { targetOutcome: "Pass backend interviews", purpose: "interview", deadlineAt: null,
+          availability: { minutesPerDay: 30, daysPerWeek: 5 }, mustCover: ["Caching"], existingExperience } });
+      const { goalId } = await call("study_onboard", { action: "confirm", confirmed: true, confirmationToken });
+      return await call("study_resume", { profile: id, goalId, oneEpisode: true });
+    };
+    const caching = { label: "Caching", topicId: "system-design", conceptId: "caching", depth: "none" };
+    // The plan starts with the foundation, which the learner did not mention.
+    const first = await plan("said", [caching]);
+    expect(first.state.intent.conceptId).toBe("scalability");
+    expect(first.learnerLevel).toContain("basics on Caching when the plan was made. Treat Scalability Fundamentals the same way. Do not ask");
+    vi.setSystemTime(new Date("2026-09-14T18:20:00Z"));
+    const saved = scope; scope = { profile: "said", goalId: first.state.goalId };
+    await finish(await open());
+    expect((await call("study_resume", { ...scope, oneEpisode: true })).learnerLevel).toContain("already said Caching is new or rusty");
+    scope = saved;
+    expect(await plan("said-none", [])).not.toHaveProperty("learnerLevel");
+  });
+
+  it("ties lessons to the learner's own code only when the goal names it", async () => {
+    expect(await call("study_resume", { ...scope, oneEpisode: true })).not.toHaveProperty("goalCode");
+    const { confirmationToken } = await call("study_onboard", { action: "propose", target: { mode: "create_profile", id: "code", displayName: "Code" },
+      intake: { targetOutcome: "Prepare for a code review of shop covering its pool", purpose: "role_readiness", deadlineAt: null,
+        availability: { minutesPerDay: 30, daysPerWeek: 5 }, mustCover: ["Caching"] } });
+    const { goalId } = await call("study_onboard", { action: "confirm", confirmed: true, confirmationToken });
+    const { goalCode } = await call("study_resume", { profile: "code", goalId, oneEpisode: true });
+    expect(goalCode).toMatchObject({ repo: "shop", paths: ["pool.ts"] });
+    expect(goalCode.guidance.join(" ")).toContain("focusPath");
+  });
+
+  it("lets the teacher pick a library topic by meaning when no words match", async () => {
+    const question = "one script hammered our signup page and knocked it over, how do I cap that?";
+    const missed = await call("teach_topic", { question });
+    expect(missed.curriculumMatch).toBeNull();
+    expect(missed.closestTopics).toHaveLength(8);
+    expect(missed.closestTopics[0]).toEqual({ id: expect.stringMatching(/^[a-z-]+\/[a-z0-9-]+$/u), about: expect.any(String) });
+    const retry = await call("teach_topic", { question: "if a payment times out and the client retries, how do we not charge twice?" });
+    expect(retry.closestTopics.map(({ id }: { id: string }) => id)).toContain("backend-systems/retries-idempotency-and-uncertain-outcomes");
+    expect(missed.libraryTopics["system-design"].split(" ")).toContain("rate-limiting");
+    expect(missed.libraryGuidance).toContain("exact subject/topic ID");
+    const picked = await call("teach_topic", { question: `system-design/rate-limiting ${question}` });
+    expect(picked.curriculumMatch).toMatchObject({ topicId: "system-design", conceptId: "rate-limiting" });
+    expect(picked).not.toHaveProperty("libraryTopics");
+    expect((await call("teach_topic", { question: "how do I redirect input/output streams in zsh?" })).curriculumMatch).toBeNull();
+  });
+
+  it("does not call a studied topic new when the plan has a second skill for it", async () => {
+    const { confirmationToken } = await call("study_onboard", { action: "propose", target: { mode: "create_profile", id: "two", displayName: "Two" },
+      intake: { targetOutcome: "Understand scaling", purpose: "role_readiness", deadlineAt: null, availability: { minutesPerDay: 30, daysPerWeek: 5 },
+        mustCover: [{ label: "Scalability", topicId: "system-design", conceptId: "scalability", capabilities: ["explain", "design"] }] } });
+    const { goalId } = await call("study_onboard", { action: "confirm", confirmed: true, confirmationToken });
+    scope = { profile: "two", goalId };
+    const { nextStep } = await finish(await open());
+    expect(nextStep).toMatchObject({ topic: "Scalability Fundamentals", why: expect.stringContaining("already worked on Scalability Fundamentals. This practises another skill in it") });
+  });
 });

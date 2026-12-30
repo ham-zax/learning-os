@@ -24,6 +24,14 @@ function daysAgo(then: string, now: string): string {
   return days === 1 ? "yesterday" : `${days} days ago`;
 }
 
+/** A date plus words a teacher can say. Twenty hours from an evening lesson is tomorrow, not later today. */
+export function returnsInWords(at: string | null, now: string): { thisTopicReturns: string | null; thisTopicReturnsWhen?: string } {
+  if (at === null) return { thisTopicReturns: null };
+  const hours = (Date.parse(at) - Date.parse(now)) / 3_600_000;
+  const days = Math.max(1, Math.round(hours / 24));
+  return { thisTopicReturns: at, thisTopicReturnsWhen: hours <= 0 ? "now" : hours < 12 ? "later today" : days === 1 ? "tomorrow" : `in ${days} days` };
+}
+
 function list(names: readonly string[]): string {
   return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
@@ -83,6 +91,10 @@ export function explainWhyNow(db: Database.Database, intent: ChallengeIntent, no
       }
       return last ? `You have started ${topic} but have not yet done it without help.` : `${topic} is next in your plan.`;
     default: {
+      // One topic can hold several skills. A new skill on a studied topic is not a new topic.
+      const studied = getGoalObjectives(db, intent.goalId).some(({ objective_id: id }) => id !== intent.objectiveId &&
+        getLearningObjective(db, id)?.concept_id === intent.conceptId && getEffectiveEvidenceEventsByObjective(db, id).length > 0);
+      if (studied) return `You have already worked on ${topic}. This practises another skill in it: ${intent.capabilityId.replace(/[-_]/gu, " ")}.`;
       const next = topicsBuildingOn(db, intent.goalId, intent.conceptId);
       return next.length
         ? `${topic} comes first because ${list(next)} ${next.length === 1 ? "builds" : "build"} on it.`
@@ -95,10 +107,30 @@ export function explainWhyNow(db: Database.Database, intent: ChallengeIntent, no
  * Teachers ask whether a new topic is familiar. Someone who keeps answering without help has
  * already shown the answer, so say so instead of asking on every topic.
  */
-export function levelHint(db: Database.Database, goalId: string): string | null {
+export function levelHint(db: Database.Database, goalId: string, objectiveId: string | null = null): string | null {
   const { doneWithoutHelp, practisedWithHelp, triedWithoutHelp } = describeGoal(db, goalId, new Date().toISOString());
-  if (doneWithoutHelp.length < 2 || practisedWithHelp.length > 0 || triedWithoutHelp) return null;
+  if (doneWithoutHelp.length < 2 || practisedWithHelp.length > 0 || triedWithoutHelp) return statedLevelHint(db, goalId, objectiveId);
   return `This learner answered ${list(doneWithoutHelp)} without help and has needed no teaching so far. Do not ask whether the topic is new or rusty. Give the question at once, at a demanding level, and teach only the gaps the answer shows.`;
+}
+
+const statedBasicsRef = (goalId: string, objectiveId: string) => `stated-basics:${goalId}:${objectiveId}`;
+
+/** Remembers that the learner asked for the basics when the plan was made. It is never evidence of skill. */
+export function saveStatedBasics(db: Database.Database, goalId: string, objectiveIds: readonly string[], at: string): void {
+  const insert = db.prepare("INSERT OR IGNORE INTO teaching_artifacts (id, content, content_format, created_at) VALUES (?, 'basics', 'text', ?)");
+  for (const id of objectiveIds) insert.run(statedBasicsRef(goalId, id), at);
+}
+
+/** What the learner said about their level when the plan was made, so no lesson asks again. */
+function statedLevelHint(db: Database.Database, goalId: string, objectiveId: string | null): string | null {
+  if (objectiveId === null) return null;
+  const saved = db.prepare("SELECT 1 FROM teaching_artifacts WHERE id = ?");
+  const basics = getGoalObjectives(db, goalId).map((link) => link.objective_id).filter((id) => saved.get(statedBasicsRef(goalId, id)));
+  if (basics.length === 0) return null;
+  const topic = topicOf(db, objectiveId);
+  return basics.includes(objectiveId)
+    ? `The learner already said ${topic} is new or rusty and wants the basics. Do not ask again. Teach it before the task.`
+    : `The learner asked for the basics on ${list([...new Set(basics.map((id) => topicOf(db, id)))])} when the plan was made. Treat ${topic} the same way. Do not ask. Teach it before the task, and mention once that they can skip the lesson if they know it.`;
 }
 
 export interface LastLesson {

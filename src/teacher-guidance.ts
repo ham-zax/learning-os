@@ -55,6 +55,7 @@ const REQUIRED_SITUATIONS = [
   "next_step",
   "progress_answer",
   "revision_note",
+  "goal_code",
   "adhoc_source_privacy",
   "adhoc_explain",
   "adhoc_stepwise",

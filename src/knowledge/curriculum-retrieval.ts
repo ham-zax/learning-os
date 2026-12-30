@@ -46,6 +46,7 @@ interface RawConceptEntry {
   id?: unknown;
   title?: unknown;
   aliases?: unknown;
+  tags?: unknown;
 }
 
 interface RawTopicManifest {
@@ -215,6 +216,75 @@ export function findConceptSummaryById(
       title: typeof match.title === "string" ? match.title : conceptId,
       ...summary,
     };
+  }
+  return null;
+}
+
+function eachSubject(root: string): { topicId: string; topicName: string; concepts: RawConceptEntry[] }[] {
+  const topics = readManifest(root)?.topics;
+  return (Array.isArray(topics) ? topics as RawTopicEntry[] : []).flatMap(({ id }) => {
+    if (typeof id !== "string" || !ID_RE.test(id)) return [];
+    const manifest = readManifest(root, id) as RawTopicManifest | null;
+    return Array.isArray(manifest?.concepts)
+      ? [{ topicId: id, topicName: typeof manifest.topicName === "string" ? manifest.topicName : id, concepts: manifest.concepts as RawConceptEntry[] }] : [];
+  });
+}
+
+/** Every library topic by subject. The teacher picks one by meaning when word matching finds none. */
+export function listLibraryTopics(knowledgeRoot: string | undefined): Record<string, string> {
+  const root = resolveTrustedKnowledgeRoot(knowledgeRoot);
+  return Object.fromEntries((root ? eachSubject(root) : []).map(({ topicId, concepts }) =>
+    [topicId, concepts.flatMap(({ id }) => typeof id === "string" && ID_RE.test(id) ? [id] : []).join(" ")]));
+}
+
+const SEARCH_STOP_WORDS = new Set(("a an the is are was be to of in on for and or it its i im my me we you your so do does did how what why when " +
+  "which that this with if can could just like about not no but at by from as have has had get got some thing things really keep whats dont hey there they them").split(" "));
+
+function searchWords(text: string): string[] {
+  return (text.toLowerCase().match(/[a-z0-9+#]+/gu) ?? []).filter((word) => !SEARCH_STOP_WORDS.has(word))
+    .map((word) => word.replace(/(?:ing|ies|es|s|ed)$/u, "") || word);
+}
+
+export interface TopicSuggestion { id: string; about: string }
+
+/** Ranks every topic by shared words (BM25). It only suggests; the teacher picks by meaning. */
+export function suggestLibraryTopics(knowledgeRoot: string | undefined, question: string, limit = 8): TopicSuggestion[] {
+  const root = resolveTrustedKnowledgeRoot(knowledgeRoot);
+  const query = new Set(searchWords(question));
+  if (!root || !query.size) return [];
+  const topics = eachSubject(root).flatMap(({ topicId, topicName, concepts }) => concepts.flatMap(({ id, title, aliases, tags }) => {
+    if (typeof id !== "string" || !ID_RE.test(id)) return [];
+    const summary = readSummary(root, topicId, id)?.excerpt ?? "";
+    const name = typeof title === "string" ? title : id;
+    const strings = (value: unknown) => Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+    const counts = new Map<string, number>();
+    const words = searchWords([name, name, name, ...strings(aliases), ...strings(aliases), topicName, ...strings(tags), summary].join(" "));
+    for (const word of words) counts.set(word, (counts.get(word) ?? 0) + 1);
+    return [{ id: `${topicId}/${id}`, about: (summary.trim().split(/(?<=[.])\s/u)[0] || name).slice(0, 170), counts, length: words.length }];
+  }));
+  const average = topics.reduce((sum, topic) => sum + topic.length, 0) / topics.length;
+  const weights = [...query].map((word) => {
+    const found = topics.filter((topic) => topic.counts.has(word)).length;
+    return [word, Math.log(1 + (topics.length - found + 0.5) / (found + 0.5))] as const;
+  });
+  return topics.map(({ id, about, counts, length }) => ({ id, about, score: weights.reduce((sum, [word, weight]) => {
+    const count = counts.get(word) ?? 0;
+    return sum + weight * count * 2.2 / (count + 1.2 * (0.25 + 0.75 * length / average));
+  }, 0) })).filter(({ score }) => score > 0).sort((left, right) => right.score - left.score || left.id.localeCompare(right.id))
+    .slice(0, limit).map(({ id, about }) => ({ id, about }));
+}
+
+/** Reads the topic whose exact "subject/topic" ID appears in the text. */
+export function findCurriculumByRef(knowledgeRoot: string | undefined, text: string): CurriculumExcerpt | null {
+  const root = resolveTrustedKnowledgeRoot(knowledgeRoot);
+  const refs = new Set(text.match(/(?<![\w/.-])[a-z0-9]+(?:-[a-z0-9]+)*\/[a-z0-9]+(?:-[a-z0-9]+)*(?![\w/-])/gu));
+  if (!root || !refs.size) return null;
+  for (const { topicId, topicName, concepts } of eachSubject(root)) {
+    for (const { id, title } of concepts) {
+      if (typeof id !== "string" || !refs.has(`${topicId}/${id}`)) continue;
+      const summary = readSummary(root, topicId, id);
+      if (summary) return { topicId, topicName, conceptId: id, title: typeof title === "string" ? title : id, ...summary };
+    }
   }
   return null;
 }
