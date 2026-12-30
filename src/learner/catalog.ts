@@ -16,6 +16,9 @@ const lessonToken = z.string().min(1).describe("The latest lessonToken returned 
 
 export const TeachSchema = z.strictObject({
   question: text.max(4096),
+  topic: text.max(80).describe("What they asked about, in 1 to 4 words, as a plan would name it: LangGraph checkpoints. Reuse earlier spelling."),
+  partOf: text.max(80).optional().describe("The subject this topic is a piece of: LangGraph for LangGraph checkpoints. Omit for a whole subject or a separate tool."),
+  cameFrom: text.max(80).optional().describe("The earlier topic in this chat that led here, when this is a different subject."),
   repo: text.max(128).optional().describe("Only for a question about an approved code repository."),
   focusPath: text.max(240).optional(),
   startLine: count.optional(),
@@ -26,8 +29,8 @@ export const TeachSchema = z.strictObject({
 });
 
 export const ProgressSchema = z.strictObject({
-  show: z.enum(["overview", "details", "notes", "note", "note_material", "evidence", "repositories", "learners", "goals"]).optional()
-    .describe("overview (default): where the learner is, last answer, what is next. note_material: what a revision note may use."),
+  show: z.enum(["overview", "details", "notes", "note", "note_material", "evidence", "repositories", "learners", "goals", "explored"]).optional()
+    .describe("overview (default): where the learner is, last answer, what is next. explored: questions asked outside lessons. note_material: what a revision note may use."),
   learner,
   goal: text.optional(),
   id: text.optional().describe("For note: the noteId. For evidence: the skill ID from details."),
@@ -35,7 +38,7 @@ export const ProgressSchema = z.strictObject({
 
 export const PlanSchema = z.strictObject({
   topic: text.max(200).describe("What to learn, as the learner said it."),
-  topics: z.array(text.max(200)).max(20).optional().describe("The topics to teach, first to last. Omit for a narrow topic; the reply offers choices for a broad one."),
+  topics: z.array(text.max(200)).max(20).optional().describe("The topics to teach, first to last. Omit at first; the reply offers choices from the library or their own questions. For any other broad subject, list a few small topics yourself."),
   goal: text.max(500).optional().describe("Why, in the learner's words."),
   minutesPerDay: z.number().min(1).max(1440).optional(),
   daysPerWeek: z.number().min(1).max(7).optional(),
@@ -75,6 +78,8 @@ export const NextLessonSchema = z.strictObject({
     discussionOnly: z.boolean().optional(),
     learnerDictates: z.boolean().optional(),
     focusOn: z.array(text).optional().describe("Skill IDs from progress details. An empty list clears the focus."),
+    rememberQuestions: z.boolean().optional().describe("Whether questions outside lessons are remembered. On unless the learner says no."),
+    forgetQuestions: text.max(80).optional().describe("Delete remembered questions: one topic, or all."),
   }).optional().describe("Lasting choices the learner asked for."),
 });
 
@@ -150,7 +155,7 @@ export type LearnerToolName = keyof typeof LEARNER_TOOL_SCHEMAS;
 
 export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It remembers each learner across chats and apps. Your work is to teach, listen and judge answers. The server keeps track of the rest.
 
-- A question ("what is", "how", "why"): call \`teach\` before you answer. It saves nothing.
+- A question ("what is", "how", "why"): call \`teach\` before you answer. It remembers what they asked about, which shows interest, not knowledge. Answer first. Then pass on an offer from the reply, once and in one sentence.
 - "Where was I?", "how am I doing?": \`progress\`.
 - A plan or course: \`plan\`, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
 - "Continue", "start", "next": \`next_lesson\`. Then \`start_lesson\` before you teach, and \`submit_answer\` when they answer.
@@ -171,7 +176,7 @@ export function buildLearnerToolCatalog(repos: readonly string[] = []): McpToolD
     name, description, ...(readOnly ? { annotations: READ_ONLY } : {}), inputSchema: toPublicInputSchema(LEARNER_TOOL_SCHEMAS[name]),
   }) as McpToolDefinition;
   return [
-    tool("teach", `Call first for any question about any subject or code. Returns course material and how to teach it. Saves nothing.${repos.length ? ` Repositories: ${repos.join(", ")}.` : ""}`, true),
+    tool("teach", `Call first for any question about any subject or code. Returns course material and how to teach it. Remembers the question, never as proof of learning.${repos.length ? ` Repositories: ${repos.join(", ")}.` : ""}`),
     tool("progress", "Show where the learner is: goals, last answer, unfinished work, what is next, notes.", true),
     tool("plan", "Draft a learning plan. topic alone is enough. Nothing starts until confirm_plan."),
     tool("confirm_plan", "Start the exact plan the learner approved."),

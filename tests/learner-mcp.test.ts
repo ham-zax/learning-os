@@ -251,7 +251,7 @@ it("binds code plans to a pinned synthetic repository across restarts", async ()
   git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "test");
   const { call, open, restart } = await fixture({ demo: { repoPath, commit: git("rev-parse","HEAD"), allowedPaths: ["demo.ts"] } });
   await open();
-  expect((await call("teach", { question: "What is twice?", repo: "demo", focusPath: "demo.ts" })).saved).toBe(false);
+  expect((await call("teach", { question: "What is twice?", topic: "twice", repo: "demo", focusPath: "demo.ts" })).saved).toBe(false);
   const { planToken } = await call("plan", { topic: "Test function", code: {
     repo: "demo", path: "demo.ts", problem: "Explain the return value.", alreadySawFix: true,
   } });
@@ -385,7 +385,7 @@ it("keeps verbatim answers, tasks, teaching, notes and approved code separate fr
     expect(JSON.stringify([data.how, data.teachingRules, data.teachingDirective, data.guidance])).not.toMatch(old);
     return data;
   }
-  const code = await raw("teach", { repo: "sample", focusPath: "sample.ts", question: words });
+  const code = await raw("teach", { repo: "sample", focusPath: "sample.ts", question: words, topic: "sample" });
   expect(code.excerpts[0].content).toBe("1: " + line);
   expect(code.question).toBe(words);
   const { planToken } = await plan();
@@ -413,7 +413,7 @@ it("leaves authored excerpts intact", async () => {
   const text = "Use study_respond with study_open and intentBinding.";
   writeFileSync(join(knowledge, "demo", "concepts", "real-concept.md"), "## Summary\n" + text + "\n## Key Points\nOne point.");
   const { url } = await fixture({}, temp(), knowledge);
-  const res = await rpc(url(), "tools/call", { name: "teach", arguments: { question: "Explain demo/real-concept" } });
+  const res = await rpc(url(), "tools/call", { name: "teach", arguments: { question: "Explain demo/real-concept", topic: "real concept" } });
   expect(JSON.parse(res.content[0].text).curriculumMatch?.excerpt).toBe(text);
 });
 
@@ -475,4 +475,93 @@ it("restores a question token, pending words and draft, with no duplicate help o
   expect((await target.call("confirm_plan", { planToken, learnerApproved: true })).saved).toBe(true);
   writeFileSync(join(snapshot, "learner", planToken), "changed");
   expect(() => restoreLearnerStore(snapshot, temp())).toThrow(/checksum/);
+});
+
+const wander = [
+  { question: "what is langgraph", topic: "LangGraph" },
+  { question: "what is langsmith", topic: "LangSmith", cameFrom: "LangGraph" },
+  { question: "what is langchain", topic: "LangChain", cameFrom: "LangSmith" },
+  { question: "how do checkpoints work in langgraph", topic: "LangGraph checkpoints", partOf: "LangGraph" },
+];
+
+it("turns wandering questions into one offer, a plan and lessons that build on them", async () => {
+  const { call, restart, dataDir, rows } = await fixture();
+  for (const ask of wander.slice(0, 3)) {
+    const reply = await call("teach", ask);
+    expect(reply).toMatchObject({ saved: false, tracked: false, questionRemembered: true });
+    expect(reply.offer).toBeUndefined();
+  }
+  await restart();
+  const back = await call("teach", wander[3]);
+  expect(back.askedBefore.map((item: { question: string }) => item.question)).toEqual(["what is langgraph"]);
+  expect(back.offer).toContain("LangGraph");
+  expect((await call("teach", { ...wander[3], question: "where are checkpoints stored" })).offer).toBeUndefined();
+  expect((await call("progress")).explored[0]).toMatchObject({ topic: "LangGraph checkpoints", partOf: "LangGraph", times: 2 });
+
+  const draft = await call("plan", { topic: "LangGraph", learner: "Ada" });
+  expect(draft).toMatchObject({ status: "choose_topics", askedAbout: ["LangGraph", "LangGraph checkpoints"], nearbyTopics: ["LangSmith", "LangChain"] });
+  expect(draft.planToken).toBeUndefined();
+  const { planToken } = await call("plan", { topic: "LangGraph", learner: "Ada", topics: ["LangGraph checkpoints", "LangGraph state"] });
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  expect(existsSync(join(dataDir, "learner", "trail.jsonl"))).toBe(false);
+  expect(statSync(join(dataDir, "learner", "trail-ada.jsonl")).mode & 0o777).toBe(0o600);
+
+  const own = await call("teach", { question: "remind me about checkpoints", topic: "checkpoints", partOf: "LangGraph" });
+  expect(own.learningGoal).toMatchObject({ topic: "LangGraph checkpoints", standing: "in the plan, not started" });
+  expect(own.offer).toBeUndefined();
+  const next = await call("next_lesson");
+  expect(next.whyNow).toContain("LangGraph checkpoints");
+  expect(next.askedBefore).toContain("where are checkpoints stored");
+  expect(rows("evidence_events")).toEqual([]);
+
+  const near = { topic: "LangGraph interrupts", partOf: "LangGraph" };
+  expect((await call("teach", { ...near, question: "what is an interrupt" })).offer).toBeUndefined();
+  const add = await call("teach", { ...near, question: "how do i resume after one" });
+  expect(add.nearbyInPlan[0].topic).toMatch(/LangGraph/);
+  expect(add.offer).toContain("addToGoal");
+});
+
+it("warns that a lesson is open when a side question covers the learner's own topic", async () => {
+  const { call } = await fixture();
+  const { planToken } = await call("plan", { topic: "Owls", learner: "Ada", topics: ["Owl hearing"] });
+  await call("confirm_plan", { planToken, learnerApproved: true });
+  const { lessonToken } = await call("next_lesson");
+  await call("start_lesson", { lessonToken, task: "Why are its ears uneven?", criteria: ["private-requirement"] });
+  const side = await call("teach", { question: "how do owls hear", topic: "hearing", partOf: "owl" });
+  expect(side.learningGoal).toMatchObject({ topic: "Owl hearing", lessonIsOpen: true });
+  expect(JSON.stringify(side)).not.toContain("private-requirement");
+});
+
+it("counts a repeated call once and does not mix unrelated subjects", async () => {
+  const { call } = await fixture();
+  await call("teach", wander[0]);
+  await call("teach", wander[0]);
+  await call("teach", { question: "langgraph: what is langgraph", topic: "langgraph" });
+  const other = await call("teach", { question: "how do mortgages work", topic: "Mortgages" });
+  expect(other.askedBefore).toBeUndefined();
+  expect((await call("progress")).explored).toMatchObject([{ topic: "Mortgages", times: 1 }, { topic: "LangGraph", times: 1 }]);
+  expect((await call("plan", { topic: "Mortgages" })).planToken).toBeTruthy();
+});
+
+it("lets the learner turn remembering off, forget questions, and keeps the trail in backups", async () => {
+  const { call, dataDir, stop } = await fixture();
+  for (const ask of wander) await call("teach", ask);
+  const copy = join(temp(), "copy");
+  const cleared = await call("next_lesson", { preferences: { forgetQuestions: "langgraph" } });
+  expect(cleared).toMatchObject({ saved: true, questionsForgotten: 2, rememberingQuestions: true });
+  const left = await call("progress", { show: "explored" });
+  expect(left.topics.map((item: { topic: string }) => item.topic)).toEqual(["LangChain", "LangSmith"]);
+  expect(JSON.stringify(left)).not.toMatch(/langgraph/i);
+  await call("next_lesson", { preferences: { rememberQuestions: false } });
+  expect((await call("teach", wander[0])).questionRemembered).toBeUndefined();
+  await call("next_lesson", { preferences: { forgetQuestions: "all" } });
+  expect(await call("progress", { show: "explored" })).toMatchObject({ remembering: false, topics: [], questions: [] });
+  await call("next_lesson", { preferences: { rememberQuestions: true } });
+  await call("teach", wander[0]);
+  await stop();
+  await backupLearnerStore(copy, { dataDir });
+  const restored = join(temp(), "restored");
+  restoreLearnerStore(copy, restored);
+  const again = await fixture({}, restored);
+  expect((await again.call("progress")).explored).toMatchObject([{ topic: "LangGraph", times: 1 }]);
 });

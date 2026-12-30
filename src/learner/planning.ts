@@ -3,7 +3,8 @@ import { loadKnowledgeCatalog } from "../onboarding/catalog.js";
 import type { OnboardingProposal } from "../onboarding/types.js";
 import { listProfiles } from "../profile/index.js";
 import type { ConfirmPlanSchema, PlanSchema } from "./catalog.js";
-import { privateStore } from "./private-store.js";
+import type { privateStore } from "./private-store.js";
+import type { createTrail } from "./trail.js";
 import { OperationError } from "../errors.js";
 
 type Result = Record<string, unknown>;
@@ -13,6 +14,8 @@ type Planning = {
   study(tool: string, args: Result): Promise<Result>;
   learnerId(name?: string): string | null;
   goalId(profile: string, name: string): string;
+  store: ReturnType<typeof privateStore>;
+  trail: ReturnType<typeof createTrail>;
 };
 const key = (name: string) => name.toLowerCase().trim().replace(/[-_ ]+/gu, " ");
 const broad = new Map([
@@ -38,8 +41,7 @@ function ordered(proposal: OnboardingProposal, custom: {coverageKey: string; con
   return topics;
 }
 
-export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId }: Planning) {
-  const store = privateStore(dataDir);
+export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId, store, trail }: Planning) {
   const instructions = { saved: false, nextAction: "confirm_plan",
     how: "Show this plan and its defaults. Wait for explicit approval before confirm_plan. If anything changes, call plan again." };
   async function plan(input: z.infer<typeof PlanSchema>): Promise<Result> {
@@ -86,6 +88,14 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       ...selection, saved: false, status: "choose_topics", choices, nextAction: "plan",
       how: "Ask which topics to include, then repeat plan with topics and the original details.",
     };
+    if (!input.topics) {
+      const { topics: asked, linked } = trail.around(profile, subject);
+      if (asked.length + linked.length > 1) return {
+        ...selection, saved: false, status: "choose_topics", choices: [...asked, ...linked], nextAction: "plan",
+        askedAbout: asked, ...(linked.length ? { nearbyTopics: linked } : {}),
+        how: "These come from the learner's own questions. Draft a short list of small topics, first to last: what the subject needs first, then what they asked about. Include a nearby topic only where the subject needs it, and add important parts they have not met. Asking is not knowing, so skip nothing. Then repeat plan with topics and the original details.",
+      };
+    }
     const areas = (input.topics ?? [input.topic]).map(match);
     const defaults: Result = {};
     const value = <T>(field: string, actual: T | undefined, fallback: T) => actual ?? (defaults[field] = fallback);
@@ -123,6 +133,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
   async function confirm({ planToken }: z.infer<typeof ConfirmPlanSchema>) {
     const { tool, args } = store.approved(planToken);
     const result = await study(tool, { ...args, action: "confirm", confirmed: true });
+    trail.adopt((result.profile as {id?: string})?.id ?? null);
     return { saved: true, status: result.status, learner: (result.profile as {id?: string})?.id ?? result.profile,
       goal: result.goalId, nextAction: "next_lesson", how: "Use next_lesson with this learner and goal when ready." };
   }

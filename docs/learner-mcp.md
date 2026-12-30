@@ -32,6 +32,18 @@ The pilot deliberately keeps advanced controls in legacy. The agent cannot suppl
 - Send the exact answer. A pending follow-up temporarily stores the words privately until the engine accepts the step or the fallback answer. Resume after interruption. If assessmentPending is true, send only the assessment with the current token. A rejected mark or correction does not erase the answer. Use returned phase and nextAction to distinguish an answer, an assessment and a finished lesson.
 - Treat any tool error, ignored input, rejected mark or partial refusal as a failure in comparisons. Count each affected call once. Check answers against the synthetic learner transcript and completed sessions in disposable stores. Count planning and ad hoc code questions separately from tracked lesson calls.
 
+## Questions outside lessons
+
+`teach` needs a short `topic`, and takes `partOf` (the subject it is a piece of) and `cameFrom` (the earlier topic that led to it). The server keeps the question, these names and the time, so later questions, chats and plans can build on them. It is interest only. It never reaches evidence, marks or reviews.
+
+- **Later questions:** the reply lists earlier questions on the same subject. A topic in the learner's own plan is recognised even when the course library has no page on it, including when a lesson on it is open.
+- **Offer:** made once per subject, after a third question on it or on returning to it after another subject. It proposes a short plan. If a plan already covers something nearby, a second question on the new topic offers to add it instead.
+- **Plan:** `plan` with only the subject returns the topics they asked about, and nearby ones, as choices. The teacher drafts the list and the learner approves it as usual.
+- **Lessons:** `next_lesson` returns their earlier questions on that topic.
+- **Control:** `progress` with show explored lists them. `next_lesson` preferences `rememberQuestions` turns remembering off or on, and `forgetQuestions` deletes one subject or all. Both work before a plan exists. It is on by default.
+
+`teach` is therefore no longer labelled read-only, so a client may ask before calling it. Questions are stored in `learner/trail-<learner>.jsonl`, or `learner/trail.jsonl` before the first learner exists; the first learner inherits that file. Nothing is saved when several learners exist and none is selected. Backups include these files. A release from before this feature refuses to back up a store that has them. Only the learner catalog does this. Matching compares words, so a synonym counts as a new topic.
+
 ## Teaching before a task
 
 `start_lesson` requires `learnerWorksOut` whenever it carries a `lesson`. The teacher names the conclusion the learner must reach alone, then writes teaching that stops short of it. The server checks only that the field is present. It cannot tell whether the lesson gives the answer away. The field is not saved or returned. A refusal saves nothing, so the same token can be used again. Omit both fields when the learner answers unaided. The question and lesson travel in one call, so losing the chat between them does not leave an untaught question. If the server refuses the lesson, the reply says lessonSaved is false.

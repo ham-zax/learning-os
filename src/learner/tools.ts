@@ -9,12 +9,12 @@ import { deriveTeachingDecision, type TeachingDecision } from "../teacher-decisi
 import { privateStore } from "./private-store.js";
 import type Database from "better-sqlite3";
 import type { z } from "zod";
-import { getAttempt } from "../kernel/foundation.js";
-import { getGoal, getSession, listGoals } from "../db/database.js";
+import { getAttempt, getLearningObjective } from "../kernel/foundation.js";
+import { getConcept, getGoal, getGoalObjectives, getSession, listGoals } from "../db/database.js";
 import type { TeacherKernel } from "../teacher.js";
 import { formatZodValidationIssues, OperationError } from "../errors.js";
 import { getAttemptSubquestions } from "../kernel/questions.js";
-import { describeGoal } from "../learner-view.js";
+import { describeGoal, findLearningGoal } from "../learner-view.js";
 import type { McpToolDefinition } from "../mcp/catalog.js";
 import type { ProfileOperations } from "../operations/profile-operations.js";
 import { projectAttemptState, type TrackedSessionState } from "../operations/tracked-projection.js";
@@ -22,7 +22,9 @@ import { getActiveProfile, listProfiles } from "../profile/index.js";
 import {
   AssessmentSchema, FeedbackSchema, FollowUpSchema, LEARNER_TOOL_SCHEMAS, buildLearnerToolCatalog, type LearnerToolName,
 } from "./catalog.js";
+import { getTeachingContractSlice } from "../teacher-guidance.js";
 import { createPlanning } from "./planning.js";
+import { compareTopic, createTrail } from "./trail.js";
 
 class InputError extends OperationError {}
 type Result = Record<string, unknown>;
@@ -126,9 +128,10 @@ interface Question {
 export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
   const { dataDir, knowledgeRoot, withProfile } = options;
   const store = privateStore(dataDir);
+  const trail = createTrail(dataDir, store);
   const study = (tool: string, args: Result): Promise<StudyResult> =>
     options.study(tool, Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined)));
-  const planning = createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId: (profile, goal) => goalFor(profile, goal) });
+  const planning = createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId: (profile, goal) => goalFor(profile, goal), store, trail });
 
   // ---- Which learner, goal and question -------------------------------------------------------
 
@@ -287,19 +290,81 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
 
   // ---- Tools ----------------------------------------------------------------------------------
 
-  async function teach({ repo, focusPath, startLine, ...input }: Args<"teach">): Promise<Result> {
+  /** The learner's own plan topics, which the course library does not know about. */
+  function inPlan(profile: string, topic: string, partOf?: string) {
+    return withProfile(profile, (db) => {
+      const near: Array<{ goal: string; topic: string }> = [];
+      for (const goal of listGoals(db)) {
+        for (const id of new Set(getGoalObjectives(db, goal.id).map((link) => getLearningObjective(db, link.objective_id)?.concept_id))) {
+          const concept = id ? getConcept(db, id) : undefined;
+          const match = concept && compareTopic(concept.title, topic, partOf);
+          if (match === "same") {
+            const link = findLearningGoal(db, profile, { topicId: concept!.topic_id, conceptId: concept!.id }, new Date().toISOString());
+            if (link) return { link, near: [] };
+          } else if (match === "near") near.push({ goal: goal.name, topic: concept!.title });
+        }
+      }
+      return { link: null, near };
+    });
+  }
+
+  /** Remembers the question and connects it to earlier ones. A failure here must never block an answer. */
+  function follow(input: { question: string; topic: string; partOf?: string; cameFrom?: string }, planned: boolean): Result {
+    try {
+      const profile = learnerId();
+      // Several learners and none chosen: do not guess whose question this is.
+      if (profile === null && listProfiles({ dataDir }).length) return {};
+      const { question, topic, partOf, cameFrom } = input;
+      const near = planned || profile === null ? [] : inPlan(profile, topic, partOf).near;
+      const subject = partOf ?? topic;
+      const before = trail.around(profile, subject);
+      const remembered = trail.add(profile, { question: question.slice(0, 500), topic, partOf, cameFrom });
+      if (!remembered) return {};
+      const now = trail.around(profile, subject);
+      const earlier = before.inside.filter((entry) => entry.question !== question.slice(0, 500)).slice(-5)
+        .map((entry) => ({ topic: entry.topic, question: entry.question, on: entry.at.slice(0, 10) }));
+      const goal = near[0]?.goal;
+      // A plan nearby: offer to add this topic. No plan: offer one for the whole subject.
+      const interested = goal ? trail.around(profile, topic).inside.length > 1 : now.keen;
+      const offer = !planned && interested && trail.offerOnce(profile, goal ? topic : subject)
+        ? goal ? `After answering, offer once to add ${topic} to their plan "${goal}". If they say yes, call plan with addToGoal.`
+          : `After answering, offer once to turn their questions on ${subject} into a short plan. If they say yes, call plan with topic ${subject} and no topics.`
+        : null;
+      return {
+        questionRemembered: true,
+        ...(earlier.length ? { askedBefore: earlier, askedBeforeNote: "Build on these where it helps. They show interest, not that the learner understood." } : {}),
+        ...(near.length ? { nearbyInPlan: near.slice(0, 5) } : {}),
+        ...(offer ? { offer } : {}),
+      };
+    } catch {
+      return { questionRemembered: false };
+    }
+  }
+
+  async function teach({ repo, focusPath, startLine, topic, partOf, cameFrom, ...input }: Args<"teach">): Promise<Result> {
     if (!repo && (focusPath || startLine)) throw new InputError("REPO_REQUIRED", "Choose an approved repository.");
     const result = repo === undefined
       ? await study("teach_topic", input) : await study("teach_codebase", { repo, focusPath, startLine, ...input });
     for (const key of ["libraryGuidance", "teachingDirective", "recommendedOperation"]) {
       if (key in result) result[key] = guidance(result[key]);
     }
+    const answersNow = result.mode !== "redirect_to_codebase" && result.mode !== "clarify_source";
+    const profile = learnerId();
+    if (answersNow && !result.learningGoal && profile !== null) {
+      const { link } = inPlan(profile, topic, partOf);
+      if (link) {
+        result.learningGoal = link;
+        if (Array.isArray(result.teachingDirective)) result.teachingDirective.push(...getTeachingContractSlice("adhoc_learning_goal").map(inLearnerTerms));
+      }
+    }
+    const trailed = answersNow ? follow({ question: input.question, topic, partOf, cameFrom }, !!result.learningGoal) : {};
+    if (trailed.questionRemembered) result.persistence = "question_only";
     const goal = result.learningGoal as { openAttemptId?: number } | undefined;
     if (goal?.openAttemptId !== undefined) {
       const { openAttemptId: _hidden, ...rest } = goal;
-      return { saved: false, ...result, learningGoal: { ...rest, lessonIsOpen: true } };
+      return { saved: false, ...trailed, ...result, learningGoal: { ...rest, lessonIsOpen: true } };
     }
-    return { saved: false, ...result };
+    return { saved: false, ...trailed, ...result };
   }
 
   async function progress(input: Args<"progress">): Promise<Result> {
@@ -310,8 +375,15 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     const learners = listProfiles({ dataDir });
     if (show === "repositories") return study("study_capture", { action: "list_repos" });
     if (show === "learners") return { learners: learners.map(({ id, displayName }) => ({ id, displayName })), current: learnerId() };
+    const exploredNote = "Topics they asked about outside lessons. This shows interest, not knowledge.";
+    if (show === "explored") {
+      const who = learners.length ? requireLearner(input.learner) : null;
+      return { remembering: trail.isOn(who), topics: trail.summary(who, 30), questions: trail.questions(who, 30), note: exploredNote };
+    }
     if (learners.length === 0) {
-      return { hasPlan: false, message: "There is no learning plan yet, so nothing is recorded.", nextAction: "plan" };
+      const explored = trail.summary(null, 8);
+      return { hasPlan: false, message: "There is no learning plan yet, so no lessons are recorded.",
+        ...(explored.length ? { explored, exploredNote } : {}), nextAction: "plan" };
     }
     const profile = requireLearner(input.learner);
     if (show === "goals") return study("study_profile", { action: "goals", profile });
@@ -334,10 +406,12 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     const status = await study("study_status", { profile, goalId });
     const goal = status.goal as Result;
     const nextStep = publicStep(status.nextStep) as { kind?: string };
+    const explored = trail.summary(profile, 8);
     return {
       learner, goal: forTeacher({ ...goal, id: undefined, byReadiness: undefined }), lastAnswer: status.lastAnswer, nextStep,
       ...(forTeacher(status.activeWeaknesses) ? { knownMistakes: forTeacher(status.activeWeaknesses) } : {}),
       guidance: guidance(status.guidance), ...others,
+      ...(explored.length ? { explored, exploredNote } : {}),
       nextAction: nextStep?.kind === "resume" || nextStep?.kind === "recommend" ? "next_lesson" : "wait_for_learner",
       how: "Answer in plain words. Call next_lesson only when the learner wants to continue.",
     };
@@ -347,6 +421,19 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     let scope: { profile: string; goalId: string } | null = null;
     const extra: Result = {};
     let resumeParked = input.returnToPaused;
+    const { rememberQuestions, forgetQuestions, ...lessonPreferences } = input.preferences ?? {};
+    if (rememberQuestions !== undefined || forgetQuestions !== undefined) {
+      // These work before any plan exists.
+      const who = listProfiles({ dataDir }).length ? requireLearner(input.learner) : null;
+      if (rememberQuestions !== undefined) trail.remember(who, rememberQuestions);
+      const forgotten = forgetQuestions === undefined ? undefined : trail.forget(who, forgetQuestions);
+      const others = Object.keys(input).filter((field) => field !== "preferences" && field !== "learner");
+      if (!Object.keys(lessonPreferences).length && !others.length) return {
+        saved: true, preferencesSaved: true, rememberingQuestions: trail.isOn(who), ...(forgotten === undefined ? {} : { questionsForgotten: forgotten }),
+        nextAction: "wait_for_learner", how: "Confirm the change in one sentence. No lesson was started.",
+      };
+      extra.preferencesSaved = true;
+    }
     if (input.setAside) {
       const question = currentQuestion(input.setAside.lessonToken);
       if ((input.setAside.fault && input.setAside.how !== "bad_question") ||
@@ -372,8 +459,8 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       const profile = requireLearner(input.learner);
       return { profile, goalId: goalFor(profile, input.goal) };
     })();
-    const { preferences } = input;
-    if (preferences) {
+    const preferences = lessonPreferences;
+    if (Object.keys(preferences).length) {
       const { oneSmallQuestionAtATime: small, discussionOnly, learnerDictates, focusOn } = preferences;
       await study("study_settings", {
         ...scope,
@@ -392,6 +479,11 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       const token = tokenFor(result.state.profile, result.state.attemptId);
       const pending = store.pending(token);
       if (pending) return submitAnswer({ lessonToken: token, answer: pending.words });
+    }
+    if (result.state?.phase === "recommendation") {
+      const title = withProfile(scope.profile, (db) => getConcept(db, (result.state as { intent?: { conceptId?: string } }).intent?.conceptId ?? "")?.title);
+      const questions = title ? trail.about(scope.profile, title).slice(-3).map(({ question }) => question) : [];
+      if (questions.length) Object.assign(extra, { askedBefore: questions, askedBeforeNote: "Their own earlier questions on this topic. Start from them. They do not show what the learner knows." });
     }
     const phase = result.state?.phase;
     const isUnfinished = phase !== "recommendation" && phase !== "no_action" && phase !== "needs_budget";
