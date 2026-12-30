@@ -120,7 +120,7 @@ export function lessonGuidance(
       const save = starting ? "start_lesson with lesson and learnerWorksOut" : "save_help with kind=worked_example";
       const familiar = starting ? "call start_lesson without lesson" : "ask the saved question";
       const start = info.basics ? "Teach" : `If familiarity is unknown, ask once and wait. If familiar, ${familiar}. If new or rusty, teach`;
-      how = `${start} one idea before the task: about 150 words, at most three new terms, one simpler example. Leave the rest of the topic for later. Call ${save} before teaching. Leave the decisive step open.`;
+      how = `${start} what the question needs before the task, at their level, with one simpler example. Explain each new term when it first appears. Before calling, cut every term the question can be answered without, even if topicNotes lists it. If they want more, go as deep as they ask. Call ${save} before teaching. Leave the decisive step open.`;
       if (info.basics) rules.push(explain);
     }
   }

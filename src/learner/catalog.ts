@@ -89,7 +89,7 @@ export const StartLessonSchema = z.strictObject({
   criteria: z.array(z.union([text.max(512), z.strictObject({ text: text.max(512), checksClaims: z.array(text).optional().describe("Only a claimId from activeClaims. Usually omit.") })])).min(1).max(5)
     .describe("What a correct answer must show. Fixed now, and never shown to the learner before they answer."),
   learnerWorksOut: text.max(512).optional().describe("Needed with lesson; write it first. The conclusion the learner must reach alone, which neither lesson nor task states. Private."),
-  lesson: z.string().optional().describe("The exact teaching you will show before the task. One idea in about 150 words: at most three new terms, each explained in everyday words, one simpler example from a different situation, and when the idea does not help. Other parts of the topic wait for later. It must not state learnerWorksOut. Omit if the learner answers unaided."),
+  lesson: z.string().optional().describe("The exact teaching you will show before the task. Teach what this question needs, at their level: explain each new term when it first appears, and leave out every related term the question can be answered without. Give one simpler example from a different situation, and say when the idea does not help. Skip basics they know. If they ask for more, go as deep as they want. It must not state learnerWorksOut. Omit if the learner answers unaided."),
   context: text.max(4096).optional().describe("Code or facts shown with the task."),
   taskFamily: text.max(128).optional().describe("Short stable name for this kind of task. Reuse it for rewordings."),
   whatChanged: text.max(1024).optional().describe("For a transfer task: what differs from earlier ones."),

@@ -722,7 +722,7 @@ it("expires recent strength after fifteen days without changing the topic", asyn
     const later = await call("next_lesson");
     expect(later.learnerLevel).toBeUndefined();
     expect(later.teachingDecision.recommendedMove).toBe("offer_worked_example");
-    expect(later.how).toMatch(/teach one idea/i);
+    expect(later.how).toMatch(/teach what the question needs/i);
   } finally { vi.useRealTimers(); }
 });
 
@@ -759,7 +759,7 @@ it("keeps explicit requests for the basics ahead of recent successes", async () 
   }
   const third = await call("next_lesson");
   expect(third.learnerLevel).toContain("basics");
-  expect(third.how).toContain("Teach one idea");
+  expect(third.how).toContain("Teach what the question needs");
   expect(third.teachingRules.join(" ")).toContain("analogy");
   expect(third.teachingDecision.recommendedMove).not.toBe("ask_independently");
 });
