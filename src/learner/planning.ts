@@ -11,6 +11,7 @@ import { repositoryName, type createRepositories, type RepositoryRef } from "./r
 import { savePlacings, studying, type Placed } from "./syllabus.js";
 import { gather, saveParts, type Topic } from "./parts.js";
 import { applyChange, loose, proposeChange, type PlanChange } from "./change-plan.js";
+import { checkPending, connectionGuidance, proposeConnections, saveConnections } from "./connections.js";
 
 type Result = Record<string, unknown>;
 type Planning = {
@@ -89,7 +90,8 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
         + (current.length ? "Then compare with alreadyLearning: name what they already study, name what is missing that matters for their goal, say which ones you recommend and why, and ask which of those they want too. "
           + (elsewhere.length ? "A plan with learner is kept under that name. If this subject belongs with it, send that name as learner in every plan call and tell them where it goes. " : "") : "Then name the main areas, say which you recommend and why, and ask which they want. ")
         + "Then what they already know well. Ask about a deadline only for an exam, interview or trip. If they say you decide, decide. "
-        + `${more}Then repeat plan with topics, in the order they build on each other. List what they need, not everything there is. Give parts to every topic that one right answer could not cover.`,
+        + `${more}Then repeat plan with topics, in the order they build on each other. List what they need, not everything there is. Give parts to every topic that one right answer could not cover. `
+        + connectionGuidance,
     };
   }
 
@@ -112,7 +114,6 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
     const profile = learnerId(input.learner);
     if (input.change) return change(input, profile);
     const topic = input.topic;
-    if (!topic) throw new InputError("INVALID_ARGUMENT", "Give topic for a new plan, or change for an existing one.");
     const existingLearners = listProfiles({ dataDir }).map(p => p.displayName);
     const selection = profile ? { createsLearner: false } : {
       createsLearner: true, existingLearners,
@@ -122,6 +123,16 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       return { saved: false, nextAction: "plan", how: "Choose an existing learner first.", learners: listProfiles({dataDir}).map(p => p.id) };
     }
     const extendGoalId = input.addToGoal && profile ? goalId(profile, input.addToGoal) : undefined;
+    if (!topic && profile && extendGoalId && Object.keys(input).every(field => ["learner", "addToGoal", "connections"].includes(field))) {
+      if (!input.connections?.length) return { saved: false, alreadyLearning: withProfile(profile, studying), nextAction: "plan",
+        how: connectionGuidance + " Send addToGoal and connections alone. If no links fit, tell the learner and stop." };
+      const library = loadKnowledgeCatalog(knowledgeRoot).topics.flatMap(t => t.concepts);
+      const { links, preview } = withProfile(profile, db => proposeConnections(input.connections!, db, library, extendGoalId));
+      return { ...instructions, status: "connections_ready", connections: preview, goal: input.addToGoal,
+        planToken: store.draft({ tool: "connections", args: { goalId: extendGoalId }, connections: { profile, links, added: [] } }),
+        how: "Show the proposed connections. These leave existing lesson order unchanged. Wait for approval before confirm_plan." };
+    }
+    if (!topic) throw new InputError("INVALID_ARGUMENT", "Give topic for a new plan, or change for an existing one.");
     if (input.code) {
       if (Object.keys(input).some(field => !["code", "learner", "topic", "addToGoal"].includes(field))) {
         throw new InputError("CODE_PLAN_FIELDS", "Use only topic, code, learner and addToGoal for a code plan.");
@@ -212,16 +223,30 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       existingExperience: input.level && areas.map(a => ({ ...a, depth: ({ new: "none", rusty: "none", some: "working", strong: "deep" } as const)[input.level!] })),
     };
     const args = { target, intake, topic, extendGoalId };
-    const result = await study("study_onboard", { action: "propose", ...args });
+    let result = await study("study_onboard", { action: "propose", ...args });
+    const resolveLinks = (db: Database.Database | null) =>
+      proposeConnections(input.connections!, db, concepts, extendGoalId, result.proposal as OnboardingProposal);
+    const connections = result.confirmationToken && input.connections?.length
+      ? profile ? withProfile(profile, resolveLinks) : resolveLinks(null) : undefined;
+    if (connections?.order.length) {
+      result = await study("study_onboard", { action: "propose", ...args, buildsOn: connections.order });
+    }
     const proposal = result.proposal as OnboardingProposal;
     const topics = ordered(proposal, result.missingConcepts as Parameters<typeof ordered>[1]);
     if (!areas.length || !topics.length || !result.confirmationToken) return {
       saved: false, status: "needs_topics", nextAction: "plan", how: "Choose at least one included topic and resolve any open questions.",
       questions: proposal.unresolvedQuestions,
     };
-    const planToken = store.draft({ tool: "study_onboard", ...(split.length ? { split } : {}), ...(placed.length ? { placed } : {}), args: { ...args, missingConcepts: result.missingConcepts,
+    const planToken = store.draft({ tool: "study_onboard",
+      ...(connections && { connections: { profile, links: connections.links, added: connections.added } }),
+      ...(split.length ? { split } : {}), ...(placed.length ? { placed } : {}), args: { ...args, missingConcepts: result.missingConcepts,
       planningNow: result.planningNow, confirmationToken: result.confirmationToken } });
     return { ...instructions, ...selection, planToken, status: result.status, learner: profile ?? target.displayName, topics: gather(topics, owner), defaults,
+      ...(connections && { connections: connections.preview, how: "Show the plan and its connections, including earlier subjects. Wait for approval before confirm_plan." }),
+      ...(input.connections === undefined && (topics.length > 1 || profile) && {
+        ...(profile && { alreadyLearning: withProfile(profile, studying) }),
+        how: "Before showing the plan, repeat plan with connections if any fit. " + connectionGuidance + " " + instructions.how,
+      }),
       ...(placed.some(({ phase }) => phase) ? { phases: [...new Set(placed.flatMap(({ phase }) => phase ? [phase] : []))].map(phase => ({ phase, lessons: placed.filter(lesson => lesson.phase === phase).map(({ name }) => name) })) } : {}),
       ...(ref ? { taughtFrom: { repository: `https://github.com/${ref.repo}`, copyTakenAt: ref.commit.slice(0, 12), lessonsWithPages: placed.filter(({ source }) => source).length, lessons: lessons.length } } : {}),
       goal: proposal.interpretedTarget, purpose: proposal.purpose, ...(intake.availability || extendGoalId ? { budget: proposal.timeBudget } : { schedule: "none. Lessons wait until they come back." }), assumptions: proposal.assumptions,
@@ -229,12 +254,23 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
   }
 
   async function confirm({ planToken }: z.infer<typeof ConfirmPlanSchema>) {
-    const { tool, args, split, placed } = store.approved(planToken);
+    const { tool, args, split, placed, connections } = store.approved(planToken);
     if (tool === "change") return saveChange(args as unknown as PlanChange);
+    const links = connections?.links;
+    const library = connections ? loadKnowledgeCatalog(knowledgeRoot).topics.flatMap(t => t.concepts) : [];
+    if (tool === "connections" && connections?.profile) {
+      withProfile(connections.profile, db => saveConnections(db, args.goalId as string, connections.links, library));
+      return { saved: true, status: "connections_saved", nextAction: "wait_for_learner" };
+    }
+    if (connections?.profile) withProfile(connections.profile, db => checkPending(db, connections, library));
     const result = await study(tool, { ...args, action: "confirm", confirmed: true });
     const saved = (result.profile as { id?: string } | undefined)?.id;
-    if (split && saved) withProfile(saved, db => saveParts(db, result.goalId as string, split));
-    if (placed && saved) withProfile(saved, db => savePlacings(db, result.goalId as string, placed as Placed[]));
+    if (saved && (split || placed || links)) withProfile(saved, db => {
+      const goal = result.goalId as string;
+      if (links) saveConnections(db, goal, links, library);
+      if (split) saveParts(db, goal, split);
+      if (placed) savePlacings(db, goal, placed as Placed[]);
+    });
     trail.adopt((result.profile as {id?: string})?.id ?? null);
     return { saved: true, status: result.status, learner: (result.profile as {id?: string})?.id ?? result.profile,
       goal: result.goalId, nextAction: "next_lesson", how: "Use next_lesson with this learner and goal when ready." };

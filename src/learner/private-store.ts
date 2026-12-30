@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, linkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { OperationError } from "../errors.js";
+import type { PendingConnections } from "./connections.js";
 
 // Publish whole files even if two clients race or the server stops during a write.
 function publish(path: string, content: string) {
@@ -59,7 +60,10 @@ export function privateStore(dataDir: string) {
       if (/^[0-9a-f]{64}$/u.test(token)) {
         try {
           const content = readFileSync(join(dir, token), "utf8");
-          if (sign("draft", content) === token) return JSON.parse(content) as { tool: string; args: Record<string, unknown>; split?: { topic: string; parts: string[] }[]; placed?: unknown[] };
+          if (sign("draft", content) === token) return JSON.parse(content) as {
+            tool: string; args: Record<string, unknown>; split?: { topic: string; parts: string[] }[];
+            placed?: unknown[]; connections?: PendingConnections;
+          };
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }

@@ -38,12 +38,13 @@ function layout(topics: MapTopic[]) {
     const d = to.x - x === GAP
       ? `C${x + 28} ${y} ${to.x - 28} ${end} ${to.x} ${end}`
       : `H${x + 16}V${height - 2}H${to.x - 16}V${end}H${to.x}`;
-    return `<path d="M${x} ${y}${d}"/><circle cx="${to.x - 3}" cy="${end}" r="3"/>`;
+    const style = t.required?.includes(parent) ? "" : ' stroke-dasharray="5 4"';
+    return `<path${style} d="M${x} ${y}${d}"/><circle cx="${to.x - 3}" cy="${end}" r="3"/>`;
   })).join("");
   return { points, width, height, paths };
 }
 
-function drawPlan(plan: MapPlan, index: number): string {
+function drawPlan(plan: MapPlan, index: number, plans: MapPlan[]): string {
   const { topics } = plan;
   const done = topics.filter(t => t.state === "done").length;
   const next = topics.find(t => t.next);
@@ -56,20 +57,29 @@ function drawPlan(plan: MapPlan, index: number): string {
     const { mark, label } = STATES[topic.state];
     const point = graph?.points.get(topic.id);
     const style = point ? ` style="--x:${point.x}px;--y:${point.y}px"` : "";
-    const parents = topic.after.map(id => `<a href="#${anchors.get(id)}">${escape(titles.get(id)!)}</a>`);
+    const parents = topic.after.map(id =>
+      `${topic.required?.includes(id) ? "Requires" : "Builds on"} <a href="#${anchors.get(id)}">${escape(titles.get(id)!)}</a>`);
     const context = [topic.phase, topic.group].filter(Boolean).join(" · ");
     const description = parents.length ? ` aria-describedby="${anchors.get(topic.id)}-links"` : "";
     return `<li id="${anchors.get(topic.id)}" class="${topic.state}${topic.next ? " next" : ""}"${style}${description}>
       ${context ? `<small>${escape(context)}</small>` : ""}
       <strong>${escape(topic.name)}</strong>
       <div class="status"><span><i aria-hidden="true">${mark}</i> ${label}</span>${topic.next ? "<b>Next</b>" : ""}${topic.check ? "<b>Check due</b>" : ""}</div>
-      ${parents.length ? `<div class="parents" id="${anchors.get(topic.id)}-links">Builds on ${parents.join(", ")}</div>` : ""}
+      ${parents.length ? `<div class="parents" id="${anchors.get(topic.id)}-links">${parents.join("<br>")}</div>` : ""}
     </li>`;
   }
   const rest = graph ? topics.filter(t => !connected(t)) : topics;
+  const extra = (plan.connections ?? []).map(({ from, kind, plan: target, to }) => {
+    const relation = { prerequisite: "requires", builds_on: "builds on", related: "is related to" }[kind];
+    const other = plans[target]!;
+    return `<p><a href="#p${index}-t${from}">${escape(topics[from]!.name)}</a> ${relation}
+      <a href="#p${target}-t${to}">${escape(other.topics[to]!.name)}</a>${index === target ? "" : ` in ${escape(other.name)}`}</p>`;
+  });
   return `<section id="plan${index}">
     <div class="heading"><h2>${escape(plan.name)}</h2>${graph ? '<label><input type="checkbox"> List view</label>' : ""}</div>
     <p>${done} of ${topics.length} without help${next ? ` <span class="jump">Next &rarr; <a href="#${anchors.get(next.id)}">${escape(next.name)}</a></span>` : ""}</p>
+    ${extra.length ? `<div class="connections">${extra.join("")}</div>` : ""}
+    ${graph ? '<p class="key">Read left to right <span>Prerequisite</span> <span>Builds on</span></p>' : ""}
     <div${graph && graph.width === 2 * WIDTH + GAP && rest.length ? ' class="split"' : ""}>
     ${graph ? `<div class="scroll" tabindex="0" role="region" aria-label="${escape(plan.name)} connections">
       <div class="graph" style="--w:${graph.width}px;--h:${graph.height}px">
@@ -101,8 +111,12 @@ li strong{font-size:15px;font-weight:620;line-height:1.24}.done{--color:var(--ac
 .status{display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap;color:var(--color);font-size:12px;font-weight:550}
 i{font-style:normal;font-weight:bold;font-size:15px;vertical-align:-1px}b{color:var(--accent);font-weight:700}
 .parents{font-size:13px}.scroll{margin:12px -6px 0;padding:6px;overflow:auto}.rest{margin-top:14px}
+.connections{border-left:3px solid var(--rule);margin:14px 0;padding-left:14px;display:grid;gap:7px}
+.key{display:none;gap:16px;margin-top:15px;font-size:13px}.key span:before{content:"";display:inline-block;width:26px;margin-right:6px;vertical-align:middle;border-top:2px solid var(--line)}
+.key span+span:before{border-top-style:dashed}
 .graph svg{display:none;stroke:var(--line);stroke-width:1.8;fill:none;stroke-linejoin:round}.graph circle{fill:var(--line)}
 @media(min-width:760px){
+ section:not(:has(:checked)) .key{display:flex}
  label{display:block}
  section:not(:has(:checked)) .graph{position:relative;width:var(--w);height:var(--h)}
  section:not(:has(:checked)) .graph svg{display:block}
@@ -125,10 +139,10 @@ function page(title: string, body: string): string {
 
 export function drawMap(plans: MapPlan[]): string {
   const nav = plans.map((plan, index) => `<a href="#plan${index}">${escape(plan.name)}</a>`).join("");
-  const linked = plans.some(plan => plan.topics.some(t => t.after.length));
+  const linked = plans.some(plan => plan.connections?.length || plan.topics.some(t => t.after.length));
   return page("My learning map", `
     <p>${plans.length ? "Select your next topic to find it on the map." : "You have no plans yet. Ask your teacher to make one."}
-    ${linked ? "Connections show which topics build on others." : ""}</p>
+    ${linked ? "Follow a link to find a connected topic." : ""}</p>
     ${plans.length > 1 ? `<nav aria-label="Plans">${nav}</nav>` : ""}
     ${plans.map(drawPlan).join("")}
     <footer>Reload for the latest progress. Anyone with this private link can view this page until the link expires.</footer>`);

@@ -38,8 +38,16 @@ export const ProgressSchema = z.strictObject({
 
 const pages = z.array(text.max(300)).min(1).max(4).describe("With fromRepo: the exact paths this is taught from.");
 
+const ConnectionSchema = z.strictObject({
+  topic: text.max(200).describe("Exact lesson or part in the plan being drafted or updated."),
+  kind: z.enum(["prerequisite", "builds_on", "related"]).describe("Read as topic requires other, topic extends other, or topic and other are peers."),
+  other: text.max(200).describe("Exact lesson or part in this plan or another plan for this learner."),
+  otherPlan: text.optional().describe("For another subject, its exact plan name from alreadyLearning."),
+});
+export type Connection = z.infer<typeof ConnectionSchema>;
+
 export const PlanSchema = z.strictObject({
-  topic: text.max(200).optional().describe("What to learn, as the learner said it. Omit only with change."),
+  topic: text.max(200).optional().describe("What to learn. Omit with change or to connect existing topics using addToGoal."),
   topics: z.array(z.union([text.max(200), z.strictObject({
     topic: text.max(200),
     parts: z.array(z.union([text.max(200), z.strictObject({ part: text.max(200), pages })])).min(2).max(6).optional()
@@ -57,6 +65,7 @@ export const PlanSchema = z.strictObject({
   skip: z.array(text).optional(),
   purpose: z.enum(["interview", "role_readiness", "long_term_mastery"]).optional(),
   addToGoal: text.optional().describe("Add the topics to this existing goal instead of making a new one."),
+  connections: z.array(ConnectionSchema).max(80).optional().describe("Propose meaningful links between lessons, including earlier subjects. Example: {topic:'Depth of field',kind:'builds_on',other:'Aperture'}. Use [] if independent. With only addToGoal, connect existing lessons."),
   fromRepo: z.strictObject({
     url: text.max(300).describe("https://github.com/owner/name"),
     look: z.array(text.max(300)).min(1).max(4).optional().describe("Read these pages, or list this folder, before drafting."),
@@ -198,6 +207,7 @@ export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It rem
 - A question ("what is", "how", "why"): call \`teach\` before you answer. It remembers what they asked about, which shows interest, not knowledge. Answer first. Then pass on an offer from the reply, once and in one sentence.
 - "Where was I?", "how am I doing?": \`progress\`.
 - "Show my learning map": \`progress\` with show="map". Only request a map link when asked. Give the learner the private link as returned and say when it expires.
+- When drafting topics, generate connections yourself, including to this learner's earlier subjects. Show them with the plan for approval. To connect existing plans, call \`plan\` with addToGoal alone first.
 - A plan or course, or a change to one (topics, time, deadline): \`plan\`. For a new one send only topic (and fromRepo for a repository) first, then ask what the reply says, one short question at a time. Draft from their answers, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
 - "Continue", "start", "next": \`next_lesson\`. Then \`start_lesson\` before you teach, and \`submit_answer\` when they answer.
 - "Quiz me", flashcards, words, dates or names to remember: \`recall\`. After a lesson that taught such things, add them and mention it in one sentence.

@@ -26,7 +26,25 @@ The pilot deliberately keeps advanced controls in legacy. The agent cannot suppl
 
 ## Learning map
 
-Ask “Show my learning map” or call `progress` with `{"show":"map"}`. An optional `learner` selects one person. Omit `goal`. The map shows the next topic per plan, independent and assisted work, open corrections and due checks. Connections use saved prerequisites and course metadata for topics present in that plan. The optional `buildsOn` entries in a course manifest affect only the map. Reading it leaves lesson order and the active session unchanged.
+Ask “Show my learning map” or call `progress` with `{"show":"map"}`. An optional `learner` selects one person. Omit `goal`. The map shows the next topic per plan, independent and assisted work, open corrections and due checks. Reading it leaves lesson order and the active session unchanged.
+
+The teacher proposes connections when drafting a plan, including material outside the library. Use exact lesson names, or individual part names for a split topic. Compare with the same learner's earlier plans and include `otherPlan` to disambiguate. For example, a teacher drafting a filmmaking course could send the following fields to `plan`.
+
+```json
+{
+  "topic": "Filmmaking",
+  "topics": ["Focusing a lens", "Rack focus", "Camera blocking"],
+  "connections": [
+    { "topic": "Rack focus", "kind": "prerequisite", "other": "Focusing a lens" },
+    { "topic": "Rack focus", "kind": "builds_on", "other": "Depth of field", "otherPlan": "Photography" },
+    { "topic": "Camera blocking", "kind": "related", "other": "Rack focus" }
+  ]
+}
+```
+
+The photography plan and lesson must already exist in that example. A prerequisite puts the foundation first for a new custom lesson within the same plan. Connections to another plan or between existing lessons leave their schedules intact. `builds_on` means an extension and `related` means peers. Neither imposes study order. The map also uses saved prerequisites and optional course `buildsOn` metadata. It never assumes adjacent lessons depend on each other.
+
+Show the connections with the plan and wait for approval before `confirm_plan`. To connect existing lessons, call `plan` with `addToGoal` alone to see the learner's subjects, then send `addToGoal` and `connections` for approval. Removing a lesson hides its links until it returns. A teacher that omits connections can still create a plan.
 
 Stdio and unconfigured servers return the map in words. To enable a browser link, set `LEARNING_OS_MAP_ORIGIN` to an exact HTTPS origin such as `https://learn.example.org` and route `GET /map/*` to a learner HTTP listener. Both clients can use one origin. Keep request URLs and referrers out of proxy logs and disable caching. Leave the setting unset to disable links.
 

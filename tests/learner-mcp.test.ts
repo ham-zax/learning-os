@@ -777,6 +777,7 @@ it("builds a path from a repository, teaches from its pages and survives losing 
   try {
     const fromRepo = { url: "https://github.com/owls/notes" };
     const seen = await call("plan", { topic: "Owls", learner: "Ada", fromRepo });
+    expect(seen.how).toContain("propose connections yourself");
     expect(seen).toMatchObject({ status: "talk_first", mostly: "notes", readableFiles: 3, readme: expect.stringContaining("Start here") });
     expect(JSON.stringify(seen.folders)).toContain("patterns/hearing.md: Owl hearing");
     expect(JSON.stringify(seen)).not.toMatch(/link\.md|photo/);
@@ -798,9 +799,12 @@ it("builds a path from a repository, teaches from its pages and survives losing 
     await expect(plan({ fromRepo: undefined })).rejects.toThrow("needs fromRepo");
     await expect(plan({ fromRepo: { url: "https://github.com/owls/gone" } })).rejects.toMatchObject({ code: "REPOSITORY_UNAVAILABLE" });
     await expect(plan({ fromRepo: { url: "https://example.com/owls/notes" } })).rejects.toMatchObject({ code: "REPOSITORY_ADDRESS" });
-    const draft = await plan({});
+    const draft = await plan({ connections: [{ topic: "Silent flight", kind: "related", other: "Owl hearing" }] });
     expect(draft.phases).toEqual([{ phase: "1. Senses", lessons: ["Owl hearing"] }, { phase: "2. Movement", lessons: ["Silent flight", "Landing"] }]);
     await call("confirm_plan", { planToken: draft.planToken, learnerApproved: true });
+    expect((await call("progress", { show: "map" })).plans[0].connections).toMatchObject([
+      { topic: "Silent flight", kind: "related", other: "Owl hearing" },
+    ]);
     // Later changes to the repository do not change the course.
     writeFileSync(join(origin, "patterns", "hearing.md"), "# Changed"); git("add", "-A"); git("commit", "-qm", "two");
     rmSync(join(dataDir, "sources"), { recursive: true });
@@ -1136,7 +1140,7 @@ it("shares one private map across the two listeners without resuming a lesson or
   expect(updated).toContain("Rain shadows");
   expect(updated).toContain("1 of 2 without help");
   expect(updated).toContain("Scalability Fundamentals");
-  expect(updated).toContain("Builds on");
+  expect(updated).toContain("Requires <a");
   expect(updated).not.toMatch(/Alice|Bob|Private subject|More nodes|Covers both|private-requirement|Throughput increases/);
   expect((await a("progress")).learner).toBe("Bob");
   expect((await fetch(secondary + path.slice(0, -1) + (path.endsWith("0") ? "1" : "0"))).status).toBe(404);
@@ -1160,4 +1164,104 @@ it("shows a map in words with no web origin, including assisted work", async () 
   expect(result.plans[0].topics.some((topic: { standing: string }) => topic.standing === "Practised with help")).toBe(true);
   expect((await fetch(new URL("/map/test", url()))).status).toBe(404);
   await call("progress", { show: "map", goal: "Scale" }, true);
+});
+
+it("has the teacher propose custom connections, order prerequisites and carry them across subjects and restarts", async () => {
+  const { call, restart, rows } = await fixture();
+  const subject = { learner: "Ada", topic: "Photography" };
+  const first = await call("plan", subject);
+  expect(first.how).toContain("propose connections yourself");
+  const lessons = { ...subject, topics: ["Depth of field", "Aperture", "Shutter speed", "Motion blur"] };
+  const connections = [
+    { topic: "Depth of field", kind: "prerequisite", other: "Aperture" },
+    { topic: "Motion blur", kind: "builds_on", other: "Shutter speed" },
+    { topic: "Shutter speed", kind: "related", other: "Aperture" },
+  ];
+  const independent = await call("plan", { ...lessons, connections: [] });
+  const draft = await call("plan", { ...lessons, connections });
+  expect(draft.connections).toEqual(connections);
+  expect(draft.planToken).not.toBe(independent.planToken);
+  expect(draft.topics.indexOf("Aperture")).toBeLessThan(draft.topics.indexOf("Depth of field"));
+  expect((await call("progress", { show: "map" })).hasPlan).toBe(false);
+  await restart();
+  const approve = (planToken: string) => call("confirm_plan", { planToken, learnerApproved: true });
+  await approve(draft.planToken);
+  const map = async () => (await call("progress", { show: "map", learner: "Ada" })).plans;
+  const [photo] = await map();
+  expect(photo.topics.find((t: { next?: boolean }) => t.next)?.name).not.toBe("Depth of field");
+  expect(photo.topics).toContainEqual(expect.objectContaining({ name: "Depth of field", prerequisites: ["Aperture"] }));
+  expect(photo.topics).toContainEqual(expect.objectContaining({ name: "Motion blur", buildsOn: ["Shutter speed"] }));
+  expect(photo.connections).toMatchObject([connections[2]]);
+  expect(rows("concepts").find(c => c.title === "Motion blur")?.prerequisites).toBe("[]");
+  const video = { topic: "Filmmaking", learner: "Ada" };
+  expect((await call("plan", video)).alreadyLearning[0].topics).toContain("Depth of field");
+  const linked = await call("plan", { ...video, topics: ["Rack focus", "Foley sounds"],
+    connections: [{ topic: "Rack focus", kind: "builds_on", other: "Depth of field", otherPlan: "Photography" }] });
+  const stale = await call("plan", { topic: "Portraits", topics: ["Subject isolation"],
+    connections: [{ topic: "Subject isolation", kind: "builds_on", other: "Depth of field" }] });
+  expect(await map()).toHaveLength(1);
+  await approve(linked.planToken);
+  await restart();
+  const film = async () => (await map()).find((p: { name: string }) => p.name === "Filmmaking");
+  expect((await film()).connections).toEqual([{ topic: "Rack focus", kind: "builds_on", other: "Depth of field", otherPlan: "Photography" }]);
+  for (const field of ["remove", "putBack"]) {
+    await approve((await call("plan", { change: { goal: "Photography", [field]: ["Depth of field"] } })).planToken);
+    expect(((await film()).connections ?? []).length).toBe(field === "remove" ? 0 : 1);
+    if (field === "remove") {
+      await call("confirm_plan", { planToken: stale.planToken, learnerApproved: true }, true);
+      expect(await map()).toHaveLength(2);
+    }
+  }
+  expect(rows("attempts")).toHaveLength(0);
+});
+
+it("links existing lessons only after approval, rejects loops, unknown endpoints and other learners", async () => {
+  const { call } = await fixture();
+  for (const learner of ["Ada", "Bob"]) {
+    const draft = await call("plan", { learner, topic: "Drawing", topics: learner === "Ada" ? ["Pencil grip", "Fine lines"] : ["Other learner only"] });
+    await call("confirm_plan", { planToken: draft.planToken, learnerApproved: true });
+  }
+  const scope = { learner: "Ada", addToGoal: "Drawing" };
+  const connection = { topic: "Fine lines", kind: "builds_on", other: "Pencil grip" };
+  const review = await call("plan", scope);
+  expect(JSON.stringify(review)).not.toContain("Other learner only");
+  for (const other of ["Unknown topic", "Other learner only", "Fine lines"]) {
+    await call("plan", { ...scope, connections: [{ ...connection, other }] }, true);
+  }
+  const draft = await call("plan", { ...scope, connections: [connection, connection] });
+  expect(draft.connections).toEqual([connection]);
+  const lines = async () => (await call("progress", { show: "map", learner: "Ada" })).plans[0].topics.find((t: { name: string }) => t.name === "Fine lines");
+  expect((await lines()).buildsOn).toBeUndefined();
+  for (let i = 0; i < 2; i++) await call("confirm_plan", { planToken: draft.planToken, learnerApproved: true });
+  expect((await lines()).buildsOn).toEqual(["Pencil grip"]);
+  await call("plan", { ...scope, connections: [{ topic: "Pencil grip", kind: "prerequisite", other: "Fine lines" }] }, true);
+  expect(JSON.stringify(await call("progress", { show: "map", learner: "Bob" }))).not.toContain("Pencil grip");
+});
+
+it("refreshes an existing private map with readable links between plans and separate line styles", async () => {
+  const [listener] = createHostedListeners({ LEARNING_OS_DATA_DIR: temp(), LEARNING_OS_MCP_CATALOG: "learner",
+    LEARNING_OS_MCP_BEARER_TOKEN: bearerToken, LEARNING_OS_MAP_ORIGIN: "https://learn.example" });
+  const origin = await listen(listener!.server);
+  const call = client(origin + "/mcp");
+  const approve = (planToken: string) => call("confirm_plan", { planToken, learnerApproved: true });
+  await approve((await call("plan", { topic: "Photography", topics: ["Aperture", "Depth of field"] })).planToken);
+  const path = new URL((await call("progress", { show: "map" })).mapUrl).pathname;
+  const page = async () => (await fetch(origin + path)).text();
+  const draft = await call("plan", { topic: "Filmmaking", topics: ["Lens focus", "Rack focus", "Camera blocking", "Follow focus"],
+    connections: [
+      { topic: "Rack focus", kind: "prerequisite", other: "Lens focus" },
+      { topic: "Follow focus", kind: "builds_on", other: "Rack focus" },
+      { topic: "Camera blocking", kind: "related", other: "Rack focus" },
+      { topic: "Rack focus", kind: "builds_on", other: "Depth of field", otherPlan: "Photography" },
+    ] });
+  expect(await page()).not.toContain("Rack focus");
+  await approve(draft.planToken);
+  const html = await page();
+  expect(html).toContain('stroke-dasharray="5 4"');
+  expect(html).toMatch(/Requires <a [^>]*>Lens focus/);
+  expect(html).toMatch(/Builds on <a [^>]*>Rack focus/);
+  expect(html).toContain("is related to");
+  const target = /Rack focus<\/a> builds on\s+<a href="#([^"]+)">Depth of field<\/a> in Photography/.exec(html);
+  expect(target).toBeTruthy();
+  expect(html.split('id="' + target![1] + '"')[1]!.split("</li>")[0]).toContain("<strong>Depth of field</strong>");
 });
