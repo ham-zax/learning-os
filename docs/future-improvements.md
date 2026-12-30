@@ -2,6 +2,26 @@
 
 Proposals only. These items do not authorize implementation.
 
+## Choose hands-on exercises using the tools available in each session
+
+Extend the [presentation helper](../src/teacher-presentation.ts) so the teacher
+can choose an exercise based on the learning goal, the learner's preferences
+and the tools the current agent can actually use. Check access again when the
+learner switches agents.
+
+For example, ask the learner to keep a shopping cart badge in sync with an
+Add button. A desktop agent could prepare a small React or Angular example in
+an approved workspace, leave the state update to the learner, then run tests
+and inspect the result in a browser. A whiteboard agent could ask the learner
+to draw who owns the count and how a click reaches the badge. In chat, ask
+them to trace the same click in a short code sample.
+
+Verify that a learner can start on the desktop and resume in chat without
+access to the project or board. Carry forward the task, the learner's attempt,
+observed results and help given. Keep private files and board contents local
+unless sharing is approved. Check independent understanding separately from
+passing tests or seeing a worked example.
+
 ## Check required package resources against the privacy policy
 
 The Layer 6 integration includes the first-use and recovery guides in the
