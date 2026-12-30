@@ -153,3 +153,13 @@ Short checks used the same simple planning prompt. Claude reached a draft in thr
 - **Not evidence:** cards never change topic progress, marks or readiness.
 - **Offers:** `progress` and `next_lesson` return `recallDue` when cards are waiting. There are no reminders outside a chat.
 - **Storage:** `learner/cards-<learner>.jsonl`, included in whole-store backups. Releases before this one refuse to back up a store that has this file.
+
+## Learning from a repository
+
+`plan` with `fromRepo` builds a path from a public GitHub repository of notes or code. The repository must be on github.com.
+
+- **Reading:** the server keeps a bare copy at one commit in `<data dir>/sources/` and reads text from it. It runs nothing, uses no login, and leaves out links, submodules, dependency folders, `.env` files and files over 256 KB. It keeps at most 30 copies.
+- **Talk first:** with only `topic` and `fromRepo` the reply holds the folders, page titles and readme, what the learner already studies, and what to ask. The teacher asks short questions one at a time, four at most, and says what is missing for the goal. `look` reads a page or lists a folder. A new plan without a repository starts with the same talk.
+- **Plan:** each topic or part names the exact pages it is taught from. An unknown page is refused. `phase` groups topics into stages, and `progress` shows each stage.
+- **Lessons:** `next_lesson` returns the text of those pages with links to the saved commit, so later changes to the repository do not change the course. `teach` does the same for a planned topic.
+- **Lost copy:** copies are not in backups. The same commit is fetched again when needed. If that fails, the lesson still opens and the teacher says it is working from memory.

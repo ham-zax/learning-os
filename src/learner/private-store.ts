@@ -59,7 +59,7 @@ export function privateStore(dataDir: string) {
       if (/^[0-9a-f]{64}$/u.test(token)) {
         try {
           const content = readFileSync(join(dir, token), "utf8");
-          if (sign("draft", content) === token) return JSON.parse(content) as { tool: string; args: Record<string, unknown>; split?: { topic: string; parts: string[] }[] };
+          if (sign("draft", content) === token) return JSON.parse(content) as { tool: string; args: Record<string, unknown>; split?: { topic: string; parts: string[] }[]; placed?: unknown[] };
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }

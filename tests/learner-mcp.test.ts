@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { backupLearnerStore, restoreLearnerStore } from "../src/profile/index.js";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { createLearningOsRuntime } from "../src/runtime.js";
 import { privateStore } from "../src/learner/private-store.js";
 import { afterEach, expect, it, vi } from "vitest";
@@ -757,6 +757,70 @@ it("keeps recall cards with their own dates, counts the first answer, and leaves
     await restart();
     expect(await call("recall", { remove: ["Spanish food"] })).toMatchObject({ removed: 3, cardsSaved: 0 });
   } finally { clock.mockRestore(); vi.unstubAllGlobals(); }
+});
+
+it("builds a path from a repository, teaches from its pages and survives losing the copy", async () => {
+  const origin = temp();
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: origin }).toString().trim();
+  git("init", "-q");
+  mkdirSync(join(origin, "patterns"));
+  writeFileSync(join(origin, "README.md"), "# Owl notes\n\nStart here.");
+  writeFileSync(join(origin, "patterns", "hearing.md"), "# Owl hearing\n\nOne ear sits higher.");
+  writeFileSync(join(origin, "patterns", "flight.md"), "# Owl flight\n\n" + "Quiet feathers. ".repeat(2000));
+  writeFileSync(join(origin, "photo.png"), "x");
+  symlinkSync("/etc/hostname", join(origin, "patterns", "link.md"));
+  git("add", "-A"); git("commit", "-qm", "one");
+  const commit = git("rev-parse", "HEAD");
+  const dataDir = temp();
+  const rt = createLearningOsRuntime({ dataDir, catalog: "learner", reposConfig: { repos: {} }, repositoryAddress: (repo) => repo === "owls/notes" ? `file://${origin}` : "file:///missing" });
+  const call = async (name: string, args: object = {}) => await rt.callTool(name, args) as Record<string, any>;
+  try {
+    const fromRepo = { url: "https://github.com/owls/notes" };
+    const seen = await call("plan", { topic: "Owls", learner: "Ada", fromRepo });
+    expect(seen).toMatchObject({ status: "talk_first", mostly: "notes", readableFiles: 3, readme: expect.stringContaining("Start here") });
+    expect(JSON.stringify(seen.folders)).toContain("patterns/hearing.md: Owl hearing");
+    expect(JSON.stringify(seen)).not.toMatch(/link\.md|photo/);
+    // A subject our own library also covers must not hide what is in the repository.
+    for (const args of [{ topic: "System design", fromRepo }, { topic: "Owls", fromRepo: { ...fromRepo, look: ["."] } }]) {
+      const reply = await call("plan", { learner: "Ada", ...args });
+      expect(reply).toMatchObject({ status: "talk_first", folders: seen.folders });
+      expect(reply.choices).toBeUndefined();
+    }
+    const look = await call("plan", { topic: "Owls", learner: "Ada", fromRepo: { ...fromRepo, look: ["patterns", "patterns/hearing.md"] } });
+    expect(look.files).toHaveLength(2);
+    expect(look.pages[0].text).toContain("One ear");
+    const topics = [
+      { topic: "Owl hearing", pages: ["patterns/hearing.md"], phase: "1. Senses" },
+      { topic: "Owl movement", phase: "2. Movement", parts: [{ part: "Silent flight", pages: ["patterns/flight.md"] }, { part: "Landing", pages: ["patterns/flight.md"] }] },
+    ];
+    const plan = (args: object) => call("plan", { topic: "Owls", learner: "Ada", goal: "Owls", topics, fromRepo, ...args });
+    await expect(plan({ topics: [{ topic: "Owl diet", pages: ["patterns/diet.md"] }] })).rejects.toMatchObject({ code: "PAGE_NOT_FOUND" });
+    await expect(plan({ fromRepo: undefined })).rejects.toThrow("needs fromRepo");
+    await expect(plan({ fromRepo: { url: "https://github.com/owls/gone" } })).rejects.toMatchObject({ code: "REPOSITORY_UNAVAILABLE" });
+    await expect(plan({ fromRepo: { url: "https://example.com/owls/notes" } })).rejects.toMatchObject({ code: "REPOSITORY_ADDRESS" });
+    const draft = await plan({});
+    expect(draft.phases).toEqual([{ phase: "1. Senses", lessons: ["Owl hearing"] }, { phase: "2. Movement", lessons: ["Silent flight", "Landing"] }]);
+    await call("confirm_plan", { planToken: draft.planToken, learnerApproved: true });
+    // Later changes to the repository do not change the course.
+    writeFileSync(join(origin, "patterns", "hearing.md"), "# Changed"); git("add", "-A"); git("commit", "-qm", "two");
+    rmSync(join(dataDir, "sources"), { recursive: true });
+    const lesson = await call("next_lesson");
+    expect(lesson.sourcePages).toEqual([{ path: "patterns/hearing.md", title: "Owl hearing", text: "# Owl hearing\n\nOne ear sits higher.", url: `https://github.com/owls/notes/blob/${commit}/patterns/hearing.md` }]);
+    expect(lesson.sourceNote).toBeUndefined();
+    const { lessonToken } = await call("start_lesson", { lessonToken: lesson.lessonToken, task: "Why?", criteria: ["x"] });
+    await call("submit_answer", { lessonToken, answer: "Because.", assessment: right });
+    expect((await call("progress")).phases).toEqual([{ phase: "1. Senses", lessons: 1, doneWithoutHelp: 1 }, { phase: "2. Movement", lessons: 2, doneWithoutHelp: 0 }]);
+    const long = (await call("next_lesson")).sourcePages[0];
+    expect(long).toMatchObject({ path: "patterns/flight.md", cut: true });
+    expect(long.text.length).toBeLessThanOrEqual(14_000);
+    // A new plan starts from what they already study.
+    expect((await call("plan", { topic: "Bats" })).alreadyLearning[0].topics).toContain("Silent flight");
+    // Without the copy or the internet the lesson still opens.
+    rmSync(join(dataDir, "sources"), { recursive: true }); rmSync(join(origin, ".git"), { recursive: true });
+    const offline = await call("next_lesson");
+    expect(offline).toMatchObject({ phase: "ready_to_start", sourceProblem: expect.stringContaining("could not be read") });
+  } finally { rt.close(); }
+  await expect(backupLearnerStore(join(temp(), "copy"), { dataDir })).resolves.toBeTruthy();
 });
 
 it("hands the saved lesson back on return instead of asking whether it was read", async () => {

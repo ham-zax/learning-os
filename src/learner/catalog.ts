@@ -36,12 +36,17 @@ export const ProgressSchema = z.strictObject({
   id: text.optional().describe("For note: the noteId. For evidence: the skill ID from details."),
 });
 
+const pages = z.array(text.max(300)).min(1).max(4).describe("With fromRepo: the exact paths this is taught from.");
+
 export const PlanSchema = z.strictObject({
   topic: text.max(200).optional().describe("What to learn, as the learner said it. Omit only with change."),
   topics: z.array(z.union([text.max(200), z.strictObject({
     topic: text.max(200),
-    parts: z.array(text.max(200)).min(2).max(6).describe("One idea each, first to last, named so it is clear on its own. Each part gets its own lesson, mark and reviews."),
-  })])).max(20).optional().describe("The topics to teach, first to last. Omit at first; the reply offers choices from the library or their own questions. For any other subject, list them yourself. Ask of each topic: could one right answer show they know all of it? If not, give its parts. The Terror needs parts; how rain shadows form does not."),
+    parts: z.array(z.union([text.max(200), z.strictObject({ part: text.max(200), pages })])).min(2).max(6).optional()
+      .describe("One idea each, first to last, named so it is clear on its own. Each part gets its own lesson, mark and reviews."),
+    pages: pages.optional(),
+    phase: text.max(80).optional().describe("The stage of a longer path: 1. Foundations. Same words for every topic in it."),
+  })])).max(20).optional().describe("The topics to teach, first to last. Omit at first: the reply says what to ask the learner, and offers choices from the library or their own questions. For any other subject, list them yourself. Ask of each topic: could one right answer show they know all of it? If not, give its parts. The Terror needs parts; how rain shadows form does not."),
   goal: text.max(500).optional().describe("Why, in the learner's words."),
   minutesPerDay: z.number().min(1).max(1440).optional().describe("Only if they gave a time. Do not ask for one."),
   daysPerWeek: z.number().min(1).max(7).optional(),
@@ -52,6 +57,10 @@ export const PlanSchema = z.strictObject({
   skip: z.array(text).optional(),
   purpose: z.enum(["interview", "role_readiness", "long_term_mastery"]).optional(),
   addToGoal: text.optional().describe("Add the topics to this existing goal instead of making a new one."),
+  fromRepo: z.strictObject({
+    url: text.max(300).describe("https://github.com/owner/name"),
+    look: z.array(text.max(300)).min(1).max(4).optional().describe("Read these pages, or list this folder, before drafting."),
+  }).optional().describe("Learn from a public GitHub repository of notes or code. Without topics it returns what is in it."),
   change: z.strictObject({
     goal: text.optional().describe("The plan to change. Omit for the current one."),
     remove: z.array(text).max(20).optional().describe("Topics to take out. Past answers stay saved."),
@@ -188,7 +197,7 @@ export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It rem
 
 - A question ("what is", "how", "why"): call \`teach\` before you answer. It remembers what they asked about, which shows interest, not knowledge. Answer first. Then pass on an offer from the reply, once and in one sentence.
 - "Where was I?", "how am I doing?": \`progress\`.
-- A plan or course, or a change to one (topics, time, deadline): \`plan\`, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
+- A plan or course, or a change to one (topics, time, deadline): \`plan\`. For a new one send only topic (and fromRepo for a repository) first, then ask what the reply says, one short question at a time. Draft from their answers, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
 - "Continue", "start", "next": \`next_lesson\`. Then \`start_lesson\` before you teach, and \`submit_answer\` when they answer.
 - "Quiz me", flashcards, words, dates or names to remember: \`recall\`. After a lesson that taught such things, add them and mention it in one sentence.
 - Help during a lesson: save_help before display. For "just tell me", save kind=answer, explain and stop. No coaching during interviews or mocks.

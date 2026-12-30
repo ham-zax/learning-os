@@ -125,6 +125,8 @@ export interface LearningOsRuntimeOptions {
   knowledgeRoot?: string;
   reposConfig?: ReposConfig;
   reposConfigPath?: string;
+  /** Where learner tools copy a public repository from. Tests use a local one. */
+  repositoryAddress?: (repo: string) => string;
   bindingStorePath?: string;
   coreRevision?: string;
   defaultProfile?: string;
@@ -895,7 +897,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     const tools = createLearnerTools({
       dataDir, knowledgeRoot, withProfile, defaultProfile, profiles,
       getRepos: () => universal.getConfiguredRepos(), study: dispatchStudy,
-      openedLesson: tracked.openedLesson, hint: tracked.recordHint, split: args => tracked.splitQuestion(args, true),
+      openedLesson: tracked.openedLesson, repositoryAddress: options.repositoryAddress, hint: tracked.recordHint, split: args => tracked.splitQuestion(args, true),
     });
     function dispatchStudy(name: string, args: Record<string, unknown>) {
       return dispatch(name as PublicToolName, args);
