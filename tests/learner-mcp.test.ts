@@ -815,9 +815,16 @@ it("builds a path from a repository, teaches from its pages and survives losing 
     expect(long.text.length).toBeLessThanOrEqual(14_000);
     // A new plan starts from what they already study.
     expect((await call("plan", { topic: "Bats" })).alreadyLearning[0].topics).toContain("Silent flight");
+    // Subjects kept under another name count too, unless the learner was named.
+    const bens = await call("plan", { topic: "Rivers", learner: "Ben", topics: ["River deltas"] });
+    await call("confirm_plan", { planToken: bens.planToken, learnerApproved: true });
+    const everyone = (await call("plan", { topic: "Bats" })).alreadyLearning;
+    expect(everyone.map((plan: any) => plan.learner ?? "current")).toHaveLength(2);
+    expect(everyone.filter((plan: any) => plan.learner)).toHaveLength(1);
+    expect((await call("plan", { topic: "Bats", learner: "Ada" })).alreadyLearning).toEqual([expect.not.objectContaining({ learner: expect.anything() })]);
     // Without the copy or the internet the lesson still opens.
     rmSync(join(dataDir, "sources"), { recursive: true }); rmSync(join(origin, ".git"), { recursive: true });
-    const offline = await call("next_lesson");
+    const offline = await call("next_lesson", { learner: "Ada" });
     expect(offline).toMatchObject({ phase: "ready_to_start", sourceProblem: expect.stringContaining("could not be read") });
   } finally { rt.close(); }
   await expect(backupLearnerStore(join(temp(), "copy"), { dataDir })).resolves.toBeTruthy();

@@ -76,13 +76,18 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
   }
 
   /** Asked before a draft, so the plan fits the person and not only the subject. */
-  function interview(profile: string | null, more = "") {
-    const current = profile ? withProfile(profile, studying) : [];
+  function interview(profile: string | null, named: boolean, more = "") {
+    const own = profile ? withProfile(profile, studying) : [];
+    // One person may keep subjects under separate names, so an unnamed request is compared with all of them.
+    const elsewhere = named || !profile ? [] : listProfiles({ dataDir }).filter(({ id }) => id !== profile)
+      .flatMap(({ id, displayName }) => withProfile(id, studying).map(plan => ({ learner: displayName, ...plan })));
+    const current = [...own, ...elsewhere];
     return {
       ...(current.length ? { alreadyLearning: current } : {}),
       how: "Talk before you draft. Ask one short question at a time, four at most, and skip what they already told you. "
         + "First, what they want to be able to do with it. "
-        + (current.length ? "Then compare with alreadyLearning: name what they already study, name what is missing that matters for their goal, say which ones you recommend and why, and ask which of those they want too. " : "Then name the main areas, say which you recommend and why, and ask which they want. ")
+        + (current.length ? "Then compare with alreadyLearning: name what they already study, name what is missing that matters for their goal, say which ones you recommend and why, and ask which of those they want too. "
+          + (elsewhere.length ? "A plan with learner is kept under that name. If this subject belongs with it, send that name as learner in every plan call and tell them where it goes. " : "") : "Then name the main areas, say which you recommend and why, and ask which they want. ")
         + "Then what they already know well. Ask about a deadline only for an exam, interview or trip. If they say you decide, decide. "
         + `${more}Then repeat plan with topics, in the order they build on each other. List what they need, not everything there is. Give parts to every topic that one right answer could not cover.`,
     };
@@ -98,7 +103,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       return { ...about, ...(folders.length ? { files: folders } : {}), pages: await repositories.read(ref, files, 16_000), how: "Continue the talk or the draft. Keep fromRepo in every plan call." };
     }
     const overview = await repositories.overview(ref);
-    return { ...about, status: "talk_first", ...overview, ...interview(profile, overview.mostly === "code"
+    return { ...about, status: "talk_first", ...overview, ...interview(profile, !!input.learner, overview.mostly === "code"
       ? "This is code. A good path is: what it does and for whom, its main parts, how one request or call travels through it, the hard idea in it, then predicting what a change would do. Use look to read a file you are unsure about. Put the exact paths in pages. "
       : "Leave out what does not serve their goal and say so. Use look to read a page you are unsure about. Group a longer path into two to four phases, and put the exact paths in pages. ") };
   }
@@ -151,20 +156,20 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       ?? ("custom" in match(topic) || subject !== name ? likely : undefined);
     if (!input.topics && choices?.length) return {
       ...selection, saved: false, status: "choose_topics", choices, nextAction: "plan",
-      ...interview(profile, "Offer from choices, and use those names exactly. "),
+      ...interview(profile, !!input.learner, "Offer from choices, and use those names exactly. "),
     };
     if (!input.topics) {
       const { topics: asked, linked } = trail.around(profile, subject);
       if (asked.length + linked.length > 1) return {
         ...selection, saved: false, status: "choose_topics", choices: [...asked, ...linked], nextAction: "plan",
         askedAbout: asked, ...(linked.length ? { nearbyTopics: linked } : {}),
-        ...interview(profile), about: "These come from the learner's own questions. Draft a short list of small topics, first to last: what the subject needs first, then what they asked about. Include a nearby topic only where the subject needs it, and add important parts they have not met. Asking is not knowing, so skip nothing. Then repeat plan with topics and the original details.",
+        ...interview(profile, !!input.learner), about: "These come from the learner's own questions. Draft a short list of small topics, first to last: what the subject needs first, then what they asked about. Include a nearby topic only where the subject needs it, and add important parts they have not met. Asking is not knowing, so skip nothing. Then repeat plan with topics and the original details.",
       };
     }
     // One topic for a whole subject would count as known after one good answer.
     if (!input.topics && "custom" in match(topic)) return {
       ...selection, saved: false, status: "list_topics", nextAction: "plan",
-      ...interview(profile, "If they asked for one small idea, list just that and ask nothing. "),
+      ...interview(profile, !!input.learner, "If they asked for one small idea, list just that and ask nothing. "),
     };
     if (input.daysPerWeek !== undefined && input.minutesPerDay === undefined) throw new InputError("INVALID_ARGUMENT", "daysPerWeek needs minutesPerDay. Leave both out if they gave no time for each day.");
     const listed = input.topics ?? [topic];
