@@ -121,6 +121,8 @@ export function catalogSetting(value?: string): Catalog {
 
 export interface LearningOsRuntimeOptions {
   catalog?: Catalog;
+  /** Only set by an HTTP host that serves signed map links. */
+  mapOrigin?: string;
   dataDir?: string;
   knowledgeRoot?: string;
   reposConfig?: ReposConfig;
@@ -146,6 +148,7 @@ export interface LearningOsRuntimeOptions {
 
 export interface LearningOsRuntime {
   readonly instructions?: string;
+  readonly mapPage?: (token: string) => Promise<string | undefined>;
   forCatalog(catalog: Catalog): LearningOsRuntime;
   readonly version: string;
   readonly coreRevision: string;
@@ -895,6 +898,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     if (catalog === "legacy") return legacy;
     if (learner) return learner;
     const tools = createLearnerTools({
+      mapOrigin: options.mapOrigin,
       dataDir, knowledgeRoot, withProfile, defaultProfile, profiles,
       getRepos: () => universal.getConfiguredRepos(), study: dispatchStudy,
       openedLesson: tracked.openedLesson, repositoryAddress: options.repositoryAddress, hint: tracked.recordHint, split: args => tracked.splitQuestion(args, true),
@@ -904,6 +908,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
     }
     return learner = {
       ...legacy, instructions: LEARNER_INSTRUCTIONS,
+      mapPage: tools.mapPage,
       getTools: tools.getTools,
       async callTool(name, args) {
         if (closed) throw new OperationError("RUNTIME_CLOSED", "Learning OS runtime is closed.");

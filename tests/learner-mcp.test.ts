@@ -1090,3 +1090,74 @@ it("records help on an open check and keeps the question and first mark", async 
   expect((await call("save_help", { ...help, kind: "answer" })).show).toBe(help.text);
   expect(rows("evidence_events").map((row) => row.result)).toEqual(["incorrect"]);
 });
+
+it("shares one private map across the two listeners without resuming a lesson or switching learner", async () => {
+  const secret = "testpathsecretforthetestserver";
+  const env = {
+    LEARNING_OS_DATA_DIR: temp(), LEARNING_OS_MCP_BEARER_TOKEN: bearerToken, LEARNING_OS_MCP_CATALOG: "learner",
+    LEARNING_OS_MCP_SECONDARY_PORT: "4999", LEARNING_OS_MCP_SECONDARY_PATH_SECRET: secret,
+    LEARNING_OS_MCP_SECONDARY_CATALOG: "learner", LEARNING_OS_MAP_ORIGIN: "https://learn.example",
+  };
+  const listeners = createHostedListeners(env);
+  const primary = await listen(listeners[0]!.server);
+  const secondary = await listen(listeners[1]!.server);
+  const a = client(primary + "/mcp"), b = client(secondary + "/" + secret + "/mcp");
+  expect(await a("progress", { show: "map" })).toMatchObject({ hasPlan: false });
+  async function add(learner: string, topic: string) {
+    const { planToken } = await a("plan", { learner, topic, topics: [topic] });
+    await b("confirm_plan", { planToken, learnerApproved: true });
+  }
+  await add("Alice", "Caching fundamentals");
+  const { lessonToken } = await a("start_lesson", { ...task, lessonToken: (await b("next_lesson")).lessonToken });
+  expect((await a("progress")).mapUrl).toBeUndefined();
+  const issued = Date.now();
+  const link = await b("progress", { show: "map" });
+  expect(link.mapUrl).toMatch(/^https:\/\/learn\.example\/map\/\d{13}\.[a-f0-9]{64}$/);
+  expect(Date.parse(link.expiresAt) - issued).toBeGreaterThanOrEqual(7 * 86_400_000);
+  const path = new URL(link.mapUrl).pathname;
+  expect((await fetch(primary + "/mcp")).status).toBe(401);
+  const response = await fetch(primary + path);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
+  const page = await response.text();
+  expect(page).toContain("Caching fundamentals");
+  expect(page).toContain("In progress");
+  expect(page).toContain("<b>Next</b>");
+  expect(page).not.toContain(task.task);
+  expect(page).not.toContain(lessonToken);
+  expect((await b("next_lesson")).lessonToken).toBe(lessonToken);
+  await a("submit_answer", { lessonToken, answer, assessment });
+  await add("Alice", "Rain shadows");
+  await add("Bob", "Private subject");
+  await b("next_lesson", { learner: "Bob" });
+  const updated = await (await fetch(secondary + path)).text();
+  expect(updated).toContain("Rain shadows");
+  expect(updated).toContain("1 of 2 without help");
+  expect(updated).toContain("Scalability Fundamentals");
+  expect(updated).toContain("Builds on");
+  expect(updated).not.toMatch(/Alice|Bob|Private subject|More nodes|Covers both|private-requirement|Throughput increases/);
+  expect((await a("progress")).learner).toBe("Bob");
+  expect((await fetch(secondary + path.slice(0, -1) + (path.endsWith("0") ? "1" : "0"))).status).toBe(404);
+  expect((await fetch(secondary + path, { method: "POST" })).status).toBe(404);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(link.expiresAt));
+  try {
+    const expired = await fetch(primary + path);
+    expect(expired.status).toBe(404);
+    expect(await expired.text()).not.toContain("Caching");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("shows a map in words with no web origin, including assisted work", async () => {
+  const { call, open, url } = await fixture();
+  const { lessonToken } = await open("Ada", "Worked example.");
+  await call("submit_answer", { lessonToken, answer, assessment });
+  const result = await call("progress", { show: "map" });
+  expect(result.mapUrl).toBeUndefined();
+  expect(result.plans[0].topics.some((topic: { standing: string }) => topic.standing === "Practised with help")).toBe(true);
+  expect((await fetch(new URL("/map/test", url()))).status).toBe(404);
+  await call("progress", { show: "map", goal: "Scale" }, true);
+});

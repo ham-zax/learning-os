@@ -27,7 +27,7 @@ export function savePlacings(db: Database.Database, goalId: string, placed: read
 }
 
 /** By concept. The table is insert-only, so the newest entry counts. */
-function placings(db: Database.Database, goalId: string): Map<string, Placing> {
+export function placings(db: Database.Database, goalId: string): Map<string, Placing> {
   const start = prefix(goalId);
   const rows = db.prepare("SELECT id, content FROM teaching_artifacts WHERE substr(id, 1, ?) = ? ORDER BY rowid").all(start.length, start) as { id: string; content: string }[];
   return new Map(rows.map(({ id, content }) => [id.slice(start.length, id.lastIndexOf(":")), JSON.parse(content) as Placing]));

@@ -9,6 +9,8 @@ import { deriveTeachingDecision, type TeachingDecision } from "../teacher-decisi
 import { checkGuidance, explain, hasGap, questionsOn, lessonGuidance, oneOffRule, opening, verdictOnly, withOpenGaps } from "./teaching.js";
 import { InputError } from "./input-error.js";
 import { privateStore } from "./private-store.js";
+import { learningMap, mapInWords, mapLink, mapOwner } from "./map.js";
+import { drawMap } from "./map-page.js";
 import type Database from "better-sqlite3";
 import type { z } from "zod";
 import { getAttempt, getLearningObjective } from "../kernel/foundation.js";
@@ -40,6 +42,7 @@ type StudyResult = Result & { state?: TrackedSessionState | null; receipt?: Resu
 export interface LearnerToolsOptions {
   dataDir: string;
   knowledgeRoot: string;
+  mapOrigin?: string;
   /** The study operations, by their existing names. */
   study: (tool: string, args: Result) => Promise<Result>;
   withProfile: <T>(profile: string | undefined, action: (db: Database.Database, profile: string, kernel: TeacherKernel) => T) => T;
@@ -56,6 +59,7 @@ export interface LearnerToolsOptions {
 export interface LearnerTools {
   getTools(): McpToolDefinition[];
   callTool(name: string, args?: unknown): Promise<Result>;
+  mapPage?: (token: string) => Promise<string | undefined>;
 }
 
 /** Study guidance names the older tools. An agent on this catalog must never be sent to one of them. */
@@ -465,6 +469,10 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     }
   }
 
+  function plansFor(profile: string) {
+    return withProfile(profile, (db, id, kernel) => learningMap(db, id, kernel, knowledgeRoot));
+  }
+
   async function progress(input: Args<"progress">): Promise<Result> {
     const show = input.show ?? "overview";
     if ((input.id && !["note","evidence"].includes(show)) ||
@@ -484,6 +492,12 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
         ...(explored.length ? { explored, exploredNote } : {}), nextAction: "plan" };
     }
     const profile = requireLearner(input.learner);
+    if (show === "map") {
+      const owner = learners.find(item => item.id === profile);
+      if (!owner) throw new InputError("LEARNER_NOT_FOUND", "Choose a saved learner.");
+      if (options.mapOrigin) return mapLink(options.mapOrigin, store.sign, owner);
+      return { plans: mapInWords(plansFor(profile)), how: "Show the topics, their connections and the next step in each plan." };
+    }
     if (show === "goals") return study("study_profile", { action: "goals", profile });
     if (show === "notes") return study("study_notes", { action: "list", profile });
     if (show === "note") return study("study_notes", { action: "get", profile, noteId: input.id ?? "" });
@@ -1054,7 +1068,16 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
   let catalog: { key: string; tools: McpToolDefinition[] } | null = null;
   // Both listeners share this queue. Do not interleave the open/help or answer/mark pair.
   let tail = Promise.resolve();
+  function enqueue<T>(work: () => T | Promise<T>) {
+    const pending = tail.then(work);
+    tail = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
   return {
+    mapPage: options.mapOrigin ? token => enqueue(() => {
+      const owner = mapOwner(store.sign, listProfiles({ dataDir }), token);
+      return owner ? drawMap(plansFor(owner)) : undefined;
+    }) : undefined,
     getTools() {
       const repos = options.getRepos();
       const key = repos.join("\0");
@@ -1062,9 +1085,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       return catalog.tools;
     },
     callTool(name, args) {
-      const pending = tail.then(() => dispatch(name, args));
-      tail = pending.then(() => undefined, () => undefined);
-      return pending;
+      return enqueue(() => dispatch(name, args));
     },
   };
 

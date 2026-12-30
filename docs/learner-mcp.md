@@ -9,7 +9,7 @@ Both listeners and stdio default to `legacy`. Set `LEARNING_OS_MCP_CATALOG=learn
 | teach_topic | `teach` with a question and optional teaching preferences |
 | teach_codebase | `teach` with an approved repo, optional file and line |
 | study_profile | `progress` with learners or goals, `next_lesson` with learner to select |
-| study_status | `progress` overview or details, including the last answer, upcoming work and review status |
+| study_status | `progress` overview or details for one goal, or `show="map"` for connections and standing across a learner's plans |
 | study_notes | `progress` notes, note, note_material or evidence, `save_help` revision_note |
 | study_onboard | `plan` for a new or existing learner, optional addToGoal, then `confirm_plan` with explicit approval |
 | study_capture | `progress` repositories, `plan` with code and alreadySawFix, then `confirm_plan` |
@@ -23,6 +23,14 @@ Both listeners and stdio default to `legacy`. Set `LEARNING_OS_MCP_CATALOG=learn
 | study_settings | `next_lesson` preferences for question size, discussion, dictation and focus |
 
 The pilot deliberately keeps advanced controls in legacy. The agent cannot supply clock overrides, storage IDs for individual writes, manual elapsed time, raw curriculum records, source claims, custom dependency graphs or activation metadata. The server owns those decisions or uses the engine defaults. Notes are goal-scoped. Prepared examples use the existing pack and stage. Session-only settings, custom capture labels and capability overrides, bookmark next-move labels, alternate defect scopes, manual feedback close, arbitrary evidence invalidation or restoration and multi-skill grade revisions stay in legacy. These require additional targeting or audit fields. Use legacy for those workflows. No existing records are migrated.
+
+## Learning map
+
+Ask “Show my learning map” or call `progress` with `{"show":"map"}`. An optional `learner` selects one person. Omit `goal`. The map shows the next topic per plan, independent and assisted work, open corrections and due checks. Connections use saved prerequisites and course metadata for topics present in that plan. The optional `buildsOn` entries in a course manifest affect only the map. Reading it leaves lesson order and the active session unchanged.
+
+Stdio and unconfigured servers return the map in words. To enable a browser link, set `LEARNING_OS_MAP_ORIGIN` to an exact HTTPS origin such as `https://learn.example.org` and route `GET /map/*` to a learner HTTP listener. Both clients can use one origin. Keep request URLs and referrers out of proxy logs and disable caching. Leave the setting unset to disable links.
+
+Anyone with the signed URL can read the selected learner's current plan and topic names and progress for seven days, including updates on reload. Keep it private. The page omits questions, responses, notes and evaluation details. The link cannot call MCP tools. Ask for a new map after expiry.
 
 ## Teaching decisions
 

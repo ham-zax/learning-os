@@ -18,6 +18,7 @@
     },
     {
       "id": "js-coercion-equality",
+      "buildsOn": ["js-types"],
       "title": "Coercion and Equality",
       "aliases": ["type coercion", "double equals", "triple equals"],
       "difficulty": 1,
@@ -42,6 +43,7 @@
     },
     {
       "id": "js-hoisting",
+      "buildsOn": ["js-scope"],
       "title": "Hoisting",
       "aliases": ["temporal dead zone"],
       "difficulty": 1,
@@ -54,6 +56,7 @@
     },
     {
       "id": "js-closures",
+      "buildsOn": ["js-scope"],
       "title": "Closures",
       "aliases": ["javascript closure"],
       "difficulty": 1,
@@ -102,6 +105,7 @@
     },
     {
       "id": "js-async-await",
+      "buildsOn": ["js-promises"],
       "title": "async/await",
       "difficulty": 1,
       "prerequisites": [],
@@ -136,6 +140,7 @@
     },
     {
       "id": "js-event-delegation",
+      "buildsOn": ["js-dom-events"],
       "title": "Event Delegation",
       "difficulty": 1,
       "prerequisites": [],

@@ -94,6 +94,8 @@ export interface CatalogConcept {
   conceptId: string;
   title: string;
   prerequisites: string[];
+  /** Foundations for the map only. These do not constrain lesson order. */
+  buildsOn?: string[];
   difficulty: number;
   tags: string[];
   manifestPath: string;

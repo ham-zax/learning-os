@@ -29,8 +29,8 @@ export const TeachSchema = z.strictObject({
 });
 
 export const ProgressSchema = z.strictObject({
-  show: z.enum(["overview", "details", "notes", "note", "note_material", "evidence", "repositories", "learners", "goals", "explored"]).optional()
-    .describe("overview (default): where the learner is, last answer, what is next. explored: questions asked outside lessons. note_material: what a revision note may use."),
+  show: z.enum(["overview", "map", "details", "notes", "note", "note_material", "evidence", "repositories", "learners", "goals", "explored"]).optional()
+    .describe("overview (default): where the learner is, last answer, what is next. map: connections and progress across all plans for one learner. Omit goal. explored: questions asked outside lessons. note_material: what a revision note may use."),
   learner,
   goal: text.optional(),
   id: text.optional().describe("For note: the noteId. For evidence: the skill ID from details."),
@@ -197,6 +197,7 @@ export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It rem
 
 - A question ("what is", "how", "why"): call \`teach\` before you answer. It remembers what they asked about, which shows interest, not knowledge. Answer first. Then pass on an offer from the reply, once and in one sentence.
 - "Where was I?", "how am I doing?": \`progress\`.
+- "Show my learning map": \`progress\` with show="map". Only request a map link when asked. Give the learner the private link as returned and say when it expires.
 - A plan or course, or a change to one (topics, time, deadline): \`plan\`. For a new one send only topic (and fromRepo for a repository) first, then ask what the reply says, one short question at a time. Draft from their answers, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
 - "Continue", "start", "next": \`next_lesson\`. Then \`start_lesson\` before you teach, and \`submit_answer\` when they answer.
 - "Quiz me", flashcards, words, dates or names to remember: \`recall\`. After a lesson that taught such things, add them and mention it in one sentence.
@@ -218,7 +219,7 @@ export function buildLearnerToolCatalog(repos: readonly string[] = []): McpToolD
   }) as McpToolDefinition;
   return [
     tool("teach", `Call first for any question about any subject or code. Returns course material and how to teach it. Remembers the question, never as proof of learning.${repos.length ? ` Repositories: ${repos.join(", ")}.` : ""}`),
-    tool("progress", "Show where the learner is: goals, last answer, unfinished work, what is next, notes.", true),
+    tool("progress", "Show goals, last answer, unfinished work, what is next, notes, or a learning map across plans.", true),
     tool("plan", "Draft a learning plan, or a change to one. topic alone is enough for a new plan. Nothing changes until confirm_plan."),
     tool("confirm_plan", "Save the exact plan or change the learner approved."),
     tool("next_lesson", "Continue the unfinished lesson, or get the next one and its material."),

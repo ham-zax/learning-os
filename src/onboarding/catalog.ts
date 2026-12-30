@@ -15,6 +15,7 @@ type RawManifestConcept = {
   id?: unknown;
   title?: unknown;
   prerequisites?: unknown;
+  buildsOn?: unknown;
   difficulty?: unknown;
   tags?: unknown;
 };
@@ -84,6 +85,7 @@ function readTopicManifest(knowledgeRoot: string, manifestPath: string): Catalog
         conceptId,
         title: requiredString(entry.title, `${manifestPath}: ${conceptId}.title`),
         prerequisites: stringArray(entry.prerequisites, `${manifestPath}: ${conceptId}.prerequisites`),
+        ...(entry.buildsOn === undefined ? {} : { buildsOn: stringArray(entry.buildsOn, `${manifestPath}: ${conceptId}.buildsOn`) }),
         difficulty,
         tags: stringArray(entry.tags, `${manifestPath}: ${conceptId}.tags`),
         manifestPath: relative(knowledgeRoot, manifestPath),
@@ -93,6 +95,11 @@ function readTopicManifest(knowledgeRoot: string, manifestPath: string): Catalog
     .sort((left, right) => left.conceptId.localeCompare(right.conceptId));
 
   for (const concept of concepts) {
+    for (const foundation of concept.buildsOn ?? []) {
+      if (!seen.has(foundation) || foundation === concept.conceptId) {
+        throw new Error(`${manifestPath}: ${concept.conceptId} has invalid buildsOn reference ${foundation}`);
+      }
+    }
     for (const prerequisite of concept.prerequisites) {
       if (!seen.has(prerequisite)) {
         throw new Error(`${manifestPath}: ${concept.conceptId} references unknown prerequisite ${prerequisite}`);

@@ -13,6 +13,7 @@ import { realpathSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { pathToFileURL } from "node:url";
+import { expiredMap, MAP_HEADERS } from "./learner/map-page.js";
 import {
   handleJsonRpcMessage,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -108,6 +109,11 @@ export function parseHostedHttpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
   }
 
   const endpointPath = authenticatedEndpoint(env.LEARNING_OS_MCP_PATH, bearerToken, pathSecret);
+  // Never derive a private link from a request's Host or forwarded headers.
+  const mapOrigin = env.LEARNING_OS_MAP_ORIGIN?.trim() || undefined;
+  if (mapOrigin && (!mapOrigin.startsWith("https://") || URL.parse(mapOrigin)?.origin !== mapOrigin)) {
+    throw new Error("LEARNING_OS_MAP_ORIGIN must be an exact HTTPS origin.");
+  }
 
   return {
     host,
@@ -116,7 +122,7 @@ export function parseHostedHttpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     bearerToken,
     pathSecret,
     allowedOrigins,
-    runtimeOptions: { env, catalog: catalogSetting(env.LEARNING_OS_MCP_CATALOG) },
+    runtimeOptions: { env, catalog: catalogSetting(env.LEARNING_OS_MCP_CATALOG), mapOrigin },
   };
 }
 
@@ -246,6 +252,12 @@ export function createLearningOsHttpServer(options: McpHttpServerOptions = {}): 
           coreRevision: runtime.coreRevision,
           contractVersion: runtime.contract.version,
         }));
+        return;
+      }
+
+      if (req.method === "GET" && runtime.mapPage && pathname.startsWith("/map/") && pathname !== endpointPath) {
+        const html = await runtime.mapPage(pathname.slice("/map/".length));
+        sendResponse(res, html ? 200 : 404, html ?? expiredMap(), MAP_HEADERS);
         return;
       }
 
