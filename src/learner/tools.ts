@@ -1,5 +1,5 @@
 /**
- * Learner tools: the workflow behind the eight-tool catalog.
+ * Learner tools: the workflow behind the nine-tool catalog.
  *
  * Writes go through the study operations or kernel, so evidence rules, idempotency and recovery
  * stay in one place. This layer owns what an agent should not have to carry: which learner, goal and
@@ -26,6 +26,7 @@ import {
 } from "./catalog.js";
 import { getTeachingContractSlice } from "../teacher-guidance.js";
 import { createPlanning } from "./planning.js";
+import { createRecall } from "./recall.js";
 import { compareTopic, createTrail } from "./trail.js";
 import { topicProgress, topicsByPart } from "./parts.js";
 import { noCourseNotes, saveSources, sourcesOf } from "./sources.js";
@@ -131,6 +132,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
   const { dataDir, knowledgeRoot, withProfile } = options;
   const store = privateStore(dataDir);
   const trail = createTrail(dataDir, store);
+  const cards = createRecall(dataDir, store);
   const study = (tool: string, args: Result): Promise<StudyResult> =>
     options.study(tool, Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined)));
   const planning = createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId: (profile, goal) => goalFor(profile, goal), store, trail, withProfile });
@@ -400,6 +402,49 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     return { saved: false, ...trailed, ...result };
   }
 
+  async function recall({ add, roundId, results, count, set, remove, ...input }: Args<"recall">): Promise<Result> {
+    if ([add, results, remove].filter(Boolean).length > 1 || (count && (add || results || remove)) || (set && (add || results || remove))) throw new InputError("CONFLICTING_ACTIONS", "Send one of add, results or remove, or none of them for a round. Nothing was saved.");
+    if (!!roundId !== !!results) throw new InputError("INVALID_ARGUMENT", "Send roundId and results together. Nothing was saved.");
+    // Cards work before any plan exists.
+    const who = listProfiles({ dataDir }).length ? requireLearner(input.learner) : null;
+    const state = () => { const { cards: total, due, next, sets } = cards.summary(who); return { cardsSaved: total, dueNow: due, ...(due || !next ? {} : { nextDue: next }), ...(sets.length ? { sets } : {}) }; };
+    if (add) return { saved: true, ...cards.add(who, add), ...state(), nextAction: "wait_for_learner",
+      how: "Say in one sentence that they will come back for quick recall, first tomorrow. Do not quiz now unless asked." };
+    if (remove) {
+      const removed = cards.remove(who, remove);
+      return { saved: removed > 0, removed, ...state(), nextAction: "wait_for_learner", how: removed ? "Confirm in one sentence." : "No card matched. Check the set name." };
+    }
+    if (results) {
+      const done = cards.results(who, roundId!, results);
+      const missed = done.cards.filter((card) => !card.right);
+      return {
+        saved: true, right: done.cards.length - missed.length, asked: done.cards.length,
+        ...(missed.length ? { missed: missed.map(({ card, ask, answer }) => ({ cardId: card, ask, answer })) } : {}),
+        ...(done.practice ? { practiceOnly: true } : { comesBack: done.cards.map(({ ask, dueAt }) => ({ ask, on: dueAt.slice(0, 10) })) }),
+        ...(done.laterTriesIgnored ? { laterTriesIgnored: done.laterTriesIgnored } : {}), ...state(),
+        nextAction: state().dueNow ? "recall" : "wait_for_learner",
+        how: missed.length ? "Give the score. For each miss show the answer with a short memory hook, then ask only the missed ones once more, without saving that try. If more are due, offer another round."
+          : "Give the score in one sentence. If more are due, offer another round. Otherwise stop.",
+      };
+    }
+    const round = cards.round(who, count ?? 8, set);
+    if (!round) return { saved: false, ...state(), nextAction: "wait_for_learner",
+      how: set ? "No card is in that set. Name the sets they have." : "There are no cards yet. Offer to make some from what they want to remember, then send them with add." };
+    return {
+      saved: false, roundId: round.round, ...(round.practice ? { practiceOnly: true, note: "Nothing is due. This is extra practice and moves no review dates." } : {}),
+      cards: round.cards.map(({ card, ask, answer, set: from }) => ({ cardId: card, ask, answer, ...(from ? { set: from } : {}) })),
+      ...(round.left ? { stillDueAfter: round.left } : {}), nextAction: "recall",
+      how: "Show all the questions in one short numbered list and wait. Never show or hint at an answer first. When they reply, mark each one: accept small typos and equal answers, unless spelling is the point. Send results before you show the answers. A skipped one is not right.",
+    };
+  }
+  /** One offer beside a lesson, only when something is waiting. */
+  function recallDue(profile: string): Result {
+    try {
+      const { due } = cards.summary(profile);
+      return due ? { recallDue: { cards: due, note: "Offer a quick recall round once, in one sentence. If they agree, call recall." } } : {};
+    } catch { return {}; }
+  }
+
   async function progress(input: Args<"progress">): Promise<Result> {
     const show = input.show ?? "overview";
     if ((input.id && !["note","evidence"].includes(show)) ||
@@ -448,6 +493,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       ...(topics.length ? { topicProgress: topics, topicNote: "The names in goal are parts of these topics. A topic is done only when every part is." } : {}),
       ...(forTeacher(status.activeWeaknesses) ? { knownMistakes: forTeacher(status.activeWeaknesses) } : {}),
       guidance: guidance(status.guidance), ...others,
+      ...recallDue(profile),
       ...(explored.length ? { explored, exploredNote } : {}),
       nextAction: nextStep?.kind === "resume" || nextStep?.kind === "recommend" ? "next_lesson" : "wait_for_learner",
       how: "Answer in plain words. Call next_lesson only when the learner wants to continue.",
@@ -517,6 +563,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       const pending = store.pending(token);
       if (pending) return submitAnswer({ lessonToken: token, answer: pending.words });
     }
+    if (result.state?.phase === "recommendation" || result.state?.phase === "no_action") Object.assign(extra, recallDue(scope.profile));
     if (result.state?.phase === "recommendation") {
       const { intent } = result.state;
       const { part, topic, parts, asked } = withProfile(scope.profile, db => {
@@ -978,7 +1025,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
 
   const handlers: { [Name in LearnerToolName]: (args: never) => Promise<Result> } = {
     teach, progress, plan: planning.plan, confirm_plan: planning.confirm, next_lesson: nextLesson,
-    start_lesson: startLesson, submit_answer: submitAnswer, save_help: saveHelp,
+    start_lesson: startLesson, submit_answer: submitAnswer, save_help: saveHelp, recall,
   };
 
   let catalog: { key: string; tools: McpToolDefinition[] } | null = null;

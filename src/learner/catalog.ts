@@ -1,5 +1,5 @@
 /**
- * The learner tool catalog: eight tools shaped by what a learner does.
+ * The learner tool catalog: nine tools shaped by what a learner does.
  *
  * It is a thin interface over the study operations. The server keeps the profile, goal, question and
  * dates, so an agent only carries one lessonToken. Descriptions here are the only copy of the contract.
@@ -155,6 +155,22 @@ export const SaveHelpSchema = z.strictObject({
   learner,
 });
 
+export const RecallSchema = z.strictObject({
+  add: z.array(z.strictObject({
+    ask: text.max(300).describe("A short question with one short answer that makes them produce it: apple in Spanish. Clear on its own weeks later."),
+    answer: text.max(300),
+    set: text.max(80).optional().describe("What they belong to: Spanish food."),
+  })).min(1).max(30).optional().describe("Cards to keep: words, dates, names, formulas. Only what they were taught or asked to keep, checked for accuracy."),
+  roundId: text.optional().describe("With results."),
+  results: z.array(z.strictObject({
+    cardId: text, said: z.string().max(500).describe("Their exact words. Empty if they skipped it."), right: z.boolean(),
+  })).min(1).max(20).optional().describe("Their first answers. To correct a wrong mark, resend the same words with the other mark."),
+  count: count.max(20).optional().describe("Cards in the round. Default 8."),
+  set: text.max(80).optional().describe("Only cards from this set."),
+  remove: z.array(text).min(1).max(30).optional().describe("Delete cards the learner does not want: card IDs, a set, or all."),
+  learner,
+});
+
 export const LEARNER_TOOL_SCHEMAS = {
   teach: TeachSchema,
   progress: ProgressSchema,
@@ -164,6 +180,7 @@ export const LEARNER_TOOL_SCHEMAS = {
   start_lesson: StartLessonSchema,
   submit_answer: SubmitAnswerSchema,
   save_help: SaveHelpSchema,
+  recall: RecallSchema,
 } as const;
 export type LearnerToolName = keyof typeof LEARNER_TOOL_SCHEMAS;
 
@@ -173,6 +190,7 @@ export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It rem
 - "Where was I?", "how am I doing?": \`progress\`.
 - A plan or course, or a change to one (topics, time, deadline): \`plan\`, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
 - "Continue", "start", "next": \`next_lesson\`. Then \`start_lesson\` before you teach, and \`submit_answer\` when they answer.
+- "Quiz me", flashcards, words, dates or names to remember: \`recall\`. After a lesson that taught such things, add them and mention it in one sentence.
 - Help during a lesson: save_help before display. For "just tell me", save kind=answer, explain and stop. No coaching during interviews or mocks.
 
 Every reply says what was saved and has nextAction. Follow it. Use the newest lessonToken. These replies are private notes to you. Do not talk to the learner about saving, recording or marking, unless something could not be saved or they ask. Never say something was saved when saved is false or a call failed. After a timeout resume with next_lesson to check progress. You can safely repeat the same start_lesson or submit_answer with its original token.
@@ -198,5 +216,6 @@ export function buildLearnerToolCatalog(repos: readonly string[] = []): McpToolD
     tool("start_lesson", "Save the lesson, its question and marking criteria. Call before you teach or show the question."),
     tool("submit_answer", "Save the learner's answer, your marking and any correction. The answer is saved even if the marking is rejected."),
     tool("save_help", "Save a hint, explanation or smaller question before you show it in a lesson, or save a revision note."),
+    tool("recall", "Quick recall round. With no fields, returns the cards due now. add keeps new cards, results saves answers. Each card has its own review date. Recall is not proof of understanding a topic."),
   ];
 }

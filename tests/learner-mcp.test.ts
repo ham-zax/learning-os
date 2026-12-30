@@ -199,7 +199,7 @@ it("isolates catalog and instructions by listener with one shared journal", asyn
   const primary = await listen(listeners[0]!.server) + "/mcp";
   const secondary = await listen(listeners[1]!.server) + "/" + secret + "/mcp";
   expect((await rpc(primary, "tools/list")).tools).toHaveLength(15);
-  expect((await rpc(secondary, "tools/list")).tools).toHaveLength(8);
+  expect((await rpc(secondary, "tools/list")).tools).toHaveLength(9);
   expect((await rpc(secondary, "initialize")).instructions).not.toMatch(old);
   const call = client(secondary);
   const bad = await call("plan", { unknownPrivateKey: "secretValue" }, true);
@@ -708,6 +708,55 @@ it("needs no study time, invents none, and lets a plan gain or drop one", async 
   await change({ noFixedTime: true });
   expect(await minutes()).toBeUndefined();
   await call("plan", { topic: "Bats", topics: ["Bat sonar"], daysPerWeek: 3 }, true);
+});
+
+it("keeps recall cards with their own dates, counts the first answer, and leaves topics alone", async () => {
+  const dataDir = temp();
+  const { call, restart, stop } = await fixture({}, dataDir);
+  const day = 86_400_000;
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now + shift);
+  let shift = 0;
+  const RealDate = Date;
+  vi.stubGlobal("Date", class extends RealDate { constructor(...args: []) { super(...(args.length ? args : [RealDate.now()] as unknown as [])); } });
+  try {
+    expect((await call("recall")).nextAction).toBe("wait_for_learner");
+    const words = [["apple", "la manzana"], ["bread", "el pan"], ["water", "el agua"]].map(([ask, answer]) => ({ ask: `${ask} in Spanish`, answer, set: "Spanish food" }));
+    expect(await call("recall", { add: words })).toMatchObject({ added: 3, cardsSaved: 3, dueNow: 0 }); // No plan is needed.
+    expect(await call("recall", { add: [{ ...words[0], ask: "Apple  in spanish" }] })).toMatchObject({ added: 0, alreadySaved: 1, cardsSaved: 3 });
+    await planOf(call);
+    // Practice on the first day moves no dates.
+    const early = await call("recall");
+    expect(early.practiceOnly).toBe(true);
+    await call("recall", { roundId: early.roundId, results: [{ cardId: early.cards[0].cardId, said: "manzana", right: true }] });
+    expect((await call("recall", { add: words })).dueNow).toBe(0);
+    shift = day;
+    expect((await call("next_lesson")).recallDue.cards).toBe(3);
+    const round = await call("recall", { count: 2 });
+    expect(round).toMatchObject({ stillDueAfter: 1 });
+    expect(round.practiceOnly).toBeUndefined();
+    const [a, b] = round.cards.map(({ cardId }: { cardId: string }) => cardId);
+    const send = (results: object[], error = false) => call("recall", { roundId: round.roundId, results }, error);
+    await send([{ cardId: "nope", said: "x", right: true }], true);
+    const done = await send([{ cardId: a, said: "la manzana", right: true }, { cardId: b, said: "la pan", right: false }]);
+    expect(done).toMatchObject({ right: 1, asked: 2, missed: [{ cardId: b }], dueNow: 1 });
+    const dates = done.comesBack.map(({ on }: { on: string }) => RealDate.parse(on));
+    expect(dates[0]).toBeGreaterThan(dates[1]); // A miss returns sooner.
+    expect(await send([{ cardId: b, said: "el pan", right: true }])).toMatchObject({ laterTriesIgnored: 1, right: 0 });
+    expect((await send([{ cardId: b, said: "la pan", right: true }])).comesBack[0].on).toBe(done.comesBack[0].on);
+    const progress = await call("progress");
+    expect(progress.recallDue.cards).toBe(1);
+    expect(progress.goal.doneWithoutHelp).toBeUndefined();
+    await restart();
+    expect((await call("recall", { set: "spanish FOOD" })).cards).toHaveLength(1);
+    await call("recall", { set: "Spanish food", remove: ["all"] }, true);
+    await stop();
+    const copy = join(temp(), "copy");
+    await backupLearnerStore(copy, { dataDir });
+    await restoreLearnerStore(copy, join(temp(), "restored"));
+    await restart();
+    expect(await call("recall", { remove: ["Spanish food"] })).toMatchObject({ removed: 3, cardsSaved: 0 });
+  } finally { clock.mockRestore(); vi.unstubAllGlobals(); }
 });
 
 it("hands the saved lesson back on return instead of asking whether it was read", async () => {

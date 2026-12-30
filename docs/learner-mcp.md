@@ -142,3 +142,14 @@ The judge saw only anonymized pairs of visible chats in alternating order and ag
 The first learner run took 25 calls and finished two lessons. Four requests using the goal's original wording failed. One hint omitted the learner's request from the artifact. Counting that ignored field gives five failures. The first legacy run took 39 calls with zero failures and four completions. The initial driver reset history on the first reply even when no task had opened, and capped learner replies at three. The corrected driver waits for an open question and allows six replies. The comparison above reuses unaffected trials, repeats all four learner lessons after the goal and hint fixes, and repeats the interrupted legacy lesson. The earlier learner tool list was 11,430 bytes before the goal description changed. Subsequent rejection checks for incompatible argument combinations were covered by local tests rather than another full model run.
 
 Short checks used the same simple planning prompt. Claude reached a draft in three legacy calls and one learner call. Codex requested clarification after two legacy calls and reached a draft in one learner call. These checks used the HTTP driver. They do not verify hosted connectors.
+
+## Quick recall
+
+`recall` keeps short cards for words, dates and names. With no fields it returns the cards due now, longest waiting first. `add` keeps new cards, `results` saves the answers of a round, and `remove` deletes cards for good. It works before any plan exists.
+
+- **Dates:** each card has its own FSRS review date. A new card is first due the next day, and a card counts as due twelve hours early so an evening round is ready the next morning.
+- **First answers count:** a second try in the same round is ignored. Resending the same words with the other mark corrects a marking mistake.
+- **Extra practice:** with nothing due, a round is marked `practiceOnly` and moves no dates.
+- **Not evidence:** cards never change topic progress, marks or readiness.
+- **Offers:** `progress` and `next_lesson` return `recallDue` when cards are waiting. There are no reminders outside a chat.
+- **Storage:** `learner/cards-<learner>.jsonl`, included in whole-store backups. Releases before this one refuse to back up a store that has this file.

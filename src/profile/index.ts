@@ -866,7 +866,7 @@ function learnerFiles(root: string, destination?: string): string | undefined {
   const names = readdirSync(source).filter(name => !/^(?:key|(?:pending-)?[0-9a-f]{64})\.[0-9a-f]{24}$/u.test(name)).sort();
   if (!names.includes("key")) throw new Error("Missing learner store key.");
   const checksums = names.map(name => {
-    if (!/^(?:key|(?:pending-)?[0-9a-f]{64}|trail(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.jsonl)$/u.test(name)) throw new Error("Unexpected file in learner directory.");
+    if (!/^(?:key|(?:pending-)?[0-9a-f]{64}|(?:trail|cards)(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.jsonl)$/u.test(name)) throw new Error("Unexpected file in learner directory.");
     const path = join(source, name);
     requireRegularFile(path);
     const bytes = readFileSync(path);
