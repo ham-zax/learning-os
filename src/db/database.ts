@@ -626,6 +626,7 @@ export function getGoalObjective(
   return row === undefined ? undefined : GoalObjectiveSchema.parse(row);
 }
 
+/** Most important first, then in the order the plan added them. */
 export function getGoalObjectives(
   db: Database.Database,
   goalId: string,
@@ -637,7 +638,7 @@ export function getGoalObjectives(
           `SELECT * FROM goal_objectives
            WHERE goal_id = ?
            ORDER BY CASE importance WHEN 'core' THEN 0 WHEN 'important' THEN 1 ELSE 2 END,
-                    objective_id`,
+                    rowid`,
         )
         .all(goalId)
     : db
@@ -645,7 +646,7 @@ export function getGoalObjectives(
           `SELECT * FROM goal_objectives
            WHERE goal_id = ? AND is_active = 1
            ORDER BY CASE importance WHEN 'core' THEN 0 WHEN 'important' THEN 1 ELSE 2 END,
-                    objective_id`,
+                    rowid`,
         )
         .all(goalId);
   return GoalObjectiveSchema.array().parse(rows);

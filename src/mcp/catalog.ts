@@ -172,7 +172,7 @@ export const StudyAssistSchema = z.discriminatedUnion("kind", [
     ...profileScope,
     kind: z.literal("teach_first"),
     attemptId: positiveInt,
-    requestText: nonEmpty,
+    requestText: nonEmpty.optional(),
     explanation: nonEmpty,
     exposureType: z.enum(["worked_example_shown", "explanation_shown", "answer_revealed", "solution_walkthrough"]).optional(),
   }).strict(),
@@ -352,9 +352,13 @@ export const PUBLIC_TOOL_SCHEMAS = {
 
 export type PublicToolName = keyof typeof PUBLIC_TOOL_SCHEMAS;
 
+/** Clients such as ChatGPT treat an unlabelled tool as one that changes data, and ask before each call. */
+const READ_ONLY = { readOnlyHint: true } as const;
+
 export interface McpToolDefinition {
   name: PublicToolName;
   description: string;
+  annotations?: { readOnlyHint: true };
   inputSchema: Record<string, unknown>;
 }
 
@@ -572,6 +576,20 @@ export function toPublicInputSchema(schema: z.ZodType): Record<string, unknown> 
   return compactDefs(foldDiscriminatedObjectUnion(json));
 }
 
+/** Every field name the public tools accept. Validation errors may name these and nothing else. */
+export const PUBLIC_FIELD_NAMES: ReadonlySet<string> = (() => {
+  const names = new Set<string>();
+  const visit = (node: unknown): void => {
+    if (typeof node !== "object" || node === null) return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "properties") Object.keys(value as object).forEach((name) => names.add(name));
+      visit(value);
+    }
+  };
+  Object.values(PUBLIC_TOOL_SCHEMAS).forEach((schema) => visit(toPublicInputSchema(schema)));
+  return names;
+})();
+
 export function buildPublicToolCatalog(configuredRepos: readonly string[] = []): McpToolDefinition[] {
   const repoHint = configuredRepos.length > 0
     ? ` Configured repos: ${configuredRepos.join(", ")}.`
@@ -579,17 +597,19 @@ export function buildPublicToolCatalog(configuredRepos: readonly string[] = []):
   return [
     {
       name: "teach_topic",
-      description: "Adaptive non-tracked teaching across any subject. Omit modeHint, questioning, pace, and depth unless the learner explicitly requests direct explanation, no questions, or a specific pace/depth.",
+      description: "Call first for any learning question. Omit modeHint, questioning, pace, and depth unless the learner explicitly requests direct explanation, no questions, or a specific pace/depth.",
+      annotations: READ_ONLY,
       inputSchema: toPublicInputSchema(TeachTopicSchema),
     },
     {
       name: "teach_codebase",
       description: `Inspect pinned source excerpts from an approved local repository; omit preference overrides unless explicitly requested.${repoHint}`,
+      annotations: READ_ONLY,
       inputSchema: toPublicInputSchema(TeachCodebaseSchema),
     },
     {
       name: "study_onboard",
-      description: "Propose or confirm tracked onboarding across any subject; wait for explicit learner approval before confirming.",
+      description: "Propose or confirm a study plan. Confirm only after explicit learner approval.",
       inputSchema: toPublicInputSchema(StudyOnboardSchema),
     },
     {
@@ -639,7 +659,8 @@ export function buildPublicToolCatalog(configuredRepos: readonly string[] = []):
     },
     {
       name: "study_status",
-      description: "Read study status. Use view=progress for one goal’s readiness, assistance, transfer, retention, due reviews and recent outcomes.",
+      description: "Read study status. Use view=progress for one goal’s progress, due reviews and recent outcomes.",
+      annotations: READ_ONLY,
       inputSchema: toPublicInputSchema(StudyStatusSchema),
     },
     {

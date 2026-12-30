@@ -127,6 +127,7 @@ function sanitizeIssueList(
   rootInput: unknown,
   parentPath = "",
   parentSegments: readonly PropertyKey[] = [],
+  knownFields: ReadonlySet<string> = new Set(),
 ): ValidationIssue[] {
   const fullSegments = [...parentSegments, ...issue.path];
   const localPath = issue.path.length > 0 ? issue.path.map(String).join(".") : "";
@@ -140,7 +141,7 @@ function sanitizeIssueList(
     const valueAtUnion = getValueAtPath(rootInput, fullSegments);
     const chosen = selectMatchingUnionBranch(branches, valueAtUnion);
     if (chosen) {
-      return chosen.flatMap((sub) => sanitizeIssueList(sub, rootInput, path, fullSegments));
+      return chosen.flatMap((sub) => sanitizeIssueList(sub, rootInput, path, fullSegments, knownFields));
     }
     if (typeof valueAtUnion === "object" && valueAtUnion !== null && !Array.isArray(valueAtUnion)) {
       const obj = valueAtUnion as Record<string, unknown>;
@@ -163,12 +164,19 @@ function sanitizeIssueList(
     }
   }
 
-  return [sanitizeLeafIssue(issue, path)];
+  return [sanitizeLeafIssue(issue, path, knownFields)];
+}
+
+/** Names a rejected field only when it is one of our own schema's names, so input is never echoed. */
+function unknownFieldNames(keys: unknown, knownFields: ReadonlySet<string>): string {
+  const names = (Array.isArray(keys) ? keys : []).filter((key) => knownFields.has(key)).slice(0, 5);
+  return names.length ? `: ${names.join(", ")}` : " provided";
 }
 
 function sanitizeLeafIssue(
   issue: ZodError["issues"][number],
   path: string,
+  knownFields: ReadonlySet<string>,
 ): ValidationIssue {
   const raw = issue as unknown as Record<string, unknown>;
 
@@ -194,7 +202,7 @@ function sanitizeLeafIssue(
     return {
       path,
       code: issue.code,
-      message: "Unrecognized field(s) provided.",
+      message: `Unrecognized field(s)${unknownFieldNames(raw.keys, knownFields)}. Remove them or move them to where the tool schema puts them.`,
     };
   }
   if (issue.code === "too_small") {
@@ -245,8 +253,9 @@ function sanitizeLeafIssue(
 export function formatZodValidationIssues(
   error: ZodError,
   rootInput?: unknown,
+  knownFields?: ReadonlySet<string>,
 ): ValidationIssue[] {
-  return error.issues.flatMap((issue) => sanitizeIssueList(issue, rootInput));
+  return error.issues.flatMap((issue) => sanitizeIssueList(issue, rootInput, "", [], knownFields));
 }
 
 /** Parse external tool/CLI input and throw actionable, privacy-safe RequestValidationError on failure. */

@@ -336,7 +336,10 @@ function defaultCapabilities(
   strategy: PreparationStrategy,
   purpose: PreparationPurpose | null,
 ): OnboardingCapability[] {
-  if (candidate.capabilities.size > 0) return [...candidate.capabilities].sort();
+  // Understanding a topic comes before the other skills in it.
+  if (candidate.capabilities.size > 0) {
+    return [...candidate.capabilities].sort((left, right) => Number(right === "explain") - Number(left === "explain") || left.localeCompare(right));
+  }
   if (candidate.signals.has("prerequisite")) return ["explain"];
   if (candidate.resolution.kind === "concept") {
     if (candidate.resolution.concept.topicId === "coding-interview") return ["implement"];
@@ -495,7 +498,7 @@ function applyTimeBudget(
   let remaining = Math.max(0, availableMinutes);
   const ordered = [...result].sort(
     (left, right) =>
-      IMPORTANCE_RANK[right.importance] - IMPORTANCE_RANK[left.importance] || left.key.localeCompare(right.key),
+      IMPORTANCE_RANK[right.importance] - IMPORTANCE_RANK[left.importance],
   );
   for (const item of ordered) {
     if (item.disposition === "defer") continue;
@@ -619,7 +622,7 @@ export function buildOnboardingProposal(input: BuildOnboardingProposalInput): On
   const initialCoverage = [...candidates.values()]
     .sort(
       (left, right) =>
-        IMPORTANCE_RANK[right.importance] - IMPORTANCE_RANK[left.importance] || left.key.localeCompare(right.key),
+        IMPORTANCE_RANK[right.importance] - IMPORTANCE_RANK[left.importance],
     )
     .map((candidate) => {
       const objectives =
@@ -640,7 +643,7 @@ export function buildOnboardingProposal(input: BuildOnboardingProposalInput): On
   const coverage = applyTimeBudget(initialCoverage, estimatedAvailableMinutes, time.horizon)
     .sort(
       (left, right) =>
-        IMPORTANCE_RANK[right.importance] - IMPORTANCE_RANK[left.importance] || left.key.localeCompare(right.key),
+        IMPORTANCE_RANK[right.importance] - IMPORTANCE_RANK[left.importance],
     );
   const includedKeys = new Set(
     coverage.filter((item) => item.disposition === "include").map((item) => item.key),
@@ -650,7 +653,7 @@ export function buildOnboardingProposal(input: BuildOnboardingProposalInput): On
     .flatMap(([, objectiveList]) => objectiveList)
     .sort(
       (left, right) =>
-        IMPORTANCE_RANK[right.importance] - IMPORTANCE_RANK[left.importance] || left.key.localeCompare(right.key),
+        IMPORTANCE_RANK[right.importance] - IMPORTANCE_RANK[left.importance],
     );
 
   const estimatedPlannedMinutes = coverage

@@ -486,7 +486,8 @@ function compareEvaluations(
     return left.history.length - right.history.length;
   }
 
-  return left.state.objectiveId.localeCompare(right.state.objectiveId);
+  // Equal so far: the sort is stable, so candidates keep the order of the learner's plan.
+  return 0;
 }
 
 function availableTaskForms(

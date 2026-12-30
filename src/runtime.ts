@@ -20,6 +20,7 @@ import { getWeaknessProjections } from "./kernel/evidence.js";
 import { getLearningObjective, getObjectiveProjection, listResumableSessions } from "./kernel/foundation.js";
 import {
   buildPublicToolCatalog,
+  PUBLIC_FIELD_NAMES,
   PUBLIC_TOOL_SCHEMAS,
   type McpToolDefinition,
   type PublicToolName,
@@ -69,6 +70,7 @@ import {
   explainWhyNow,
   findLearningGoal,
   levelHint,
+  lastAnswerIn,
   lastLessonOn,
   openExerciseTopics,
   returnsInWords,
@@ -143,6 +145,13 @@ export interface LearningOsRuntime {
   close(): void;
 }
 
+/** Names the call that saves the learner's work. An agent that loads tools on demand may not know it exists. */
+const NEXT_CALL: Partial<Record<TrackedSessionState["phase"], string>> = {
+  recommendation: "Write one task and call study_open with state.intentBinding before you teach. Nothing in the lesson or the answers is saved until then, and study_assist and study_respond need the attemptId it returns.",
+  awaiting_response: "When the learner answers, call study_respond with action=commit and their exact words, then study_assess. Otherwise the answer is not saved.",
+  awaiting_assessment: "Call study_assess for this attempt before you give feedback. The result is not saved until then.",
+};
+
 function withTrackedTeaching<T extends { state?: TrackedSessionState | null }>(
   result: T,
   options?: {
@@ -159,7 +168,9 @@ function withTrackedTeaching<T extends { state?: TrackedSessionState | null }>(
     clarified: options?.clarified,
     resumeWorkedExample: options?.resumed && decision?.recommendedMove === "fade_worked_example",
   });
+  const nextCall = result.state ? NEXT_CALL[result.state.phase] : undefined;
   return {
+    ...(nextCall ? { nextCall } : {}),
     ...result,
     ...(guidance ? { teachingGuidance: guidance } : {}),
     ...(decision ? { teachingDecision: decision } : {}),
@@ -428,6 +439,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         return {
           profile: profileId, asOf: now,
           summary: describeGoal(db, goal.id, now),
+          lastAnswer: lastAnswerIn(db, goal.id),
           nextStep: describeNextStep(db, kernel.getStudyContinuation({ goalId: goal.id, oneEpisode: true, now }),
             { profile: profileId, goalId: goal.id, now }),
           guidance: [
@@ -504,6 +516,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
         ...(goal ? {
           nextStep: describeNextStep(db, kernel.getStudyContinuation({ goalId: goal.id, oneEpisode: true, now }),
             { profile: profileId, goalId: goal.id, now }),
+          lastAnswer: lastAnswerIn(db, goal.id),
         } : {}),
         guidance: getTeachingContractSlice("progress_answer"),
         dueCount: due.length + firstChecks.length,
@@ -616,7 +629,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
             : "Confirm the repository capture before writing it to a profile.",
         );
       }
-      const issues = formatZodValidationIssues(parsed.error, rawArgs);
+      const issues = formatZodValidationIssues(parsed.error, rawArgs, PUBLIC_FIELD_NAMES);
       const summary = issues.slice(0, 3).map(issue => `${issue.path}: ${issue.message}`).join(" ");
       throw new OperationError("INVALID_ARGUMENT", `Invalid arguments for ${name}. ${summary}`.trim(), false, { issues: issues.slice(0, 10) });
     }
@@ -751,7 +764,7 @@ export function createLearningOsRuntime(options: LearningOsRuntimeOptions = {}):
             ...(args.profile ? { profile: args.profile } : {}),
             ...(args.goalId ? { goalId: args.goalId } : {}),
             attemptId: args.attemptId,
-            requestText: args.requestText,
+            requestText: args.requestText ?? "No learner request. The plan starts with this lesson.",
             explanation: args.explanation,
             ...(args.exposureType ? { exposureType: args.exposureType } : {}),
           });

@@ -622,9 +622,7 @@ export function buildOnboardingActivation(
     }
     return { objectiveId: activated.objectiveId, kind: diagnostic.kind, reason: diagnostic.reason };
   });
-  const activatedObjectives = [...byKey.values()].sort((left, right) =>
-    left.objectiveId.localeCompare(right.objectiveId),
-  );
+  const activatedObjectives = [...byKey.values()];
   const statedBasics = proposal.objectives
     .filter(({ competenceAssumption }) => competenceAssumption === "no_exposure_claimed" || competenceAssumption === "weakness_claimed")
     .map(({ key }) => byKey.get(key)!.objectiveId);

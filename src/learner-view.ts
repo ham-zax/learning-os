@@ -164,6 +164,20 @@ export function lastLessonOn(db: Database.Database, objectiveId: string, now: st
   };
 }
 
+/** The newest answer in a goal, so a new chat can say what the learner last wrote. */
+export function lastAnswerIn(db: Database.Database, goalId: string): { topic: string; question: string; answer: string; result: string } | null {
+  const row = db.prepare(`SELECT attempt.id, attempt.response_text AS answer, challenge.public_prompt AS question, target.objective_id AS objectiveId
+    FROM attempts attempt
+    JOIN sessions session ON session.id = attempt.session_id
+    JOIN challenge_versions challenge ON challenge.challenge_id = attempt.challenge_id AND challenge.version = attempt.challenge_version
+    JOIN challenge_targets target ON target.challenge_id = attempt.challenge_id AND target.version = attempt.challenge_version
+    WHERE session.goal_id = ? AND attempt.response_text IS NOT NULL
+    ORDER BY attempt.id DESC, target.position LIMIT 1`).get(goalId) as { id: number; answer: string; question: string; objectiveId: string } | undefined;
+  if (!row) return null;
+  const graded = getEffectiveEvidenceEventsByObjective(db, row.objectiveId).filter((event) => event.attempt_id === row.id).at(-1);
+  return { topic: topicOf(db, row.objectiveId), question: clip(row.question)!, answer: clip(row.answer)!, result: graded?.result ?? "not checked yet" };
+}
+
 export interface NextStep {
   /** done_for_now: everything new is covered, and more practice today is optional. */
   kind: "resume" | "recommend" | "done_for_now" | "no_action";

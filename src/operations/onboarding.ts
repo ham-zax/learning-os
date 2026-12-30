@@ -163,8 +163,13 @@ export function expandAreaNames(raw: unknown): unknown {
     if (Array.isArray(intake[key])) intake[key] = (intake[key] as unknown[]).map(asArea);
   }
   if (Array.isArray(intake.sourceClaims)) {
-    intake.sourceClaims = intake.sourceClaims.map((claim: unknown) =>
-      typeof claim === "object" && claim !== null && "area" in claim ? { ...claim, area: asArea(claim.area) } : claim);
+    intake.sourceClaims = intake.sourceClaims.map((claim: unknown) => {
+      if (typeof claim !== "object" || claim === null || !("area" in claim)) return claim;
+      const { experienceDepth: depth, ...rest } = claim as Record<string, unknown>;
+      // A weakness or strength already states the level, so a depth beside it adds nothing.
+      const keepsDepth = depth !== undefined && rest.kind !== "weakness" && rest.kind !== "strength";
+      return { ...rest, area: asArea(rest.area), ...(keepsDepth ? { experienceDepth: depth } : {}) };
+    });
   }
   return { ...input, intake };
 }
@@ -422,7 +427,7 @@ function matchesPreparation(
     strategy: objective.strategy,
     initialDiagnosticKind: objective.initialDiagnosticKind,
   })).sort((left, right) => left.objectiveId.localeCompare(right.objectiveId));
-  return isDeepStrictEqual(active, activation.activatedObjectives);
+  return isDeepStrictEqual(active, [...activation.activatedObjectives].sort((left, right) => left.objectiveId.localeCompare(right.objectiveId)));
 }
 
 export function createOnboardingOperations({ dataDir, knowledgeRoot, beforeApply }: {

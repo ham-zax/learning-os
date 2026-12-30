@@ -46,6 +46,9 @@ describe("paths around a lesson", () => {
   }
   async function finish({ attemptId, seq }: { attemptId: number; seq: number }) {
     await call("study_respond", { ...scope, action: "commit", attemptId, expectedQuestionSeq: seq, responseText: "My answer." });
+    return await finishAssess(attemptId);
+  }
+  async function finishAssess(attemptId: number) {
     return await call("study_assess", { ...scope, attemptId, result: "correct", rationale: "Checked.", metCriterionIds: ["m"] });
   }
 
@@ -65,7 +68,7 @@ describe("paths around a lesson", () => {
     expect(await call("study_onboard", confirm)).toMatchObject({ goalId: scope.goalId, alreadyApplied: true });
     expect((await call("study_profile", { action: "goals", profile: scope.profile })).goals).toHaveLength(1);
     expect((await call("study_status")).goal).toMatchObject({ doneWithoutHelp: ["Scalability Fundamentals"], minutesPerDay: 30,
-      topicsInPlan: ["Caching", "Cost tuning", "Database Indexing", "Scalability Fundamentals", "SQL Fundamentals"] });
+      topicsInPlan: ["Caching", "Database Indexing", "Cost tuning", "Scalability Fundamentals", "SQL Fundamentals"] });
     await expect(call("study_onboard", { action: "propose", extendGoalId: "nope", intake: { mustCover: ["Caching"] } }))
       .rejects.toMatchObject({ code: "GOAL_NOT_FOUND" });
 
@@ -188,5 +191,46 @@ describe("paths around a lesson", () => {
     scope = { profile: "two", goalId };
     const { nextStep } = await finish(await open());
     expect(nextStep).toMatchObject({ topic: "Scalability Fundamentals", why: expect.stringContaining("already worked on Scalability Fundamentals. This practises another skill in it") });
+  });
+
+  it("tells a new chat what the learner last answered, and names a wrong field", async () => {
+    expect((await call("study_status")).lastAnswer).toBeNull();
+    await finish(await open());
+    expect((await call("study_status")).lastAnswer).toMatchObject({ topic: "Scalability Fundamentals",
+      question: expect.stringContaining("Explain scalability"), answer: "My answer.", result: "correct" });
+    expect((await call("study_status", { ...scope, view: "progress" })).lastAnswer).toMatchObject({ answer: "My answer." });
+    const intake = { targetOutcome: "Pass interviews", purpose: "interview", deadlineAt: null, availability: { minutesPerDay: 30, daysPerWeek: 5 } };
+    await expect(call("study_onboard", { action: "propose", intake: { ...intake, target: {}, privateText: 1 } }))
+      .rejects.toThrow(/intake: Unrecognized field\(s\): target\. /u);
+    expect(await call("study_onboard", { action: "propose", target: { mode: "create_profile", displayName: "Weak" }, intake: { ...intake,
+      mustCover: ["Caching"], sourceClaims: [{ source: "user_statement", kind: "weakness", area: "Caching", experienceDepth: "none" }] } }))
+      .toMatchObject({ status: "ready_for_confirmation" });
+  });
+
+  it("teaches topics in the order the plan asked for them, not by name", async () => {
+    const topics = ["Zero to caching basics", "Read strategies", "Avoiding stale entries"];
+    const { confirmationToken } = await call("study_onboard", { action: "propose", target: { mode: "create_profile", id: "ordered", displayName: "Ordered" },
+      intake: { targetOutcome: "Pass interviews", purpose: "interview", deadlineAt: null, availability: { minutesPerDay: 30, daysPerWeek: 5 },
+        mustCover: topics.map((label) => ({ label, custom: true, capabilities: ["debug", "explain"] })) } });
+    const { goalId } = await call("study_onboard", { action: "confirm", confirmed: true, confirmationToken });
+    scope = { profile: "ordered", goalId };
+    expect((await call("study_status", scope)).goal.topicsInPlan).toEqual(topics);
+    const { state } = await call("study_resume", { ...scope, oneEpisode: true });
+    expect(state.intent).toMatchObject({ conceptId: "zero-to-caching-basics", capabilityId: "explain" });
+  });
+
+  it("names the call that saves the work at each step of a lesson", async () => {
+    expect((await call("study_resume", { ...scope, oneEpisode: true })).nextCall).toContain("study_open");
+    const { attemptId, seq } = await open();
+    await call("study_assist", { ...scope, kind: "teach_first", attemptId, explanation: "Add machines, or a bigger one." });
+    expect((await call("study_resume", { ...scope, oneEpisode: true })).nextCall).toContain("study_respond");
+    const committed = await call("study_respond", { ...scope, action: "commit", attemptId, expectedQuestionSeq: seq, responseText: "My answer." });
+    expect(committed.nextCall).toContain("study_assess");
+    expect(await finishAssess(attemptId)).not.toHaveProperty("nextCall");
+  });
+
+  it("labels only the tools that never change learner data as read-only", () => {
+    expect(runtime.getTools().filter((tool) => tool.annotations?.readOnlyHint).map((tool) => tool.name))
+      .toEqual(["teach_topic", "teach_codebase", "study_status"]);
   });
 });

@@ -322,7 +322,8 @@ function normalizeAreas(areas: readonly IntakeArea[] | undefined): IntakeArea[] 
       ...(capabilities.length > 0 ? { capabilities } : {}),
     });
   }
-  return [...byKey.values()].sort((left, right) => areaSortKey(left).localeCompare(areaSortKey(right)));
+  // Keep the requested order. It is the order the topics are taught in when nothing else decides.
+  return [...byKey.values()];
 }
 
 function normalizeExperience(areas: readonly ExperienceArea[] | undefined): ExperienceArea[] {
@@ -403,11 +404,6 @@ function normalizeClaims(claims: readonly SourceClaim[] | undefined): SourceClai
         ...(claim.experienceDepth ? { experienceDepth: claim.experienceDepth } : {}),
         ...(claim.importance ? { importance: claim.importance } : {}),
       };
-    })
-    .sort((left, right) => {
-      const leftKey = `${left.source}/${left.kind}/${areaSortKey(left.area)}`;
-      const rightKey = `${right.source}/${right.kind}/${areaSortKey(right.area)}`;
-      return leftKey.localeCompare(rightKey);
     });
 }
 
