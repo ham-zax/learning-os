@@ -606,6 +606,20 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     });
   }
 
+  /** Help while a check question is open. The question stays open and the first mark stands. */
+  function helpOnCheck(q: Question, content: string): Result {
+    withProfile(q.profile, (db, _profile, kernel) => {
+      const shown = db.prepare(`SELECT e.objective_id AS id, a.content, e.exposure_type AS type FROM exposure_events e
+        JOIN teaching_artifacts a ON a.id = e.teaching_artifact_id WHERE e.attempt_id = ?`).all(q.attemptId) as { id: string; content: string; type: string }[];
+      if (shown.some((row) => row.type === "explanation_shown" && row.content === content)) return;
+      kernel.recordExposure(q.sessionId, {
+        attemptId: q.attemptId, objectiveIds: [...new Set(shown.filter((row) => row.type === "corrective_feedback_shown").map((row) => row.id))],
+        exposureType: "explanation_shown", sourceRef: "check_help", teachingMaterial: { content },
+      });
+    });
+    return reply(currentLesson(q), true, { how: "Show it once, then wait. The same question is still open, so do not repeat all of it. When they answer, submit their exact words with linkDemonstrated." });
+  }
+
   async function checkAnswer(q: Question, raw: Result, answer?: string): Promise<Result> {
     const pending = store.pending(q.token);
     const verdict = raw.linkDemonstrated;
@@ -873,6 +887,12 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     };
     if (question.purpose === "reconstruction" && input.kind === "answer" && question.savedAnswer !== null) {
       return gapReply(question, need());
+    }
+    if (question.purpose === "reconstruction" && question.savedAnswer === null) {
+      if (input.kind === "answer") {
+        throw new InputError("CHECK_STILL_OPEN", "Before you give the full answer, call submit_answer with the learner's exact words and linkDemonstrated=false. Then save it here.", false, { nextAction: "submit_answer", lessonToken: question.token });
+      }
+      if (["hint", "explanation", "worked_example"].includes(input.kind)) return helpOnCheck(question, need());
     }
     let result: StudyResult;
     switch (input.kind) {

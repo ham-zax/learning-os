@@ -30,6 +30,10 @@ For an unfamiliar practice topic, ask first if two of the last three graded atte
 
 On a check, judge only the missing link. Clarify once in chat if necessary, then submit the learner’s exact words from both messages if relevant. A missing `linkDemonstrated` leaves the words pending. Resume with `next_lesson` and supply only the verdict and token. Use `declined` only for an explicit refusal.
 
+Help given while a check is open is recorded with `save_help`, and the question stays open.
+
+A lesson before a task covers one idea in about 150 words with at most three new terms. A hint points to where to look and never states the cause or fix. The server does not check either.
+
 A miss, including “no idea”, gets `linkDemonstrated: false`. The exchange ends with `gap_still_open`. Record the full walkthrough with `save_help` (kind `answer`) before showing it, then stop without another question. The first answer and mark stand. Session completion ends the exchange, and an attempt-specific marker preserves the gap until a later effective attempt supersedes it in the learner view.
 
 ## Recovery and privacy

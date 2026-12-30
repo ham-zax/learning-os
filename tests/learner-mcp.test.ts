@@ -722,7 +722,7 @@ it("expires recent strength after fifteen days without changing the topic", asyn
     const later = await call("next_lesson");
     expect(later.learnerLevel).toBeUndefined();
     expect(later.teachingDecision.recommendedMove).toBe("offer_worked_example");
-    expect(later.how).toMatch(/teach the basics/i);
+    expect(later.how).toMatch(/teach one idea/i);
   } finally { vi.useRealTimers(); }
 });
 
@@ -759,7 +759,7 @@ it("keeps explicit requests for the basics ahead of recent successes", async () 
   }
   const third = await call("next_lesson");
   expect(third.learnerLevel).toContain("basics");
-  expect(third.how).toContain("Teach the basics");
+  expect(third.how).toContain("Teach one idea");
   expect(third.teachingRules.join(" ")).toContain("analogy");
   expect(third.teachingDecision.recommendedMove).not.toBe("ask_independently");
 });
@@ -809,4 +809,15 @@ it("keeps an earlier independent success in evidence but reports a later gap on 
     expect(goal.doneWithoutHelp ?? []).not.toContain(topic);
     expect(rows("evidence_events").map(x => x.result)).toEqual(["correct", "incorrect"]);
   } finally { vi.useRealTimers(); }
+});
+
+it("records help on an open check and keeps the question and first mark", async () => {
+  const { call, token, rows } = await checkFixture();
+  const help = { lessonToken: token, kind: "explanation", text: "Think of checkout lanes." };
+  for (let i = 0; i < 2; i++) expect(await call("save_help", help)).toMatchObject({ saved: true, phase: "awaiting_check_answer", lessonToken: token });
+  expect(rows("exposure_events").map((row) => row.exposure_type)).toEqual(["corrective_feedback_shown", "explanation_shown"]);
+  expect(await call("save_help", { ...help, kind: "answer" }, true)).toMatchObject({ code: "CHECK_STILL_OPEN", error: expect.stringContaining("submit_answer") });
+  expect((await call("submit_answer", { lessonToken: token, answer: "just tell me", linkDemonstrated: false })).phase).toBe("gap_still_open");
+  expect((await call("save_help", { ...help, kind: "answer" })).show).toBe(help.text);
+  expect(rows("evidence_events").map((row) => row.result)).toEqual(["incorrect"]);
 });

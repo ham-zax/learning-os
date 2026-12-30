@@ -85,11 +85,11 @@ export const NextLessonSchema = z.strictObject({
 
 export const StartLessonSchema = z.strictObject({
   lessonToken,
-  task: text.max(2048).describe("The one question the learner will answer. Ask for a prediction, diagnosis or choice with a reason, not for definitions or labels. Do not state the conclusion in it."),
+  task: text.max(2048).describe("The one question the learner will answer, about one idea. Not two problems at once. Ask for a prediction, diagnosis or choice with a reason, not for definitions or labels. Do not state the conclusion in it."),
   criteria: z.array(z.union([text.max(512), z.strictObject({ text: text.max(512), checksClaims: z.array(text).optional().describe("Only a claimId from activeClaims. Usually omit.") })])).min(1).max(5)
     .describe("What a correct answer must show. Fixed now, and never shown to the learner before they answer."),
   learnerWorksOut: text.max(512).optional().describe("Needed with lesson; write it first. The conclusion the learner must reach alone, which neither lesson nor task states. Private."),
-  lesson: z.string().optional().describe("The exact teaching you will show before the task: the words and ideas they need, one simpler example from a different situation, and when the idea does not help. It must not state learnerWorksOut. Omit if the learner answers unaided."),
+  lesson: z.string().optional().describe("The exact teaching you will show before the task. One idea in about 150 words: at most three new terms, each explained in everyday words, one simpler example from a different situation, and when the idea does not help. Other parts of the topic wait for later. It must not state learnerWorksOut. Omit if the learner answers unaided."),
   context: text.max(4096).optional().describe("Code or facts shown with the task."),
   taskFamily: text.max(128).optional().describe("Short stable name for this kind of task. Reuse it for rewordings."),
   whatChanged: text.max(1024).optional().describe("For a transfer task: what differs from earlier ones."),
@@ -124,15 +124,15 @@ export const SubmitAnswerSchema = z.strictObject({
   followUp: FollowUpSchema.optional().describe("Keep the lesson open and ask this next, instead of marking."),
   partsDone: z.enum(["all", "stopped_early"]).optional().describe("Only for a task split into parts."),
   declined: z.boolean().optional().describe("The learner refused the check question."),
-  linkDemonstrated: z.boolean().optional().describe("Required for check answers. Did they explain the missing link? False for a miss, acknowledgment or 'no idea'."),
+  linkDemonstrated: z.boolean().optional().describe("Required for check answers. Did they explain the missing link? False for a miss, acknowledgment, 'no idea' or 'just tell me'."),
   correctMark: text.optional().describe("Reason an earlier mark was wrong. Send with the new assessment."),
 });
 
 export const SaveHelpSchema = z.strictObject({
   kind: z.enum(["hint", "explanation", "worked_example", "answer", "smaller_question", "prepared_example", "revision_note"]),
   lessonToken: lessonToken.optional().describe("Open lesson or missed check. Optional for revision_note."),
-  text: text.max(16384).optional().describe("Exactly what you will show."),
-  hintLevel: z.number().int().min(1).max(5).optional().describe("1 a nudge, 5 nearly the answer."),
+  text: text.max(16384).optional().describe("Exactly what you will show. A hint says where to look or asks one small question. It never says what goes wrong, why, or how to fix it."),
+  hintLevel: z.number().int().min(1).max(5).optional().describe("1 a nudge, 2 narrows it to one part."),
   learnerAsked: text.optional().describe("The learner's own request."),
   criterion: count.optional().describe("For smaller_question: the criterion number it covers."),
   exampleId: text.optional().describe("For prepared_example: a packId from the lesson."),

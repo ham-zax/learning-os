@@ -72,7 +72,7 @@ export function opening(db: Database.Database, state: TrackedSessionState, now =
   return { stillUnclear, whyNow, strong, basics };
 }
 
-export const checkGuidance = "Show the correction and ask the saved question verbatim. If unclear, clarify once in chat first. Submit their exact words (both messages if relevant) with linkDemonstrated true only if they explained the missing link, false for a miss, 'ok' or 'no idea'. No new mark. Use declined only for refusal. On pause, stop.";
+export const checkGuidance = "Show the correction and ask the saved question verbatim. If unclear, clarify once in chat first. Submit their exact words (both messages if relevant) with linkDemonstrated true only if they explained the missing link, false for a miss, 'ok', 'no idea' or 'just tell me'. If they are confused or want a hint, save_help kind=explanation or hint, then wait. No new mark. Use declined only for refusal. On pause, stop.";
 
 export function lessonGuidance(
   state: TrackedSessionState, info: ReturnType<typeof opening>, decision: TeachingDecision | undefined,
@@ -120,7 +120,7 @@ export function lessonGuidance(
       const save = starting ? "start_lesson with lesson and learnerWorksOut" : "save_help with kind=worked_example";
       const familiar = starting ? "call start_lesson without lesson" : "ask the saved question";
       const start = info.basics ? "Teach" : `If familiarity is unknown, ask once and wait. If familiar, ${familiar}. If new or rusty, teach`;
-      how = `${start} the basics with one simpler example before the task, and define each new term. Call ${save} before teaching. Leave the decisive step open.`;
+      how = `${start} one idea before the task: about 150 words, at most three new terms, one simpler example. Leave the rest of the topic for later. Call ${save} before teaching. Leave the decisive step open.`;
       if (info.basics) rules.push(explain);
     }
   }
