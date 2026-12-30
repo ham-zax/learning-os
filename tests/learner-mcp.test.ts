@@ -582,6 +582,89 @@ async function checkFixture() {
   return { ...source, token: check.lessonToken };
 }
 
+const planOf = async (call: ReturnType<typeof client>, topics = ["Owl hearing", "Owl flight", "Owl sleep"]) => {
+  const { planToken } = await call("plan", { learner: "Ada", topic: "Owls", topics, goal: "Owls", minutesPerDay: 30 });
+  await call("confirm_plan", { planToken, learnerApproved: true });
+};
+const right = { result: "correct", metCriteria: [1], reason: "Fits." };
+
+it("changes a plan only after approval, keeps past work and refuses an old approval", async () => {
+  const { call } = await fixture();
+  await planOf(call);
+  const change = (args: object, error = false) => call("plan", { change: args }, error);
+  const confirm = (draft: { planToken: string }, error = false) => call("confirm_plan", { planToken: draft.planToken, learnerApproved: true }, error);
+  const goal = async () => (await call("progress")).goal;
+  const next = await call("next_lesson");
+  await call("start_lesson", { lessonToken: next.lessonToken, task: "Why do owls turn their heads?", criteria: ["x"] });
+  const [open] = (await goal()).inProgress;
+  const draft = await change({ remove: [open], minutesPerDay: 15, deadline: "2199-06-01" });
+  expect(draft).toMatchObject({ saved: false, removes: [open], minutesPerDay: { from: 30, to: 15 }, deadline: { from: "none", to: "2199-06-01" } });
+  expect(draft.daysPerWeek).toBeUndefined();
+  expect(await goal()).toMatchObject({ minutesPerDay: 30, topicsInPlan: expect.arrayContaining([open]) });
+  await confirm(draft);
+  await confirm(draft); // A lost response is safe to repeat.
+  expect((await goal()).topicsInPlan).not.toContain(open);
+  expect(await goal()).toMatchObject({ minutesPerDay: 15 });
+  expect((await call("next_lesson")).phase).toBe("ready_to_start"); // The unanswered lesson on it no longer comes back.
+  await confirm(await change({ putBack: [open] }));
+  expect((await goal()).topicsInPlan).toContain(open);
+  expect((await confirm(draft, true)).code).toBe("PLAN_CHANGED");
+  expect((await goal()).topicsInPlan).toContain(open);
+  // The same holds for a lesson the learner had already paused.
+  const again = await call("next_lesson");
+  const started = await call("start_lesson", { lessonToken: again.lessonToken, task: "Why else?", criteria: ["x"] });
+  await call("next_lesson", { setAside: { lessonToken: started.lessonToken, how: "pause" } });
+  const [paused] = (await goal()).inProgress;
+  await confirm(await change({ remove: [paused] }));
+  expect((await call("next_lesson")).phase).toBe("ready_to_start");
+});
+
+it("says why a plan change was refused instead of returning a draft that ignores it", async () => {
+  const { call } = await fixture();
+  await planOf(call);
+  const refused = (args: object) => call("plan", args, true);
+  expect(await refused({ change: { remove: ["Foxes"] } })).toMatchObject({ code: "TOPIC_NOT_IN_PLAN", details: { topics: ["Owl hearing", "Owl flight", "Owl sleep"] } });
+  expect((await refused({ change: { remove: ["Owl hearing", "Owl flight", "Owl sleep"] } })).code).toBe("EMPTY_PLAN");
+  expect(JSON.stringify(await refused({ change: { deadline: "2020-01-01" } }))).toContain("already passed");
+  expect((await refused({ change: { minutesPerDay: 10 }, topics: ["Owl diet"] })).code).toBe("CHANGE_PLAN_FIELDS");
+  const add = { topic: "Owls", topics: ["Owl diet"], addToGoal: "Preparation: Owls" };
+  expect(JSON.stringify(await refused({ ...add, skip: ["Owl flight"] }))).toContain("change and remove");
+  expect(JSON.stringify(await refused({ ...add, minutesPerDay: 10 }))).toContain("call plan with change");
+  expect(JSON.stringify(await refused({}))).toContain("Give topic");
+  expect((await call("plan", { change: { minutesPerDay: 30 } })).status).toBe("no_change");
+});
+
+it("keeps the pages a lesson was taught from, and varies the question after a right answer", async () => {
+  const { call } = await fixture();
+  await planOf(call, ["Owl hearing"]);
+  const url = "https://docs.example.com/owls";
+  const first = await call("next_lesson");
+  expect(first.sourceNote).toContain("official documentation");
+  expect(first.savedSources).toBeUndefined();
+  expect(first.questionStyle).toBeUndefined();
+  await call("start_lesson", { lessonToken: first.lessonToken, task: "Why?", criteria: ["x"], sources: ["not a link"] }, true);
+  const started = await call("start_lesson", { lessonToken: first.lessonToken, task: "Why?", criteria: ["x"], sources: [url, url] });
+  expect(started.sourcesSaved).toBe(true);
+  await call("submit_answer", { lessonToken: started.lessonToken, answer: "Because.", assessment: right });
+  expect((await call("teach", { question: "How do owls hear?", topic: "Owl hearing" })).savedSources).toMatchObject([{ url }]);
+  const later = await call("next_lesson", { mode: "practice" });
+  expect(later.phase).toBe("ready_to_start");
+  expect(later.savedSources).toMatchObject([{ url }]);
+  expect(later.questionStyle).toContain("different kind of question");
+  expect((await call("next_lesson", { mode: "mock" })).questionStyle).toBeUndefined();
+});
+
+it("backs up a store that holds an unfinished file from a crash, but no other stranger", async () => {
+  const dataDir = temp();
+  const { call, stop } = await fixture({}, dataDir);
+  await planOf(call);
+  await stop();
+  writeFileSync(join(dataDir, "learner", `${"a".repeat(64)}.${"b".repeat(24)}`), "", { mode: 0o600 });
+  await expect(backupLearnerStore(join(temp(), "copy"), { dataDir })).resolves.toBeTruthy();
+  writeFileSync(join(dataDir, "learner", "stranger"), "", { mode: 0o600 });
+  await expect(backupLearnerStore(join(temp(), "copy"), { dataDir })).rejects.toThrow("Unexpected file");
+});
+
 it("recovers only the missing check verdict and preserves the gap across replay and backup", async () => {
   const { call, token, restart, dataDir, rows, stop } = await checkFixture();
   const words = "  Still splitting one request.\n";

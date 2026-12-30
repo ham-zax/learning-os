@@ -37,7 +37,7 @@ export const ProgressSchema = z.strictObject({
 });
 
 export const PlanSchema = z.strictObject({
-  topic: text.max(200).describe("What to learn, as the learner said it."),
+  topic: text.max(200).optional().describe("What to learn, as the learner said it. Omit only with change."),
   topics: z.array(text.max(200)).max(20).optional().describe("The topics to teach, first to last. Omit at first; the reply offers choices from the library or their own questions. For any other broad subject, list a few small topics yourself."),
   goal: text.max(500).optional().describe("Why, in the learner's words."),
   minutesPerDay: z.number().min(1).max(1440).optional(),
@@ -49,6 +49,14 @@ export const PlanSchema = z.strictObject({
   skip: z.array(text).optional(),
   purpose: z.enum(["interview", "role_readiness", "long_term_mastery"]).optional(),
   addToGoal: text.optional().describe("Add the topics to this existing goal instead of making a new one."),
+  change: z.strictObject({
+    goal: text.optional().describe("The plan to change. Omit for the current one."),
+    remove: z.array(text).max(20).optional().describe("Topics to take out. Past answers stay saved."),
+    putBack: z.array(text).max(20).optional().describe("Topics removed earlier."),
+    minutesPerDay: z.number().int().min(1).max(1440).optional(),
+    daysPerWeek: z.number().int().min(1).max(7).optional(),
+    deadline: text.optional().describe("YYYY-MM-DD, or none."),
+  }).optional().describe("Change an existing plan. Send it alone. Use addToGoal for new topics."),
   learner: text.max(64).optional().describe("Omit for the current learner. A new name creates a new profile."),
   code: z.strictObject({
     repo: text, path: text, startLine: count.optional(), endLine: count.optional(),
@@ -91,6 +99,7 @@ export const StartLessonSchema = z.strictObject({
   learnerWorksOut: text.max(512).optional().describe("Needed with lesson; write it first. The conclusion the learner must reach alone, which neither lesson nor task states. Private."),
   lesson: z.string().optional().describe("The exact teaching you will show before the task. Teach what this question needs, at their level: explain each new term when it first appears, and leave out every related term the question can be answered without. Give one simpler example from a different situation, and say when the idea does not help. Skip basics they know. If they ask for more, go as deep as they want. It must not state learnerWorksOut. Omit if the learner answers unaided."),
   context: text.max(4096).optional().describe("Code or facts shown with the task."),
+  sources: z.array(z.url({ protocol: /^https$/u }).max(500)).max(5).optional().describe("Web pages you opened in this chat and taught from. Never a link from memory. Saved for later lessons on this topic."),
   taskFamily: text.max(128).optional().describe("Short stable name for this kind of task. Reuse it for rewordings."),
   whatChanged: text.max(1024).optional().describe("For a transfer task: what differs from earlier ones."),
 });
@@ -158,7 +167,7 @@ export const LEARNER_INSTRUCTIONS = `You are a teacher using Learning OS. It rem
 
 - A question ("what is", "how", "why"): call \`teach\` before you answer. It remembers what they asked about, which shows interest, not knowledge. Answer first. Then pass on an offer from the reply, once and in one sentence.
 - "Where was I?", "how am I doing?": \`progress\`.
-- A plan or course: \`plan\`, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
+- A plan or course, or a change to one (topics, time, deadline): \`plan\`, show it in plain words, wait for a clear yes, then \`confirm_plan\`.
 - "Continue", "start", "next": \`next_lesson\`. Then \`start_lesson\` before you teach, and \`submit_answer\` when they answer.
 - Help during a lesson: save_help before display. For "just tell me", save kind=answer, explain and stop. No coaching during interviews or mocks.
 
@@ -179,8 +188,8 @@ export function buildLearnerToolCatalog(repos: readonly string[] = []): McpToolD
   return [
     tool("teach", `Call first for any question about any subject or code. Returns course material and how to teach it. Remembers the question, never as proof of learning.${repos.length ? ` Repositories: ${repos.join(", ")}.` : ""}`),
     tool("progress", "Show where the learner is: goals, last answer, unfinished work, what is next, notes.", true),
-    tool("plan", "Draft a learning plan. topic alone is enough. Nothing starts until confirm_plan."),
-    tool("confirm_plan", "Start the exact plan the learner approved."),
+    tool("plan", "Draft a learning plan, or a change to one. topic alone is enough for a new plan. Nothing changes until confirm_plan."),
+    tool("confirm_plan", "Save the exact plan or change the learner approved."),
     tool("next_lesson", "Continue the unfinished lesson, or get the next one and its material."),
     tool("start_lesson", "Save the lesson, its question and marking criteria. Call before you teach or show the question."),
     tool("submit_answer", "Save the learner's answer, your marking and any correction. The answer is saved even if the marking is rejected."),

@@ -862,7 +862,8 @@ function learnerFiles(root: string, destination?: string): string | undefined {
   requireDirectory(source);
   const target = destination && join(destination, "learner");
   if (target) mkdirSync(target, { mode: 0o700 });
-  const names = readdirSync(source).sort();
+  // A crash while publishing a file can leave its unfinished copy behind. It was never acknowledged, so leave it out.
+  const names = readdirSync(source).filter(name => !/^(?:key|(?:pending-)?[0-9a-f]{64})\.[0-9a-f]{24}$/u.test(name)).sort();
   if (!names.includes("key")) throw new Error("Missing learner store key.");
   const checksums = names.map(name => {
     if (!/^(?:key|(?:pending-)?[0-9a-f]{64}|trail(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.jsonl)$/u.test(name)) throw new Error("Unexpected file in learner directory.");

@@ -54,6 +54,13 @@ A miss, including “no idea”, gets `linkDemonstrated: false`. The exchange en
 - **Lessons:** `next_lesson` returns their earlier questions on that topic.
 - **Control:** `progress` with show explored lists them. `next_lesson` preferences `rememberQuestions` turns remembering off or on, and `forgetQuestions` deletes one subject or all. Both work before a plan exists. It is on by default.
 
+## Changing a plan, sources and varied questions
+
+- **Change:** `plan` with `change` takes topics out, puts them back, or changes minutes, days or the deadline. The learner sees what changes and approves it with `confirm_plan`. Past answers stay. An unanswered question on a removed topic is closed without a mark. An approval made before a later change is refused, so a repeated call cannot undo newer work. `addToGoal` only adds topics and refuses other fields.
+- **Sources:** when a topic has no course notes, the reply asks the teacher to open the official documentation if it can browse. `start_lesson` takes the pages in `sources`, and later lessons and side questions on that topic return the latest five with their dates. The server stores the links and never opens them. It cannot check that the teacher read them.
+- **Varied questions:** topics outside the library record one skill, explaining. After a right answer, `questionStyle` asks for a different kind of question each time: a small task, a mistake to find, a choice, or a changed condition. The recorded skill stays the same. Interviews and mocks are unaffected.
+- **Backups:** an unfinished file left by a crash in `learner/` is skipped. Any other unknown file still stops the backup.
+
 `teach` is therefore no longer labelled read-only, so a client may ask before calling it. Questions are stored in `learner/trail-<learner>.jsonl`, or `learner/trail.jsonl` before the first learner exists; the first learner inherits that file. Nothing is saved when several learners exist and none is selected. Backups include these files. A release from before this feature refuses to back up a store that has them. Only the learner catalog does this. Matching compares words, so a synonym counts as a new topic.
 
 ## Teaching before a task

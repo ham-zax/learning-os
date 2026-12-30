@@ -51,25 +51,42 @@ function askFirst(db: Database.Database, goalId: string, now: number) {
   return new Set(recent.filter(row => row.independent).map(row => row.topic)).size >= 2;
 }
 
+const styles = [
+  "Give a small real task and ask what they would do and why.",
+  "Show something with a mistake in it, and ask what goes wrong and why. Do not say that this is the mistake you mean.",
+  "Offer two reasonable choices for a new situation, and ask which fits and what it costs.",
+  "Change one condition, and ask what happens now and why.",
+];
+// "Explain" is the only skill recorded for a topic outside the library. Without
+// this, the learner is asked to explain the same idea at every return.
+function nextStyle(db: Database.Database, intent: { objectiveId: string; capabilityId: string }) {
+  if (intent.capabilityId !== "explain") return;
+  const graded = getEffectiveEvidenceEventsByObjective(db, intent.objectiveId).filter(event => event.attempt_id !== null && event.result !== "ungradable");
+  if (graded.at(-1)?.result !== "correct") return;
+  const right = graded.filter(event => event.result === "correct").length;
+  return `They got this right before, so ask a different kind of question about it. ${styles[(right - 1) % styles.length]}`;
+}
+
 export function opening(db: Database.Database, state: TrackedSessionState, now = Date.now()) {
   if (state.phase !== "recommendation" && state.phase !== "awaiting_response") return {};
   // The shared reason would say they learned it. The answer itself stays out of an unaided check.
   const open = state.phase === "recommendation" ? latestGap(db, state.intent.objectiveId) : undefined;
   const whyNow = open && `${open.topic} was still unclear last time. A new question shows whether it makes sense now.`;
   const context = state.phase === "recommendation" ? state.intent.deliveryContext : state.deliveryContext;
+  const questionStyle = state.phase === "recommendation" && context !== "interview" && context !== "mock" ? nextStyle(db, state.intent) : undefined;
   if (context === "interview" || context === "mock" || context === "review" ||
       state.pedagogy?.stage === "transfer" || (state.phase === "recommendation" && state.intent.reasonKind === "due_retrieval")) {
-    return { protectedTask: true, whyNow };
+    return { protectedTask: true, whyNow, questionStyle };
   }
   if (state.phase === "awaiting_response" && (state.hasAssistance || state.answeredSubquestions.length || state.currentQuestion?.chunking === "atomic")) return {};
   const id = state.phase === "recommendation" ? state.intent.objectiveId : objectiveOfAttempt(db, state.attemptId);
   if (!id) return {};
   const stillUnclear = latestGap(db, id);
-  if (state.pedagogy?.stage !== "worked_example") return { stillUnclear, whyNow };
+  if (state.pedagogy?.stage !== "worked_example") return { stillUnclear, whyNow, questionStyle };
   const basics = statedLevelHint(db, state.goalId, id);
   const strong = !basics && context === "practice" && !getEffectiveEvidenceEventsByObjective(db, id).length &&
     askFirst(db, state.goalId, now);
-  return { stillUnclear, whyNow, strong, basics };
+  return { stillUnclear, whyNow, strong, basics, questionStyle };
 }
 
 export const checkGuidance = "Show the correction and ask the saved question verbatim. If unclear, clarify once in chat first. Submit their exact words (both messages if relevant) with linkDemonstrated true only if they explained the missing link, false for a miss, 'ok', 'no idea' or 'just tell me'. If they are confused or want a hint, save_help kind=explanation or hint, then wait. No new mark. Use declined only for refusal. On pause, stop.";

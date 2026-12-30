@@ -7,6 +7,7 @@
  */
 import { deriveTeachingDecision, type TeachingDecision } from "../teacher-decision.js";
 import { checkGuidance, explain, hasGap, lessonGuidance, oneOffRule, opening, verdictOnly, withOpenGaps } from "./teaching.js";
+import { InputError } from "./input-error.js";
 import { privateStore } from "./private-store.js";
 import type Database from "better-sqlite3";
 import type { z } from "zod";
@@ -26,8 +27,8 @@ import {
 import { getTeachingContractSlice } from "../teacher-guidance.js";
 import { createPlanning } from "./planning.js";
 import { compareTopic, createTrail } from "./trail.js";
+import { noCourseNotes, saveSources, sourcesOf } from "./sources.js";
 
-class InputError extends OperationError {}
 type Result = Record<string, unknown>;
 type Args<Name extends LearnerToolName> = z.infer<(typeof LEARNER_TOOL_SCHEMAS)[Name]>;
 type StudyResult = Result & { state?: TrackedSessionState | null; receipt?: Result };
@@ -131,7 +132,7 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
   const trail = createTrail(dataDir, store);
   const study = (tool: string, args: Result): Promise<StudyResult> =>
     options.study(tool, Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined)));
-  const planning = createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId: (profile, goal) => goalFor(profile, goal), store, trail });
+  const planning = createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId: (profile, goal) => goalFor(profile, goal), store, trail, withProfile });
 
   // ---- Which learner, goal and question -------------------------------------------------------
 
@@ -251,6 +252,10 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     const { goal, info } = withProfile(state.profile, db => ({
       goal: getGoal(db, state.goalId)?.name ?? null, info: opening(db, state),
     }));
+    // Course notes and the learner's own code already say what to teach from.
+    const own = state.phase === "recommendation" && !result.topicNotes && !result.goalCode
+      ? withProfile(state.profile, db => ({ sources: sourcesOf(db, state.intent.conceptId), note: noCourseNotes }))
+      : { sources: [], note: null };
     const held = state.phase === "reconstruction" && lessonToken ? store.pending(lessonToken) : null;
     const { how, rules, move: decision, level } = lessonGuidance(state, info,
       (result.teachingDecision as TeachingDecision | undefined) ?? deriveTeachingDecision(state),
@@ -292,6 +297,9 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       ...(criteria.length ? { criteria: criteria.map((item, index) => ({ number: index + 1, text: item.description, ...(unmet.has(item.id) ? { met: false } : {}) })) } : {}),
       ...(skills.length > 1 ? { skills } : {}),
       ...reported,
+      ...(info.questionStyle ? { questionStyle: info.questionStyle } : {}),
+      ...(own.sources.length ? { savedSources: own.sources } : {}),
+      ...(own.note ? { sourceNote: own.note } : {}),
       ...(rules.length ? { teachingRules: guidance(rules) } : {}),
       ...(teachingDecision ? { teachingDecision } : {}),
       ...(details ? { details } : {}),
@@ -315,11 +323,11 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
           const match = concept && compareTopic(concept.title, topic, partOf);
           if (match === "same") {
             const link = findLearningGoal(db, profile, { topicId: concept!.topic_id, conceptId: concept!.id }, new Date().toISOString());
-            if (link) return { link, near: [] };
+            if (link) return { link, near: [], sources: sourcesOf(db, concept!.id) };
           } else if (match === "near") near.push({ goal: goal.name, topic: concept!.title });
         }
       }
-      return { link: null, near };
+      return { link: null, near, sources: [] };
     });
   }
 
@@ -370,8 +378,9 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
     }
     const profile = learnerId();
     if (answersNow && !result.learningGoal && profile !== null) {
-      const { link } = inPlan(profile, topic, partOf);
+      const { link, sources } = inPlan(profile, topic, partOf);
       if (link) {
+        if (sources.length) result.savedSources = sources;
         result.learningGoal = link;
         if (Array.isArray(result.teachingDirective)) result.teachingDirective.push(...getTeachingContractSlice("adhoc_learning_goal").map(inLearnerTerms));
       }
@@ -543,6 +552,11 @@ export function createLearnerTools(options: LearnerToolsOptions): LearnerTools {
       return reply(opened, false, { questionSaved: true, lessonSaved: false, savedQuestion: opened.receipt?.publicPrompt, note: "This lesson was already started with the question shown here. Your new task was not saved. Use the saved question.", taskSaved: false });
     }
     const extra: Result = { questionSaved: true, lessonSaved: false, savedQuestion: opened.receipt?.publicPrompt };
+    if (input.sources?.length && state && "attemptId" in state && state.attemptId !== null) {
+      const { profile, attemptId } = state;
+      withProfile(profile, db => saveSources(db, attemptId, input.sources!));
+      extra.sourcesSaved = true;
+    }
     if (input.lesson !== undefined && state && "attemptId" in state) {
       const previous = withProfile(state.profile, db => db.prepare(
         "SELECT a.content FROM exposure_events e JOIN teaching_artifacts a ON e.teaching_artifact_id = a.id WHERE e.attempt_id = ? ORDER BY e.seq LIMIT 1"

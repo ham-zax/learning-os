@@ -5,7 +5,9 @@ import { listProfiles } from "../profile/index.js";
 import type { ConfirmPlanSchema, PlanSchema } from "./catalog.js";
 import type { privateStore } from "./private-store.js";
 import type { createTrail } from "./trail.js";
-import { OperationError } from "../errors.js";
+import { InputError } from "./input-error.js";
+import type Database from "better-sqlite3";
+import { applyChange, loose, proposeChange, type PlanChange } from "./change-plan.js";
 
 type Result = Record<string, unknown>;
 type Planning = {
@@ -13,9 +15,10 @@ type Planning = {
   knowledgeRoot: string;
   study(tool: string, args: Result): Promise<Result>;
   learnerId(name?: string): string | null;
-  goalId(profile: string, name: string): string;
+  goalId(profile: string, name?: string): string;
   store: ReturnType<typeof privateStore>;
   trail: ReturnType<typeof createTrail>;
+  withProfile<T>(profile: string, action: (db: Database.Database) => T): T;
 };
 const key = (name: string) => name.toLowerCase().trim().replace(/[-_ ]+/gu, " ");
 const broad = new Map([
@@ -41,11 +44,38 @@ function ordered(proposal: OnboardingProposal, custom: {coverageKey: string; con
   return topics;
 }
 
-export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId, store, trail }: Planning) {
+export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId, store, trail, withProfile }: Planning) {
   const instructions = { saved: false, nextAction: "confirm_plan",
     how: "Show this plan and its defaults. Wait for explicit approval before confirm_plan. If anything changes, call plan again." };
+  function change(input: z.infer<typeof PlanSchema>, profile: string | null): Result {
+    if (Object.keys(input).some(field => !["change", "learner", "topic"].includes(field))) {
+      throw new InputError("CHANGE_PLAN_FIELDS", "Send change alone. To add topics, call plan again with addToGoal afterwards.");
+    }
+    if (!profile) return { saved: false, nextAction: "plan", how: "Choose an existing learner first.", learners: listProfiles({ dataDir }).map(p => p.id) };
+    const goal = goalId(profile, input.change!.goal);
+    const result = withProfile(profile, db => proposeChange(db, profile, goal, input.change!));
+    if ("unchanged" in result) return { saved: false, status: "no_change", topics: result.topics, nextAction: "wait_for_learner", how: "The plan is already like that. Ask what they want to change." };
+    return { ...instructions, how: "Show what changes. Wait for explicit approval before confirm_plan.", status: "change_ready",
+      planToken: store.draft({ tool: "change", args: result.draft }), learner: profile, ...result.preview };
+  }
+
+  async function saveChange(draft: PlanChange): Promise<Result> {
+    const { profile, goalId: goal } = draft;
+    const { done, focus, attempts } = withProfile(profile, db => loose(db, draft));
+    if (!done) {
+      if (focus) await study("study_settings", { profile, goalId: goal, clearFocus: true });
+      for (const attemptId of attempts) await study("study_lifecycle", { profile, goalId: goal, attemptId, action: "abandon" });
+      withProfile(profile, db => applyChange(db, draft));
+    }
+    return { saved: true, status: "changed", learner: profile, goal, nextAction: "wait_for_learner",
+      how: "Confirm the change in one sentence. Call next_lesson only if they want to go on." };
+  }
+
   async function plan(input: z.infer<typeof PlanSchema>): Promise<Result> {
     const profile = learnerId(input.learner);
+    if (input.change) return change(input, profile);
+    const topic = input.topic;
+    if (!topic) throw new InputError("INVALID_ARGUMENT", "Give topic for a new plan, or change for an existing one.");
     const existingLearners = listProfiles({ dataDir }).map(p => p.displayName);
     const selection = profile ? { createsLearner: false } : {
       createsLearner: true, existingLearners,
@@ -57,10 +87,10 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
     const extendGoalId = input.addToGoal && profile ? goalId(profile, input.addToGoal) : undefined;
     if (input.code) {
       if (Object.keys(input).some(field => !["code", "learner", "topic", "addToGoal"].includes(field))) {
-        throw new OperationError("CODE_PLAN_FIELDS", "Use only topic, code, learner and addToGoal for a code plan.");
+        throw new InputError("CODE_PLAN_FIELDS", "Use only topic, code, learner and addToGoal for a code plan.");
       }
       const { alreadySawFix, ...source } = input.code;
-      const args = { ...source, profile, goalId: extendGoalId, title: input.topic, watchedFix: alreadySawFix ?? false };
+      const args = { ...source, profile, goalId: extendGoalId, title: topic, watchedFix: alreadySawFix ?? false };
       const { confirmationToken, confirmationGuidance: _, ...preview } = await study("study_capture", { action: "propose", ...args });
       const planToken = store.draft({ tool: "study_capture", args: { ...args, confirmationToken } });
       return { ...preview, ...instructions, planToken, defaults: { watchedFix: args.watchedFix, learner: profile } };
@@ -74,7 +104,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       const c = matches.length === 1 ? matches[0] : undefined;
       return c ? { label: c.title, topicId: c.topicId, conceptId: c.conceptId } : { label, custom: true };
     };
-    const name = key(input.topic);
+    const name = key(topic);
     if (!name || input.topics?.length === 0) return {
       saved: false, status: "needs_topics", nextAction: "plan", how: "Choose at least one topic.",
     };
@@ -83,7 +113,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
     const likely = concepts.filter(c => terms.some(term => term.length >= 3 &&
       key(c.title).split(" ").some(word => word === term || word === term + "ing"))).map(c => c.title);
     const choices = broad.get(subject) ?? catalog.find(t => key(t.topicName) === subject)?.concepts.map(c => c.title)
-      ?? ("custom" in match(input.topic) || subject !== name ? likely : undefined);
+      ?? ("custom" in match(topic) || subject !== name ? likely : undefined);
     if (!input.topics && choices?.length) return {
       ...selection, saved: false, status: "choose_topics", choices, nextAction: "plan",
       how: "Ask which topics to include, then repeat plan with topics and the original details.",
@@ -96,7 +126,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
         how: "These come from the learner's own questions. Draft a short list of small topics, first to last: what the subject needs first, then what they asked about. Include a nearby topic only where the subject needs it, and add important parts they have not met. Asking is not knowing, so skip nothing. Then repeat plan with topics and the original details.",
       };
     }
-    const areas = (input.topics ?? [input.topic]).map(match);
+    const areas = (input.topics ?? [topic]).map(match);
     const defaults: Result = {};
     const value = <T>(field: string, actual: T | undefined, fallback: T) => actual ?? (defaults[field] = fallback);
     const target = profile ? { mode: "existing_profile", profileId: profile }
@@ -104,10 +134,11 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
     if (!input.learner) defaults.learner = profile ?? "Learner";
     if (!input.level) defaults.level = "unknown";
     if (extendGoalId && [input.goal,input.minutesPerDay,input.daysPerWeek,input.purpose,input.deadline].some(x => x !== undefined))
-      throw new OperationError("INHERITED_GOAL", "An extension uses the existing goal and schedule.");
+      throw new InputError("INHERITED_GOAL", "addToGoal only adds topics. To change the time or deadline, call plan with change.");
+    if (extendGoalId && input.skip) throw new InputError("INHERITED_GOAL", "addToGoal only adds topics. To take a topic out, call plan with change and remove.");
     const intake = {
       ...(extendGoalId ? {} : {
-        targetOutcome: value("goal", input.goal, input.topic),
+        targetOutcome: value("goal", input.goal, topic),
         purpose: value("purpose", input.purpose, "long_term_mastery"),
         deadlineAt: value("deadline", input.deadline, null),
         availability: { minutesPerDay: value("minutesPerDay", input.minutesPerDay, 30), daysPerWeek: value("daysPerWeek", input.daysPerWeek, 5) },
@@ -115,7 +146,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
       mustCover: areas, strengths: input.strongIn?.map(match), weakAreas: input.weakIn?.map(match), exclusions: input.skip?.map(match),
       existingExperience: input.level && areas.map(a => ({ ...a, depth: ({ new: "none", rusty: "none", some: "working", strong: "deep" } as const)[input.level!] })),
     };
-    const args = { target, intake, topic: input.topic, extendGoalId };
+    const args = { target, intake, topic, extendGoalId };
     const result = await study("study_onboard", { action: "propose", ...args });
     const proposal = result.proposal as OnboardingProposal;
     const topics = ordered(proposal, result.missingConcepts as Parameters<typeof ordered>[1]);
@@ -132,6 +163,7 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
 
   async function confirm({ planToken }: z.infer<typeof ConfirmPlanSchema>) {
     const { tool, args } = store.approved(planToken);
+    if (tool === "change") return saveChange(args as unknown as PlanChange);
     const result = await study(tool, { ...args, action: "confirm", confirmed: true });
     trail.adopt((result.profile as {id?: string})?.id ?? null);
     return { saved: true, status: result.status, learner: (result.profile as {id?: string})?.id ?? result.profile,
