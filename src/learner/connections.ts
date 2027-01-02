@@ -19,9 +19,13 @@ const planName = (s: string) => key(s.replace(/^Preparation: /iu, ""));
 const invalid = (message: string): never => { throw new InputError("INVALID_CONNECTION", message); };
 
 // Match only active lessons in this profile. A removed topic loses its links until it returns.
-function inventory(db: Database.Database): Node[] {
+type Membership = { goalId: string; removed: string[] };
+function inventory(db: Database.Database, preview?: Membership): Node[] {
   return listGoals(db).flatMap(goal => {
-    const ids = new Set(getGoalObjectives(db, goal.id).map(row => getLearningObjective(db, row.objective_id)?.concept_id));
+    const links = preview?.goalId === goal.id
+      ? getGoalObjectives(db, goal.id, { includeInactive: true }).filter(row => !preview.removed.includes(row.objective_id))
+      : getGoalObjectives(db, goal.id);
+    const ids = new Set(links.map(row => getLearningObjective(db, row.objective_id)?.concept_id));
     return [...ids].flatMap(id => {
       const c = id && getConcept(db, id);
       return c ? [{ goal: goal.id, plan: goal.name, id: c.id, name: c.title, needs: c.prerequisites }] : [];
@@ -34,33 +38,57 @@ export function savedConnections(db: Database.Database): Edge[] {
   return rows.map(row => JSON.parse(String(row)) as Edge);
 }
 
+const vertex = (goal: string, id: string) => JSON.stringify([goal, id]);
+
 function validate(nodes: Node[], library: CatalogConcept[], saved: Edge[], proposed: Edge[]) {
   const catalog = new Map(library.map(c => [c.conceptId, [...c.prerequisites, ...(c.buildsOn ?? [])]]));
-  const parents = new Map(nodes.map(n => [n.id, new Set([...n.needs, ...(catalog.get(n.id) ?? [])])]));
-  const active = (goal: string, id: string) => nodes.some(n => n.goal === goal && n.id === id);
+  const parents = new Map<string, Set<string>>();
+  for (const n of nodes) {
+    const id = vertex(n.goal, n.id);
+    const needs = parents.get(id) ?? new Set<string>();
+    for (const parent of [...n.needs, ...(catalog.get(n.id) ?? [])]) needs.add(vertex(n.goal, parent));
+    parents.set(id, needs);
+  }
+  const active = (goal: string, id: string) => parents.has(vertex(goal, id));
   for (const edge of saved) {
     if (edge.kind !== "related" && active(edge.goal, edge.from) && active(edge.otherGoal, edge.to)) {
-      parents.get(edge.from)!.add(edge.to);
+      parents.get(vertex(edge.goal, edge.from))!.add(vertex(edge.otherGoal, edge.to));
     }
   }
   for (const { goal, from, kind, otherGoal, to } of proposed) {
     if (!active(goal, from) || !active(otherGoal, to)) invalid("A topic has left the plan. Draft the connections again.");
-    if (from === to) invalid("A lesson cannot link to itself.");
+    const source = vertex(goal, from);
+    const target = vertex(otherGoal, to);
+    if (source === target) invalid("A lesson cannot link to itself.");
     const previous = saved.find(e => (e.goal === goal && e.from === from && e.otherGoal === otherGoal && e.to === to)
       || (e.goal === otherGoal && e.from === to && e.otherGoal === goal && e.to === from));
     if (previous && previous.kind !== kind) invalid("The plan already has a different connection for these two topics.");
-    if (kind === "related") continue;
+    if (kind === "related") {
+      if (parents.get(source)?.has(target) || parents.get(target)?.has(source)) {
+        invalid("These lessons already have a prerequisite or builds_on connection.");
+      }
+      continue;
+    }
     const seen = new Set<string>();
-    const pending = [to];
+    const pending = [target];
     while (pending.length) {
       const id = pending.pop()!;
-      if (id === from) invalid("These connections form a cycle. Remove a direction or use related for peers.");
+      if (id === source) invalid("These connections form a cycle. Remove a direction or use related for peers.");
       if (seen.has(id)) continue;
       seen.add(id);
       pending.push(...(parents.get(id) ?? []));
     }
-    parents.get(from)!.add(to);
+    parents.get(source)!.add(target);
   }
+}
+
+/** Recheck the graph that will be visible after a removed lesson returns. */
+export function checkRestoration(db: Database.Database, membership: Membership, library: CatalogConcept[]) {
+  const nodes = inventory(db, membership);
+  const active = new Set(nodes.map(n => vertex(n.goal, n.id)));
+  const edges = savedConnections(db).filter(e =>
+    active.has(vertex(e.goal, e.from)) && active.has(vertex(e.otherGoal, e.to)));
+  validate(nodes, library, edges, edges);
 }
 
 /** Resolve names before approval. An empty goal denotes the new plan until onboarding assigns it an ID. */
@@ -71,7 +99,9 @@ export function proposeConnections(
   const saved = db ? inventory(db) : [];
   const added = (proposal?.coverage ?? []).flatMap(c => {
     const id = c.conceptId ?? c.suggestedConceptId;
-    return id && c.disposition === "include" ? [{ id, name: c.label, goal, plan: "", needs: c.prerequisites }] : [];
+    if (!id || c.disposition !== "include") return [];
+    const inherited = db && getConcept(db, id);
+    return [{ id, name: c.label, goal, plan: "", needs: inherited?.prerequisites ?? c.prerequisites }];
   });
   const nodes = [...added, ...saved.filter(n => !added.some(a => n.id === a.id && n.goal === a.goal))];
   const local = nodes.filter(n => n.goal === goal);

@@ -1215,6 +1215,49 @@ it("has the teacher propose custom connections, order prerequisites and carry th
   expect(rows("attempts")).toHaveLength(0);
 });
 
+it("rejects a cycle on putBack, including a link added after preview", async () => {
+  const { call } = await fixture();
+  const approve = (planToken: string, error = false) => call("confirm_plan", { planToken, learnerApproved: true }, error);
+  const goal = "Drawing";
+  const topics = ["Fine lines", "Pencil grip", "Light strokes"];
+  const link = (topic: string, other: string) => ({ topic, other, kind: "builds_on" });
+  await approve((await call("plan", { learner: "Ada", topic: goal, topics, connections: [
+    link("Fine lines", "Pencil grip"), link("Pencil grip", "Light strokes"),
+  ] })).planToken);
+  await approve((await call("plan", { change: { goal, remove: ["Pencil grip"] } })).planToken);
+  const restore = { change: { goal, putBack: ["Pencil grip"] } };
+  const draft = await call("plan", restore);
+  await approve((await call("plan", { addToGoal: goal, connections: [link("Light strokes", "Fine lines")] })).planToken);
+  expect((await approve(draft.planToken, true)).code).toBe("INVALID_CONNECTION");
+  expect((await call("plan", restore, true)).code).toBe("INVALID_CONNECTION");
+  expect((await call("progress", { show: "map" })).plans[0].topics).toHaveLength(2);
+});
+
+it("rejects peer links in either direction when a new plan inherits a prerequisite", async () => {
+  const { call } = await fixture();
+  const topics = ["Fine lines", "Pencil grip"];
+  const pair = { topic: "Fine lines", other: "Pencil grip" };
+  const draft = await call("plan", { learner: "Ada", topic: "Drawing", topics, connections: [{ ...pair, kind: "prerequisite" }] });
+  await call("confirm_plan", { planToken: draft.planToken, learnerApproved: true });
+  for (const edge of [pair, { topic: pair.other, other: pair.topic }]) {
+    const result = await call("plan", { learner: "Ada", topic: "Sketching", topics, connections: [{ ...edge, kind: "related" }] }, true);
+    expect(result.code).toBe("INVALID_CONNECTION");
+  }
+  expect((await call("progress", { show: "map" })).plans).toHaveLength(1);
+});
+
+it("distinguishes shared concepts in different plans while rejecting actual cross-plan cycles", async () => {
+  const { call } = await fixture();
+  const approve = (planToken: string) => call("confirm_plan", { planToken, learnerApproved: true });
+  const link = (topic: string, other: string, otherPlan?: string) => ({ topic, other, otherPlan, kind: "builds_on" });
+  for (const [topic, first, second] of [["Drawing", "Fine lines", "Pencil grip"], ["Sketching", "Heavy strokes", "Fine lines"]] as const) {
+    await approve((await call("plan", { learner: "Ada", topic, topics: [first, second], connections: [link(first, second)] })).planToken);
+  }
+  await approve((await call("plan", { addToGoal: "Drawing", connections: [link("Pencil grip", "Heavy strokes", "Sketching")] })).planToken);
+  const cycle = await call("plan", { addToGoal: "Sketching", connections: [link("Fine lines", "Pencil grip", "Drawing")] }, true);
+  expect(cycle.code).toBe("INVALID_CONNECTION");
+});
+
 it("links existing lessons only after approval, rejects loops, unknown endpoints and other learners", async () => {
   const { call } = await fixture();
   for (const learner of ["Ada", "Bob"]) {

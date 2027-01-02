@@ -91,9 +91,12 @@ export function loose(db: Database.Database, { goalId, before, after }: PlanChan
   };
 }
 
-export function applyChange(db: Database.Database, { goalId, before, after }: PlanChange, at = new Date().toISOString()): void {
+export function applyChange(db: Database.Database, draft: PlanChange, validate: (db: Database.Database, draft: PlanChange) => void): void {
+  const { goalId, before, after } = draft;
+  const at = new Date().toISOString();
   db.transaction(() => {
     if (!same(stateOf(db, goalId), before)) throw new InputError("PLAN_CHANGED", "The plan changed since this draft. Call plan again and show the new draft.");
+    validate(db, draft);
     for (const link of getGoalObjectives(db, goalId, { includeInactive: true })) {
       const isActive = !after.removed.includes(link.objective_id);
       if (isActive === !!link.is_active) continue;

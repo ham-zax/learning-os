@@ -11,7 +11,7 @@ import { repositoryName, type createRepositories, type RepositoryRef } from "./r
 import { savePlacings, studying, type Placed } from "./syllabus.js";
 import { gather, saveParts, type Topic } from "./parts.js";
 import { applyChange, loose, proposeChange, type PlanChange } from "./change-plan.js";
-import { checkPending, connectionGuidance, proposeConnections, saveConnections } from "./connections.js";
+import { checkPending, checkRestoration, connectionGuidance, proposeConnections, saveConnections } from "./connections.js";
 
 type Result = Record<string, unknown>;
 type Planning = {
@@ -50,6 +50,11 @@ function ordered(proposal: OnboardingProposal, custom: {coverageKey: string; con
 }
 
 export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalId, store, trail, repositories, withProfile }: Planning) {
+  function checkChange(db: Database.Database, { goalId, before, after }: PlanChange) {
+    if (before.removed.some(id => !after.removed.includes(id))) {
+      checkRestoration(db, { goalId, removed: after.removed }, loadKnowledgeCatalog(knowledgeRoot).topics.flatMap(t => t.concepts));
+    }
+  }
   const instructions = { saved: false, nextAction: "confirm_plan",
     how: "Show this plan and its defaults. Wait for explicit approval before confirm_plan. If anything changes, call plan again." };
   function change(input: z.infer<typeof PlanSchema>, profile: string | null): Result {
@@ -58,7 +63,11 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
     }
     if (!profile) return { saved: false, nextAction: "plan", how: "Choose an existing learner first.", learners: listProfiles({ dataDir }).map(p => p.id) };
     const goal = goalId(profile, input.change!.goal);
-    const result = withProfile(profile, db => proposeChange(db, profile, goal, input.change!));
+    const result = withProfile(profile, db => {
+      const proposal = proposeChange(db, profile, goal, input.change!);
+      if (proposal.draft) checkChange(db, proposal.draft);
+      return proposal;
+    });
     if ("unchanged" in result) return { saved: false, status: "no_change", topics: result.topics, nextAction: "wait_for_learner", how: "The plan is already like that. Ask what they want to change." };
     return { ...instructions, how: "Show what changes. Wait for explicit approval before confirm_plan.", status: "change_ready",
       planToken: store.draft({ tool: "change", args: result.draft }), learner: profile, ...result.preview };
@@ -66,11 +75,15 @@ export function createPlanning({ dataDir, knowledgeRoot, study, learnerId, goalI
 
   async function saveChange(draft: PlanChange): Promise<Result> {
     const { profile, goalId: goal } = draft;
-    const { done, focus, attempts } = withProfile(profile, db => loose(db, draft));
+    const { done, focus, attempts } = withProfile(profile, db => {
+      const pending = loose(db, draft);
+      if (!pending.done) checkChange(db, draft);
+      return pending;
+    });
     if (!done) {
       if (focus) await study("study_settings", { profile, goalId: goal, clearFocus: true });
       for (const attemptId of attempts) await study("study_lifecycle", { profile, goalId: goal, attemptId, action: "abandon" });
-      withProfile(profile, db => applyChange(db, draft));
+      withProfile(profile, db => applyChange(db, draft, checkChange));
     }
     return { saved: true, status: "changed", learner: profile, goal, nextAction: "wait_for_learner",
       how: "Confirm the change in one sentence. Call next_lesson only if they want to go on." };
